@@ -4,6 +4,14 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.5.8',
+    date: '29/11/2026',
+    items: [
+      'Live de tela com a imagem parada (área de trabalho, navegador, menus) não perde mais a nitidez: antes a resolução ia caindo até 360p mesmo com a internet boa, e o texto ficava borrado.',
+      'Vale para quem transmite: é o app de quem faz a live que precisa estar nesta versão.',
+    ],
+  },
+  {
     version: '0.5.7',
     date: '18/11/2026',
     items: [
