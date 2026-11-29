@@ -59,7 +59,21 @@ type DesktopBridge = {
     pause?(paused: boolean): Promise<Result<null>>;
     // capturing: a fonte ainda existe. foreground: o jogo vigiado está na frente (null = não se sabe
     // ou não há jogo vigiado). ended: o processo do jogo terminou.
-    state?(): Promise<Result<{ capturing: boolean; foreground: boolean | null; ended: boolean }>>;
+    // O resto é o motor contando como está mandando: quantos assistem, codificador e resolução,
+    // taxa pedida e produzida (bits por segundo) e, do app 0.5.9 em diante, o que limita a taxa.
+    state?(): Promise<
+      Result<{
+        capturing: boolean;
+        foreground: boolean | null;
+        ended: boolean;
+        viewers?: number;
+        encoder?: string;
+        targetBitrate?: number;
+        producedBitrate?: number;
+        lowestEstimate?: number;
+        lossLimit?: number;
+      }>
+    >;
     // Oferta WebRTC de um espectador (JSON) → identificador da conexão e resposta (JSON).
     accept(offer: string): Promise<Result<{ id: number; answer: string }>>;
     close(id: number): Promise<void>;

@@ -13,6 +13,7 @@ import { newer } from '../lib/changelog';
 import type { Broadcasts } from './room';
 import type { AudioMode, StreamKind } from './capture';
 import { V6_AFTER_MS, v4First } from './iceFamily';
+import { healthLine } from './health';
 
 export type NativeQuality = { fps: number; bitrate: number; maxHeight: number };
 // nonce: liga a resposta à oferta que a pediu. Sem isso, com duas ofertas pendentes (nova tentativa),
@@ -116,6 +117,10 @@ export async function captureScreenNative(quality: NativeQuality, audio: AudioMo
   }
 }
 
+// Como o motor está mandando cada live própria, numa linha (ver LiveRoom.publishHealth).
+const health = new WeakMap<MediaStream, string>();
+export const nativeHealth = (stream: MediaStream) => health.get(stream) || '';
+
 // Acompanha a captura pelo estado do app: pausa quando o jogo em tela cheia sai da frente, e avisa
 // quando o jogo fecha ou a janela capturada deixa de existir.
 function followCapture(stream: MediaStream, label: string, pausable: boolean, game: boolean) {
@@ -130,6 +135,7 @@ function followCapture(stream: MediaStream, label: string, pausable: boolean, ga
     const result = await media.state!().catch(() => null);
     if (!result?.ok || ended) return;
     const { capturing, foreground, ended: exited } = result.value;
+    health.set(stream, healthLine(result.value));
     if (pausable && foreground !== null && foreground !== active) {
       active = foreground;
       changes.forEach((cb) => cb(foreground));
