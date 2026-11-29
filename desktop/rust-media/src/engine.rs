@@ -133,6 +133,111 @@ fn delivered_limit(sent: u64, loss: f32) -> u32 {
 /// Degrau mantido por este tempo depois de subir: a espera volta ao normal.
 const SETTLED: Duration = Duration::from_secs(90);
 
+/// Janela em que se mede quanto vídeo foi entregue a um espectador.
+const TRUST_WINDOW: Duration = Duration::from_millis(500);
+/// Intervalo mínimo entre dois recomeços da estimativa de banda de um espectador.
+const RESET_GAP: Duration = Duration::from_secs(3);
+/// Com menos vídeo saindo do que isto, a medição da biblioteca não diz nada sobre o caminho.
+const MEASURABLE: u64 = 1_000_000;
+/// As sondagens do começo da conexão medem o caminho de verdade (medido: 13 e 22 Mbps em 3 s): nesse
+/// tempo toda medição vale, para cima ou para baixo.
+const TRUST_INITIAL: Duration = Duration::from_secs(4);
+/// Depois de recomeçar, a biblioteca às vezes passa por valores baixos enquanto remonta as medições
+/// dela (medido: de 0,4 a 6,4 Mbps em 0,5 s; noutra vez, 0,6 Mbps aos 1,6 s e de volta em ~1,5 s):
+/// nesse tempo só subida vale.
+const TRUST_SETTLE: Duration = Duration::from_secs(4);
+
+/// Banda em que o motor confia para um espectador.
+///
+/// A biblioteca de WebRTC estima a banda medindo o que ela mesma manda. Quando o vídeo gasta bem menos
+/// que a banda estimada (tela parada, área de trabalho, rolagem de página), a sondagem que ela faz de
+/// 5 em 5 s mede o pouco que conseguiu mandar, não o que o caminho aguenta, e esse número vira a
+/// estimativa. Medido em 29/11/2026, em rede local: 22 Mbps ao conectar; 2,2 a 3,1 Mbps depois de 5 s
+/// de tela parada; 0,3 Mbps mais tarde; 5,5 a 8,4 Mbps rolando uma página (3,3 Mbps de vídeo).
+///
+/// O motor acreditava nesse número no primeiro segundo de movimento e descia a resolução; para subir
+/// de volta exigia banda estimada alta, que a tela parada nunca gera. A cada ciclo parado → movimento
+/// descia mais um degrau: a live de quem mostra a área de trabalho ficava em 360p com a rede perfeita
+/// (medido na live de um amigo: 640x360, 0% de perda, 8 ms de ida e volta).
+///
+/// Por isso uma queda da estimativa só vale quando a biblioteca diz que o caminho não aguenta o que
+/// **já está saindo** (rede apertada de verdade: ela estima abaixo do que é entregue) e está saindo
+/// o bastante para medir. Medição menor que a de antes, mas acima do que está saindo, só diz que o
+/// caminho aguenta pelo menos aquilo. E como a biblioteca segura o envio na estimativa dela, quando
+/// o movimento volta ela recomeça do valor confiável.
+struct Trust {
+    /// O valor em uso: o que entra em `Shared::estimates`.
+    value: u64,
+    /// A última medição da biblioteca, confiável ou não.
+    raw: u64,
+    /// Vídeo entregue a este espectador na última janela fechada, em bits por segundo.
+    rate: u64,
+    /// Janela de medição em curso: quando começou e quantos bytes.
+    since: Instant,
+    bytes: u64,
+    /// Primeira medição desta conexão.
+    first: Option<Instant>,
+    restarted: Option<Instant>,
+}
+
+impl Trust {
+    fn new(now: Instant) -> Self {
+        Self {
+            value: 0,
+            raw: 0,
+            rate: 0,
+            since: now,
+            bytes: 0,
+            first: None,
+            restarted: None,
+        }
+    }
+
+    /// Nova medição da biblioteca. Devolve o valor em que o motor passa a confiar.
+    fn measured(&mut self, bps: u64, now: Instant) -> u64 {
+        self.raw = bps;
+        let within = |since: Option<Instant>, span: Duration| {
+            since.is_some_and(|at| now.saturating_duration_since(at) < span)
+        };
+        let initial = within(Some(*self.first.get_or_insert(now)), TRUST_INITIAL);
+        // O caminho não aguenta o que já está saindo.
+        let tight = self.rate >= MEASURABLE
+            && bps * 10 < self.rate * 11
+            && !within(self.restarted, TRUST_SETTLE);
+        if bps > self.value || initial || tight {
+            self.value = bps;
+        }
+        self.value
+    }
+
+    /// Bytes de vídeo entregues a este espectador.
+    fn sent(&mut self, bytes: usize) {
+        self.bytes += bytes as u64;
+    }
+
+    /// A cada volta da conexão. Devolve o valor do qual a estimativa da biblioteca deve recomeçar:
+    /// o vídeo voltou a sair e ela ficou num valor de tela parada, abaixo do que está saindo.
+    fn tick(&mut self, now: Instant) -> Option<u64> {
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed < TRUST_WINDOW {
+            return None;
+        }
+        self.rate = (self.bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
+        self.since = now;
+        self.bytes = 0;
+        let behind = self.raw * 10 < self.value * 8 && self.raw * 10 < self.rate * 12;
+        let recently = self
+            .restarted
+            .is_some_and(|at| now.saturating_duration_since(at) < RESET_GAP);
+        if self.rate >= MEASURABLE && behind && !recently {
+            self.restarted = Some(now);
+            self.raw = self.value;
+            return Some(self.value);
+        }
+        None
+    }
+}
+
 /// O degrau que a taxa pedida comporta: o primeiro cujo piso ela alcança.
 fn fitting_step(wanted: u32) -> usize {
     LADDER
@@ -1603,9 +1708,22 @@ fn viewer(
     let mut lost: Option<Instant> = None;
     // Total de bytes enviados na medição anterior, para saber a taxa entre duas medições.
     let mut sent_before: Option<(u64, Instant)> = None;
+    // Em qual banda estimada confiar para este espectador (tela parada engana a medição).
+    let mut trust = Trust::new(start);
     loop {
         if quiet.active && start.elapsed() >= quiet_max() {
             quiet.end(sockets);
+        }
+        if let Some(bps) = trust.tick(Instant::now()) {
+            trace(
+                id,
+                start,
+                &format!(
+                    "movimento voltou: estimativa recomeça de {:.2} Mbps",
+                    bps as f64 / 1e6
+                ),
+            );
+            rtc.bwe().reset(Bitrate::bps(bps));
         }
         quiet.keep_open(sockets, Instant::now());
         let timeout = match rtc.poll_output()? {
@@ -1665,9 +1783,24 @@ fn viewer(
                     Event::KeyframeRequest(_) => shared.keyframe.store(true, Ordering::Relaxed),
                     // Quanto esta conexão aguenta; o codificador único segue a mais apertada.
                     Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                        let trusted = trust.measured(estimate.as_u64(), Instant::now());
+                        trace(
+                            id,
+                            start,
+                            &format!(
+                                "banda estimada {:.2} Mbps, em uso {:.2}{}",
+                                estimate.as_f64() / 1e6,
+                                trusted as f64 / 1e6,
+                                if trusted == estimate.as_u64() {
+                                    ""
+                                } else {
+                                    " (medição de tela parada, ignorada)"
+                                }
+                            ),
+                        );
                         let mut estimates = shared.estimates.lock().unwrap();
                         let seen = estimates.get(&id).map_or_else(Instant::now, |e| e.1);
-                        estimates.insert(id, (estimate.as_u64(), seen));
+                        estimates.insert(id, (trusted, seen));
                     }
                     Event::PeerStats(stats) => {
                         // Bytes enviados a este espectador desde a medição anterior, com reenvios.
@@ -1760,6 +1893,7 @@ fn viewer(
                         .map(|p| p.pt());
                     if let Some(pt) = pt {
                         let micros = frame.at.saturating_duration_since(start).as_micros() as u64;
+                        trust.sent(frame.data.len());
                         writer.write(
                             pt,
                             frame.at,
@@ -2093,5 +2227,124 @@ mod tests {
         let answer = answer_to(&viewer_offer(false));
         assert_eq!(answer.matches("\r\nm=").count(), 1, "{answer}");
         assert!(answer.contains("\r\nm=video"), "{answer}");
+    }
+
+    /// Fecha uma janela de medição com o vídeo nessa taxa (bits por segundo).
+    fn window(trust: &mut Trust, now: &mut Instant, bps: u64) -> Option<u64> {
+        *now += TRUST_WINDOW;
+        let elapsed = now.saturating_duration_since(trust.since).as_millis() as u64;
+        trust.sent((bps / 8 * elapsed / 1000) as usize);
+        trust.tick(*now)
+    }
+
+    /// Conexão que já passou das sondagens do começo, confiando em `value`.
+    fn settled(value: u64) -> (Trust, Instant) {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now);
+        assert_eq!(trust.measured(value, now), value);
+        now += TRUST_INITIAL;
+        // Fecha a janela desse tempo sem vídeo: a próxima mede só o que o teste mandar.
+        assert_eq!(trust.tick(now), None);
+        (trust, now)
+    }
+
+    #[test]
+    fn the_first_probes_of_a_connection_count_in_both_directions() {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now);
+        // O primeiro valor é só o palpite inicial; as sondagens medem o caminho (medido: 13 e 22 Mbps).
+        assert_eq!(trust.measured(4_000_000, now), 4_000_000);
+        now += Duration::from_millis(130);
+        assert_eq!(trust.measured(13_000_000, now), 13_000_000);
+        now += Duration::from_secs(3);
+        assert_eq!(trust.measured(22_000_000, now), 22_000_000);
+        // Caminho estreito: a sondagem mede menos que o palpite, e vale.
+        let mut now = Instant::now();
+        let mut narrow = Trust::new(now);
+        narrow.measured(4_000_000, now);
+        now += Duration::from_secs(1);
+        assert_eq!(narrow.measured(2_500_000, now), 2_500_000);
+    }
+
+    #[test]
+    fn a_still_screen_does_not_lower_the_trusted_estimate() {
+        let (mut trust, mut now) = settled(22_000_000);
+        // Tela parada, 0,1 Mbps de vídeo: a sondagem de 5 em 5 s mede de 0,3 a 3 Mbps.
+        for measured in [2_830_000, 2_180_000, 3_110_000, 1_150_000, 300_000] {
+            assert_eq!(window(&mut trust, &mut now, 100_000), None);
+            assert_eq!(trust.measured(measured, now), 22_000_000);
+        }
+        // Medição maior vale sempre.
+        assert_eq!(trust.measured(25_000_000, now), 25_000_000);
+    }
+
+    #[test]
+    fn a_lower_reading_above_what_is_being_sent_is_not_a_drop() {
+        let (mut trust, mut now) = settled(22_000_000);
+        // Rolando uma página, 3,3 Mbps de vídeo: medido 8,3, 5,5 e 6,4 Mbps. O caminho aguenta pelo
+        // menos isso; não é sinal de rede apertada.
+        for measured in [8_260_000, 5_460_000, 6_410_000] {
+            assert_eq!(window(&mut trust, &mut now, 3_300_000), None);
+            assert_eq!(trust.measured(measured, now), 22_000_000);
+        }
+    }
+
+    #[test]
+    fn a_reading_below_what_is_being_sent_is_a_real_drop() {
+        let (mut trust, mut now) = settled(22_000_000);
+        // Jogo a 7 Mbps e o caminho passa a aguentar 5: a biblioteca estima abaixo do que está saindo.
+        assert_eq!(window(&mut trust, &mut now, 7_000_000), None);
+        assert_eq!(trust.measured(4_250_000, now), 4_250_000);
+        // Rede apertada de verdade não pede recomeço.
+        assert_eq!(window(&mut trust, &mut now, 7_000_000), None);
+        // Subida depois da queda vale.
+        assert_eq!(trust.measured(6_000_000, now), 6_000_000);
+        // Com pouco vídeo saindo não dá para medir: 0,6 Mbps saindo e 0,5 estimado não é queda.
+        assert_eq!(window(&mut trust, &mut now, 600_000), None);
+        assert_eq!(trust.measured(500_000, now), 6_000_000);
+    }
+
+    #[test]
+    fn when_motion_returns_the_estimate_restarts_from_the_trusted_value_once() {
+        let (mut trust, mut now) = settled(22_000_000);
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        trust.measured(300_000, now);
+        // Movimento: 6 Mbps de vídeo e a biblioteca ainda em 0,3 Mbps. Recomeça dos 22.
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), Some(22_000_000));
+        // Logo depois de recomeçar a biblioteca passa por valores baixos: não valem.
+        assert_eq!(trust.measured(400_000, now), 22_000_000);
+        now += Duration::from_millis(400);
+        assert_eq!(trust.measured(5_000_000, now), 22_000_000);
+        // Continua em movimento: não recomeça de novo, mesmo com a medição ainda atrás.
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), None);
+        // Passado o tempo de assentar, queda abaixo do que está saindo volta a valer.
+        now += TRUST_SETTLE;
+        assert_eq!(trust.measured(5_000_000, now), 5_000_000);
+    }
+
+    #[test]
+    fn the_estimate_restarts_only_when_it_holds_back_what_is_being_sent() {
+        let (mut trust, mut now) = settled(22_000_000);
+        // Medição de tela parada acima do que vai sair: não segura o envio, não precisa recomeçar.
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        trust.measured(9_000_000, now);
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), None);
+        // Medição de tela parada abaixo do que vai sair: recomeça quando o vídeo volta.
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        assert_eq!(trust.measured(2_000_000, now), 22_000_000);
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), Some(22_000_000));
+        // Outra parada curta logo em seguida: espera o intervalo mínimo.
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        assert_eq!(trust.measured(2_000_000, now), 22_000_000);
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), None);
+        now += RESET_GAP;
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), Some(22_000_000));
+        // Pouco vídeo saindo nunca pede recomeço.
+        let (mut quiet, mut now) = settled(22_000_000);
+        quiet.measured(300_000, now);
+        assert_eq!(window(&mut quiet, &mut now, 400_000), None);
+        // Antes de fechar a janela nada muda.
+        quiet.sent(4_000_000);
+        assert_eq!(quiet.tick(now + TRUST_WINDOW / 2), None);
     }
 }
