@@ -100,6 +100,10 @@ pub struct State {
     target_bitrate: u32,
     /// Quanto o codificador produziu de verdade no último segundo, em bits por segundo.
     produced_bitrate: u32,
+    /// A menor banda em que o motor confia entre os espectadores (0 = ninguém assistindo ainda).
+    lowest_estimate: u32,
+    /// Teto da taxa por perda alta no caminho de algum espectador (0 = nenhum).
+    loss_limit: u32,
     audio: bool,
 }
 
@@ -252,6 +256,8 @@ pub async fn media_state(_caller: FromApp, app: AppHandle) -> Reply<State> {
         encoder: stats.encoder,
         target_bitrate: stats.target_bitrate,
         produced_bitrate: stats.produced_bitrate,
+        lowest_estimate: stats.lowest_estimate,
+        loss_limit: stats.loss_limit,
         audio: stats.audio,
     })
 }

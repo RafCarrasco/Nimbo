@@ -16,6 +16,7 @@ import { addTurnUsage, loadTurn, loadTurnUsage, type TurnConfig } from '../commu
 import {
   answerNative,
   isNativeLive,
+  nativeHealth,
   nativeMedia,
   NativeReceiver,
   nativeGame,
@@ -58,6 +59,8 @@ type Signal =
 // native: a live é enviada pelo motor do app; quem assiste abre uma conexão própria (native.ts).
 // sound: a live nativa leva som (quem assiste só pede áudio nesse caso).
 // game: nome do jogo transmitido. startedAt: na hora do servidor (ver clockOffset em LiveSnapshot).
+// Uma linha por live enviada pelo app de alguém do canal: codificador, resolução, taxa e o que limita.
+export type EngineHealth = { motores: Record<string, Record<string, string>> };
 export type Broadcast = { startedAt: number; streamId: string; native?: boolean; sound?: boolean; game?: string };
 export type Broadcasts = Record<string, Partial<Record<StreamKind, Broadcast>>>;
 export const STREAM_KINDS: StreamKind[] = ['screen', 'camera'];
@@ -437,6 +440,19 @@ export class LiveRoom {
     await set(this.watchingRef, Object.keys(value).length ? value : null);
   }
 
+  // Como o motor do app está mandando cada live própria, numa linha de texto: o que aparece no
+  // diagnóstico de quem assiste, para saber por que a imagem está como está.
+  private healthSent: Partial<Record<StreamKind, string>> = {};
+  private async publishHealth(kind: StreamKind) {
+    const live = this.locals.get(kind);
+    if (!live || !this.joined || this.replaced || !isNativeLive(live.stream)) return;
+    const line = nativeHealth(live.stream);
+    if (!line || line === this.healthSent[kind]) return;
+    this.healthSent[kind] = line;
+    await onDisconnect(this.path(`health/${this.uid}`)).remove();
+    await set(this.path(`health/${this.uid}/${kind}`), line);
+  }
+
   // Renova a prévia de uma live própria: uma foto pequena do que está sendo transmitido.
   private async publishPreview(kind: StreamKind) {
     const live = this.locals.get(kind);
@@ -504,7 +520,11 @@ export class LiveRoom {
     const previews = setInterval(() => {
       for (const kind of this.locals.keys()) void this.publishPreview(kind).catch(() => {});
     }, PREVIEW_EVERY_MS);
+    const health = setInterval(() => {
+      for (const kind of this.locals.keys()) void this.publishHealth(kind).catch(() => {});
+    }, 10000);
     this.unsubs.push(
+      () => clearInterval(health),
       () => clearInterval(watchdog),
       () => clearInterval(adapt),
       () => clearInterval(relay),
@@ -1126,7 +1146,7 @@ export class LiveRoom {
   }
 
   // Para suporte: no console do navegador, rode nimboDebug().
-  async diagnostics(): Promise<Array<PeerDiagnostics | NativeDiagnostics>> {
+  async diagnostics(): Promise<Array<PeerDiagnostics | NativeDiagnostics | EngineHealth>> {
     const native = this.nativeIn.diagnostics((uid) => this.apps[uid] || 'não informado (site antigo)');
     const peers = await Promise.all(
       [...this.peers.entries()].map(async ([id, { pc }]) => {
@@ -1181,7 +1201,13 @@ export class LiveRoom {
         };
       }),
     );
-    return [...peers, ...native];
+    // Como o motor de cada pessoa que transmite pelo app está mandando a live (ver publishHealth).
+    const health = await get(this.path('health')).then(
+      (snap) => (snap.val() || {}) as Record<string, Record<string, string>>,
+      () => ({}) as Record<string, Record<string, string>>,
+    );
+    const motores = Object.fromEntries(Object.entries(health).map(([uid, lives]) => [uid.slice(0, 5), lives]));
+    return [...peers, ...native, ...(Object.keys(motores).length ? [{ motores }] : [])];
   }
 
   async startBroadcast(stream: MediaStream, kind: StreamKind, bitrate: number): Promise<void> {
@@ -1269,6 +1295,8 @@ export class LiveRoom {
       this.emit();
       await remove(this.path(`streams/${this.uid}/${k}`)).catch(() => {});
       await remove(this.path(`previews/${this.uid}/${k}`)).catch(() => {});
+      delete this.healthSent[k];
+      await remove(this.path(`health/${this.uid}/${k}`)).catch(() => {});
     }
   }
 
@@ -1295,6 +1323,11 @@ export class LiveRoom {
     await onDisconnect(this.path(`previews/${this.uid}`))
       .cancel()
       .catch(() => {});
+    await onDisconnect(this.path(`health/${this.uid}`))
+      .cancel()
+      .catch(() => {});
+    this.healthSent = {};
+    await remove(this.path(`health/${this.uid}`)).catch(() => {});
     if (!this.replaced) await remove(this.watchingRef).catch(() => {});
     // Trocada por outra sessão da mesma conta: o registro de presença agora é dela.
     if (!this.replaced) await remove(this.memberRef).catch(() => {});

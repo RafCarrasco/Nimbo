@@ -398,6 +398,19 @@ describe('salas', () => {
     await assertSucceeds(set(ref(member(), 'rooms/geral/watching/member'), mine));
     await assertSucceeds(remove(ref(member(), 'rooms/geral/watching/member')));
   });
+  test('saúde do motor: uma linha de texto por live, só de quem transmite, lida por quem vê o canal', async () => {
+    const line = 'NVIDIA H.264 Encoder MFT 1920x1080 | alvo 8.0 Mbps | produzido 1.2 | espectadores 3';
+    await assertSucceeds(set(ref(member(), 'rooms/geral/health/member/screen'), line));
+    await assertSucceeds(get(ref(owner(), 'rooms/geral/health/member')));
+    await assertSucceeds(get(ref(as('outro'), 'rooms/geral/health')));
+    await assertSucceeds(remove(ref(member(), 'rooms/geral/health/member')));
+    // Só a própria, só texto curto, só de tela ou câmera.
+    await assertFails(set(ref(member(), 'rooms/geral/health/owner/screen'), line));
+    await assertFails(set(ref(member(), 'rooms/geral/health/member/outra'), line));
+    await assertFails(set(ref(member(), 'rooms/geral/health/member/screen'), 'x'.repeat(201)));
+    await assertFails(set(ref(member(), 'rooms/geral/health/member/screen'), { a: 1 }));
+    await assertFails(set(ref(as('fora'), 'rooms/geral/health/fora/screen'), line));
+  });
   test('prévia da live: foto pequena, só de quem transmite, lida por quem vê o canal', async () => {
     const photo = 'data:image/webp;base64,' + 'A'.repeat(4000);
     await assertSucceeds(set(ref(member(), 'rooms/geral/previews/member/screen'), photo));

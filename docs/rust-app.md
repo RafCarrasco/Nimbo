@@ -387,6 +387,43 @@ Vale para quem **transmite** estar na 0.5.8. Não medido: a live de verdade do a
 espectadores ao mesmo tempo, e o codificador por software. Limite conhecido: se a rede de um espectador piora
 enquanto a tela está parada, o motor só percebe quando o vídeo volta (1 a 2 s de imagem ruim até descer).
 
+### A 0.5.8 não bastou: três coisas ainda prendiam a live em 360p (0.5.9)
+
+O amigo atualizou para a 0.5.8 e a live seguiu ruim. Medido de fora no mesmo dia: 640x360 a 30 quadros,
+0,2 a 0,5 Mbps de vídeo, perfil High (a placa de vídeo estava codificando; lido do SPS dos quadros recebidos),
+0% de perda e 7 ms. Reproduzido na bancada com o motor 0.5.8, cada causa com a sua medição:
+
+| Causa | Medição | Correção |
+| --- | --- | --- |
+| As sondagens do **começo** da conexão também medem só o que a live oferece | Rede local sem limite: 13 e 22 Mbps com a live em 1080p; 4,4 a 5,8 Mbps com ela em 360p e imagem leve. Na 0.5.8 esse número valia como teto | `Trust` começa otimista (uma vez e meia o teto da taxa) e nenhuma medição da biblioteca serve de teto; só desce com aperto real. A biblioteca também começa no teto |
+| O freio por perda valia com imagem leve e continuava depois de o espectador sair | Espectador limitado a 0,7 Mbps saiu; a live ficou em 360p com alvo de 0,8 Mbps por mais ~30 s (o prazo dobra a cada recaída, até 4 min) | `loss_counts`: a perda só freia com pelo menos 1 Mbps saindo e metade da taxa em vigor. O teto guarda de qual espectador veio e sai junto com ele |
+| A escada descia pelo piso da taxa mesmo com o codificador sobrando, e com a tela parada nem era avaliada | Taxa de 2,6 Mbps e página parada gastando 0,3: descia para 720p a 30 q/s | `pressure`: o piso só manda descer com o codificador usando 85% da taxa ou mais; imagem que gasta um terço da taxa ou menos sobe um degrau, até dois acima do que a taxa comporta |
+
+No caminho, um erro da própria correção: o recomeço da estimativa disparava com o vídeo saindo o tempo todo.
+Com 3 Mbps de limite foram 8 recomeços em 45 s e 19,6% de perda. Agora ele só vale na passagem de parado para
+movimento, e durante os 4 s de assentamento uma queda com 5% ou mais de perda medida continua valendo.
+
+Bancada do motor 0.5.9 (mesma montagem da 0.5.8, mais o modo "página parada com um detalhe animado"):
+
+| Cenário | Resultado |
+| --- | --- |
+| Espectador de 0,7 Mbps derruba para 360p e sai; imagem leve; espectador bom entra | alvo volta a 8 Mbps na hora; 540p, 720p e 1080p em ~20 s (na 0.5.8: ~30 s parado em 360p antes de começar a subir) |
+| Sem limite, área de trabalho, 1 e 4 espectadores | 1080p, alvo 8 Mbps; só desce durante um pico em que o codificador passa do alvo |
+| Limite de 3 Mbps, jogo por 45 s | 720p a 30 q/s, ~2,4 Mbps; 12,0% descartado (quase tudo nos 3 primeiros segundos; 0.5.8: 8,3%) |
+| Limite de 3 Mbps; parado, jogo, parado, jogo | sobe para 1080p na pausa, desce na hora quando o jogo volta; 7,3% descartado (0.5.8: 3,3%) |
+| 3 sem limite + 1 com 3 Mbps, jogo | todos em 720p a 30 q/s; 2,5% descartado no limitado |
+
+O preço do começo otimista: quem tem rede fraca perde mais nos primeiros segundos de uma imagem pesada, até o
+motor descer.
+
+**Saúde do motor.** Para não depender de adivinhar: quem transmite pelo app publica a cada 10 s, em
+`rooms/{canal}/health/{uid}/{tela|câmera}`, uma linha como
+`NVIDIA H.264 Encoder MFT 1920x1080 | alvo 8.0 Mbps | produzido 1.2 | espectadores 3 | menor banda 12.0`
+(e `freio por perda X` quando houver). Ela entra no "Copiar diagnóstico" de quem assiste, em `motores`. O app
+0.5.7 e 0.5.8 já informam codificador, alvo e produzido; "menor banda" e "freio por perda" vêm da 0.5.9.
+
+Não medido: a live de verdade do amigo na 0.5.9; o codificador por software; redes com perda aleatória alta.
+
 ### Defeitos conhecidos e otimizações pendentes
 
 - **CPU do envio subiu depois das correções**: com 5 espectadores e som, 6% a 14% de um núcleo (antes, sem som e
