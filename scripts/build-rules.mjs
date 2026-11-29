@@ -150,6 +150,21 @@ const rules = {
           },
         },
         // Prévia de cada live: uma foto pequena tirada por quem transmite (src/live/preview.ts).
+        // Como o motor do app de quem transmite está mandando a live (resolução, taxa, o que limita):
+        // uma linha de texto por live, renovada de tempos em tempos, para o diagnóstico de qualidade.
+        health: {
+          '.read': canRoom,
+          $uid: {
+            '.write': or(
+              and(canRoom, 'auth.uid === $uid', member('$uid')),
+              and(google, 'auth.uid === $uid', '!newData.exists()'),
+              and(adminOver(channelVisible('$room')), '!newData.exists()'),
+            ),
+            $kind: {
+              '.validate': and("($kind === 'screen' || $kind === 'camera')", 'newData.isString()', 'newData.val().length <= 200'),
+            },
+          },
+        },
         previews: {
           '.read': canRoom,
           $uid: {

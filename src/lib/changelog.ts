@@ -4,6 +4,16 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.5.9',
+    date: '29/11/2026',
+    items: [
+      'Agora sim: a live de tela não fica mais presa em 360p com a internet boa. A 0.5.8 corrigiu só uma parte; faltavam três coisas no motor, que seguravam a imagem lá embaixo quando o conteúdo era leve ou quando alguém com a rede ruim tinha passado pela live.',
+      'Quando alguém com a rede fraca sai da live, a qualidade volta para todo mundo em segundos, não em minutos.',
+      'O "Copiar diagnóstico" de uma live passa a mostrar o que o app de quem transmite está fazendo (resolução, taxa e o que está limitando).',
+      'Vale para quem transmite: é o app de quem faz a live que precisa estar nesta versão.',
+    ],
+  },
+  {
     version: '0.5.8',
     date: '29/11/2026',
     items: [
