@@ -342,6 +342,51 @@ Mais quadros custam mais banda e um pouco mais de CPU; por quadro, a taxa ficou 
 tela de 144 Hz de verdade (o teste de unidade cobre 72 a 240 Hz, e a conta dá 60), jogo de verdade, e o teto de
 30 dos degraus baixos numa live real.
 
+### Tela parada não baixa mais a resolução (0.5.8)
+
+Relato do dono em 29/11/2026: a live de um amigo "sempre fica muito ruim". Medido de fora, com um espectador de
+teste, 6 minutos depois de a live começar: **640x360** (depois 960x540 a ~0,8 Mbps), com 0% de perda e 8 ms de
+ida e volta. A rede estava ótima e o motor estava nos degraus mais baixos. Ele mostrava a área de trabalho.
+
+**Causa.** A biblioteca de WebRTC estima a banda medindo o que ela mesma manda. Quando o vídeo gasta bem menos
+que a banda estimada, ela sonda o caminho de 5 em 5 s, e essa sondagem mede o pouco que conseguiu mandar, não o
+que o caminho aguenta. O resultado vira a estimativa. Com `NIMBO_TRACE=1`, em rede local:
+
+| Momento | Banda estimada pela biblioteca |
+| --- | --- |
+| Ao conectar (sondagens do começo) | 4 → 13 → 22 Mbps |
+| 5 s de tela parada (0,1 Mbps de vídeo) | 2,8 Mbps; depois 2,2 a 3,1 |
+| Mais tempo parada | 0,3 a 1,1 Mbps |
+| Rolando uma página (3,3 Mbps de vídeo) | 5,5 a 8,4 Mbps |
+
+O motor acreditava nesse número no primeiro segundo de movimento e descia a resolução; para subir de volta
+exigia banda estimada alta, que a tela parada nunca gera. A cada ciclo parado → movimento descia mais um degrau.
+
+**Correção** (`Trust` em `desktop/rust-media/src/engine.rs`), por espectador:
+
+- Uma queda da estimativa só vale quando a biblioteca diz que o caminho não aguenta o que **já está saindo**
+  (estimativa abaixo de 1,1 vez o vídeo entregue na última janela de 0,5 s) e está saindo pelo menos 1 Mbps.
+  Rede apertada de verdade tem essa cara: a biblioteca estima abaixo do que é entregue.
+- Medição menor que a anterior, mas acima do que está saindo, só diz que o caminho aguenta pelo menos aquilo.
+- Nos 4 primeiros segundos da conexão toda medição vale: as sondagens do começo medem o caminho de verdade.
+- A biblioteca segura o envio na estimativa dela. Quando o vídeo volta a sair e ela ficou num valor de tela
+  parada, a estimativa recomeça do valor confiável (no máximo uma vez a cada 3 s; nos 4 s seguintes só subida
+  vale, porque ela às vezes passa por valores baixos enquanto remonta as medições).
+
+Bancada de 29/11/2026: janela de teste fora da tela (tabela de texto parada, rolagem, e blocos em movimento como
+um jogo), o servidor de teste do motor capturando essa janela, e um espectador Chromium passando por um
+limitador de banda em UDP (balde de fichas, fila de 150 ms).
+
+| Cenário | Motor 0.5.7 | Motor 0.5.8 |
+| --- | --- | --- |
+| Rede sem limite; parado, rolagem, jogo curto, por 2 min | cai para 720p na 1ª rolagem (alvo 2,9 Mbps) | 1080p o tempo todo, alvo 8 Mbps; 38 medições de tela parada ignoradas |
+| Limite de 3 Mbps, jogo por 45 s | 720p → 540p → 360p → 540p; 6,7% descartado | 540p → 720p a 30 q/s, ~2,4 Mbps; 8,3% descartado |
+| Limite de 3 Mbps; parado, jogo, parado, jogo | não medido | 720p a 30 q/s, ~2,5 Mbps, sem perda depois de assentar; recomeçou de 2,9 Mbps nas duas voltas |
+
+Vale para quem **transmite** estar na 0.5.8. Não medido: a live de verdade do amigo depois de atualizar, vários
+espectadores ao mesmo tempo, e o codificador por software. Limite conhecido: se a rede de um espectador piora
+enquanto a tela está parada, o motor só percebe quando o vídeo volta (1 a 2 s de imagem ruim até descer).
+
 ### Defeitos conhecidos e otimizações pendentes
 
 - **CPU do envio subiu depois das correções**: com 5 espectadores e som, 6% a 14% de um núcleo (antes, sem som e
