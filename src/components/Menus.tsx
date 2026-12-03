@@ -1,4 +1,4 @@
-import { Eye, FolderPlus, Pencil, Shield, Tag, Trash2, UserMinus, UserX } from 'lucide-react';
+import { Ban, Eye, FolderPlus, Pencil, Shield, Tag, Trash2, UserMinus, UserPen, UserX } from 'lucide-react';
 import { Avatar } from './Avatar';
 import {
   assignRole,
@@ -26,6 +26,12 @@ export type MenuActions = {
   removeSession: (channelId: string, memberId: string) => void;
   revoke: (memberId: string) => void;
   manageRoles: () => void;
+  // Apelido dado pelo proprietário e banimento da comunidade.
+  rename: (memberId: string) => void;
+  ban: (memberId: string) => void;
+  // Gerente de um cargo: tirar a pessoa do cargo, ou tirar e impedir a volta.
+  kick: (memberId: string, roleId: string) => void;
+  block: (memberId: string, roleId: string) => void;
   toast: { success: (text: string) => void; error: (e: unknown) => void };
 };
 
@@ -159,8 +165,49 @@ function memberItems(
       });
     items.push(
       { kind: 'separator' },
-      { label: 'Revogar acesso', icon: <UserX size={15} />, danger: true, onSelect: () => act.revoke(memberId) },
+      { label: 'Apelido…', icon: <UserPen size={15} />, onSelect: () => act.rename(memberId) },
+      { kind: 'separator' },
+      {
+        label: 'Expulsar',
+        icon: <UserX size={15} />,
+        danger: true,
+        hint: 'Tira o acesso; a pessoa pode pedir para entrar de novo',
+        onSelect: () => act.revoke(memberId),
+      },
+      {
+        label: 'Banir',
+        icon: <Ban size={15} />,
+        danger: true,
+        hint: 'Tira o acesso e impede novos pedidos',
+        onSelect: () => act.ban(memberId),
+      },
     );
+  }
+  // Gerente de um cargo (sem ser o proprietário): cuida só das pessoas dos cargos dele.
+  if (!owner && !self && name && level !== 'owner') {
+    const mine = Object.entries(data.managers[uid] || {})
+      .filter(([roleId, perms]) => perms.members && data.memberRoles[memberId]?.[roleId] && data.roleDefs[roleId])
+      .map(([roleId]) => roleId);
+    for (const roleId of mine) {
+      const role = data.roleDefs[roleId];
+      items.push(
+        { kind: 'separator' },
+        { kind: 'label', label: role.name.toUpperCase() },
+        {
+          label: `Tirar de ${role.name}`,
+          icon: <UserMinus size={15} />,
+          danger: true,
+          onSelect: () => act.kick(memberId, roleId),
+        },
+        {
+          label: `Bloquear em ${role.name}`,
+          icon: <Ban size={15} />,
+          danger: true,
+          hint: 'Tira do grupo e impede a volta',
+          onSelect: () => act.block(memberId, roleId),
+        },
+      );
+    }
   }
   // Sessão sem perfil (abandonada): a equipe pode tirar do canal.
   if (staff && !name && channelId)

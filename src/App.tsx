@@ -1,17 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { desktop } from './desktop';
 import {
+  banMember,
+  blockFromRole,
+  forgetInvite,
+  hasRoleNow,
+  inviteRole,
+  rememberInvite,
+  requestAccessWith,
   channelAllowed,
   createChannel,
   isStaff,
+  nicknameError,
   removeRoomSession,
   revokeMember,
   roleLabel,
   saveProfile,
+  setMemberRole,
+  setNick,
+  startPresence,
 } from './community';
 import { useAuth } from './hooks/useAuth';
 import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
-import { Menu, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
 import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './live/capture';
@@ -20,6 +31,8 @@ import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
 import { LoadingScreen, LoginScreen, NicknameScreen, PendingScreen } from './components/AuthScreens';
 import { Sidebar } from './components/Sidebar';
+import { DownloadApp } from './components/DownloadApp';
+import { MemberList, type Person } from './components/MemberList';
 import { UserPanel } from './components/UserPanel';
 import { AvatarPicker } from './components/Avatar';
 import { UpdateBanner } from './components/UpdateBanner';
@@ -53,18 +66,45 @@ export default function App() {
   if (!auth.ready) return <LoadingScreen />;
   if (!auth.uid) return <LoginScreen error={auth.error} />;
   if (auth.approved === null) return <LoadingScreen />;
-  if (!auth.approved) return <PendingScreen email={auth.email} />;
+  if (!auth.approved) return <PendingScreen email={auth.email} invited={auth.invited} banned={auth.banned} />;
   // key: trocar de conta remonta tudo, sem herdar sala, perfis ou cargos da conta anterior.
-  return <Community key={auth.uid} uid={auth.uid} />;
+  return <Community key={auth.uid} uid={auth.uid} email={auth.email} />;
 }
 
-function Community({ uid }: { uid: string }) {
+function Community({ uid, email }: { uid: string; email: string }) {
   const community = useCommunity(uid);
   const toast = useToast();
   const dialogs = useDialogs();
   const role = community.roles[uid] || 'member';
   const staff = isStaff(role);
   const nickname = community.profiles[uid]?.displayName || '';
+  // Online enquanto o Nimbo estiver aberto nesta conta (é o que a barra de pessoas mostra).
+  // Ao sair da conta a marca é apagada antes do logout: depois dele o banco já recusa a gravação.
+  const stopPresence = useRef(() => {});
+  useEffect(() => {
+    const stop = startPresence(uid);
+    stopPresence.current = stop;
+    return stop;
+  }, [uid]);
+  // Quem já é membro e abre o convite de outro grupo: o pedido vai para a fila daquele grupo.
+  const inviteSent = useRef(false);
+  useEffect(() => {
+    if (!community.loaded || inviteSent.current) return;
+    inviteSent.current = true;
+    const code = rememberInvite();
+    if (!code) return;
+    forgetInvite();
+    void inviteRole(code)
+      .then(async (roleId) => {
+        // Convite que não vale mais, ou de um grupo em que a pessoa já está: nada a pedir. O cargo é
+        // conferido no banco: a lista que a tela monta pode ainda não ter chegado neste instante.
+        if (!roleId || (await hasRoleNow(uid, roleId))) return;
+        const sent = await requestAccessWith(uid, email, nickname, code, false);
+        if (sent) toast.success('Pedido de entrada no grupo enviado. Você entra quando aprovarem.');
+        else toast.info('Este convite não está disponível para a sua conta.');
+      })
+      .catch(() => {});
+  }, [community.loaded, uid, email, nickname, toast]);
 
   const live = useLiveRoom(uid, {
     onIssue: (message) => toast.info(message),
@@ -149,19 +189,81 @@ function Community({ uid }: { uid: string }) {
     () => [...new Set(Object.values(presence).flatMap((p) => [...p.members, ...Object.keys(p.streams)]))],
     [presence],
   );
-  const people = usePeople(seen, community.loaded && !community.owner);
-  const data = useMemo(
-    () =>
-      community.owner
-        ? community
-        : {
-            ...community,
-            profiles: { ...people.profiles, ...community.profiles },
-            avatars: { ...people.avatars, ...community.avatars },
-            resolving: people.resolving,
-          },
-    [community, people],
+  // Além de quem está nos canais, os colegas dos cargos desta conta (a barra de pessoas).
+  const wanted = useMemo(() => [...new Set([...seen, ...community.directory])], [seen, community.directory]);
+  const people = usePeople(wanted, community.loaded && !community.owner);
+  const data = useMemo(() => {
+    const base = community.owner
+      ? community
+      : {
+          ...community,
+          profiles: { ...people.profiles, ...community.profiles },
+          avatars: { ...people.avatars, ...community.avatars },
+          resolving: people.resolving,
+          nicks: people.nicks,
+          presenceOf: people.presence,
+        };
+    // Apelido dado pelo proprietário: aparece no lugar do nome, em toda a interface.
+    if (!Object.keys(base.nicks).length) return base;
+    const profiles = { ...base.profiles };
+    for (const [id, nick] of Object.entries(base.nicks))
+      if (profiles[id]) profiles[id] = { ...profiles[id], displayName: nick };
+    return { ...base, profiles };
+  }, [community, people]);
+  // Barra de pessoas (direita): aberta ou fechada fica guardado; em tela estreita começa fechada.
+  const [membersHidden, setMembersHidden] = useState(() => {
+    try {
+      const saved = localStorage.getItem('nimbo.membersHidden');
+      return saved === null ? window.innerWidth <= 1040 : saved === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleMembers = () =>
+    setMembersHidden((hidden) => {
+      try {
+        localStorage.setItem('nimbo.membersHidden', hidden ? '' : '1');
+      } catch {
+        // Sem armazenamento: vale só até recarregar.
+      }
+      return !hidden;
+    });
+  const membersToggle = (
+    <button
+      className={'icon-button members-toggle' + (membersHidden ? '' : ' on')}
+      aria-label={membersHidden ? 'Mostrar a lista de pessoas' : 'Ocultar a lista de pessoas'}
+      title={membersHidden ? 'Mostrar pessoas' : 'Ocultar pessoas'}
+      aria-pressed={!membersHidden}
+      onClick={toggleMembers}
+    >
+      <Users size={18} />
+    </button>
   );
+  const persons = useMemo<Person[]>(() => {
+    // Em que canal cada pessoa está agora, entre os canais que esta conta enxerga.
+    const where: Record<string, { channel: string; live: boolean }> = {};
+    for (const [channelId, room] of Object.entries(presence)) {
+      const channel = data.channels[channelId]?.name || channelId;
+      for (const id of room.members) where[id] ??= { channel, live: false };
+      for (const id of Object.keys(room.streams)) where[id] = { channel, live: true };
+    }
+    return data.directory
+      .filter((id) => data.profiles[id])
+      .map((id) => {
+        const role = Object.keys(data.memberRoles[id] || {}).find((r) => data.roleDefs[r]);
+        return {
+          id,
+          name: data.profiles[id].displayName,
+          photo: data.avatars[id],
+          // Quem está num canal está online, mesmo que a marca de presença ainda não tenha chegado.
+          online: id === uid || Boolean(data.presenceOf[id]?.online) || Boolean(where[id]),
+          seen: data.presenceOf[id]?.seen || 0,
+          channel: where[id]?.channel,
+          live: where[id]?.live,
+          color: role ? data.roleDefs[role].color : undefined,
+        };
+      });
+  }, [data, presence, uid]);
   const nameOf = useCallback(
     (id: string) => data.profiles[id]?.displayName || 'Participante',
     [data.profiles],
@@ -303,7 +405,14 @@ function Community({ uid }: { uid: string }) {
 
   const channelName = data.channels[room]?.name || room;
   return (
-    <div className={'app' + (menuOpen ? ' menu-open' : '') + (sidebarHidden ? ' sidebar-hidden' : '')}>
+    <div
+      className={
+        'app' +
+        (menuOpen ? ' menu-open' : '') +
+        (sidebarHidden ? ' sidebar-hidden' : '') +
+        (membersHidden ? '' : ' members-open')
+      }
+    >
       <UpdateBanner live={Object.keys(snapshot.local).length > 0} />
       {/* No celular a barra lateral vira um menu que abre por cima. */}
       <button className="menu-backdrop" aria-label="Fechar menu" onClick={() => setMenuOpen(false)} />
@@ -356,7 +465,10 @@ function Community({ uid }: { uid: string }) {
               )
             }
             onProfile={() => setShowProfile(true)}
-            onSignOut={() => void live.leave().then(() => signOutAccount())}
+            onSignOut={() => {
+              stopPresence.current();
+              void live.leave().then(() => signOutAccount());
+            }}
           />
         }
       />
@@ -369,7 +481,7 @@ function Community({ uid }: { uid: string }) {
           <strong>{room ? channelName : 'Nimbo'}</strong>
           {Object.keys(snapshot.local).length > 0 && <span className="live-pill">AO VIVO</span>}
         </header>
-        {adminOpen && (staff || data.netAdmins[uid]) ? (
+        {adminOpen && (staff || data.netAdmins[uid] || Object.keys(data.managers[uid] || {}).length > 0) ? (
           <AdminPanel
             key={adminTab || 'admin'}
             uid={uid}
@@ -395,16 +507,30 @@ function Community({ uid }: { uid: string }) {
             onPreviews={live.previews}
             onRetry={live.retry}
             lead={sidebarToggle}
+            tail={membersToggle}
           />
         ) : (
           <div className="home">
             {sidebarHidden && <div className="home-lead">{sidebarToggle}</div>}
+            <div className="home-tail">{membersToggle}</div>
             <img src="/nimbo-icon-256.png" alt="" />
             <h1>Olá, {nickname}</h1>
-            <p className="muted">Escolha um canal na barra lateral para assistir às lives ou transmitir.</p>
+            <p className="muted">
+              {allowedChannels.length || staff
+                ? 'Escolha um canal na barra lateral para assistir às lives ou transmitir.'
+                : 'Você ainda não participa de nenhum grupo. Peça o link de convite a quem cuida do grupo.'}
+            </p>
+            <DownloadApp hint />
           </div>
         )}
       </main>
+      <button className="members-backdrop" aria-label="Fechar a lista de pessoas" onClick={toggleMembers} />
+      <MemberList
+        uid={uid}
+        people={persons}
+        onMenu={(event, memberId) => setMenu({ at: menuAt(event), target: { kind: 'member', memberId } })}
+        onClose={toggleMembers}
+      />
 
       {settings && (
         <ChannelSettings
@@ -458,6 +584,70 @@ function Community({ uid }: { uid: string }) {
               setMenu(null);
               setAdminTab('roles');
               setAdminOpen(true);
+            },
+            rename: async (memberId) => {
+              setMenu(null);
+              const chosen = community.profiles[memberId]?.displayName || people.profiles[memberId]?.displayName || '';
+              const current = data.nicks[memberId] || '';
+              const name = await dialogs.prompt({
+                title: 'Apelido',
+                label: chosen ? `Como ${chosen} aparece para todo mundo (vazio volta ao nome que a pessoa escolheu)` : 'Apelido',
+                initial: current,
+                confirmLabel: 'Salvar',
+                validate: (v) => (v.trim() ? nicknameError(v) : ''),
+              });
+              if (name === null) return;
+              await setNick(memberId, name.trim() || null).then(
+                () => toast.success(name.trim() ? 'Apelido salvo' : 'Apelido removido'),
+                (e) => toast.error(e),
+              );
+            },
+            ban: async (memberId) => {
+              setMenu(null);
+              const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+              const ok = await dialogs.confirm({
+                title: `Banir ${name}?`,
+                message: `${name} sai da comunidade agora, perde o nível e os cargos, e não consegue pedir para entrar de novo. Dá para desfazer em Gerenciar comunidade → Membros → Banidos.`,
+                confirmLabel: 'Banir',
+                danger: true,
+              });
+              if (ok)
+                await banMember(memberId, name, data.memberRoles[memberId]).then(
+                  () => toast.success(`${name} foi banido`),
+                  (e) => toast.error(e),
+                );
+            },
+            kick: async (memberId, roleId) => {
+              setMenu(null);
+              const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+              const role = data.roleDefs[roleId]?.name || 'o grupo';
+              const ok = await dialogs.confirm({
+                title: `Tirar ${name} de ${role}?`,
+                message: `${name} deixa de ver os canais e as pessoas de ${role}. Pode pedir para entrar de novo pelo convite.`,
+                confirmLabel: 'Tirar',
+                danger: true,
+              });
+              if (ok)
+                await setMemberRole(memberId, roleId, false).then(
+                  () => toast.success(`${name} saiu de ${role}`),
+                  (e) => toast.error(e),
+                );
+            },
+            block: async (memberId, roleId) => {
+              setMenu(null);
+              const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+              const role = data.roleDefs[roleId]?.name || 'o grupo';
+              const ok = await dialogs.confirm({
+                title: `Bloquear ${name} em ${role}?`,
+                message: `${name} sai de ${role} e não consegue pedir para entrar nele de novo.`,
+                confirmLabel: 'Bloquear',
+                danger: true,
+              });
+              if (ok)
+                await blockFromRole(memberId, roleId).then(
+                  () => toast.success(`${name} foi bloqueado em ${role}`),
+                  (e) => toast.error(e),
+                );
             },
             toast,
           })}
