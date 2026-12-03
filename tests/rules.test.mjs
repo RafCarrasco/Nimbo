@@ -337,6 +337,22 @@ describe('salas', () => {
     await assertFails(get(ref(member(), 'rooms/geral/members')));
     await assertSucceeds(get(ref(admin(), 'rooms/geral/members')));
   });
+  test('categoria padrão presa a um cargo: Geral e Competitivo só para quem tem o cargo', async () => {
+    // É o que "Fechar neste cargo" grava. Quem entra depois, por convite de outro grupo, não vê nem
+    // entra nas lives de quem já estava. "outro" tem o cargo trampo; "member" só faculdade; "admin" nenhum.
+    await env.withSecurityRulesDisabled((ctx) =>
+      set(ref(ctx.database(), 'community/categoryRoles/lives'), ['trampo']),
+    );
+    await assertSucceeds(get(ref(as('outro'), 'rooms/geral/members')));
+    await assertSucceeds(get(ref(as('outro'), 'rooms/competitivo/streams')));
+    await assertFails(get(ref(member(), 'rooms/geral/members')));
+    await assertFails(get(ref(member(), 'rooms/geral/streams')));
+    await assertFails(get(ref(member(), 'rooms/competitivo/members')));
+    await assertFails(set(ref(member(), 'rooms/geral/members/member'), { joinedAt: 1 }));
+    // Administrador sem o cargo também fica de fora; só o proprietário passa por cima de cargos.
+    await assertFails(get(ref(admin(), 'rooms/geral/members')));
+    await assertSucceeds(get(ref(owner(), 'rooms/geral/members')));
+  });
   test('canal desativado ou inexistente não abre', async () => {
     await assertFails(get(ref(owner(), 'rooms/off/members')));
     await assertFails(get(ref(owner(), 'rooms/fantasma/members')));
