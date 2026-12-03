@@ -4,6 +4,7 @@ import { googleCredentialForDesktop, signInGoogle, signOutAccount } from '../ses
 import { desktop } from '../desktop';
 import { errorMessage } from '../lib/errors';
 import { NicknameForm } from './Modals';
+import { DownloadApp } from './DownloadApp';
 
 function Gate({ children }: { children: React.ReactNode }) {
   return (
@@ -80,20 +81,25 @@ export function LoginScreen({ error }: { error: string }) {
       )}
       <small className="muted">O acesso depende da aprovação de um administrador.</small>
       {(message || error) && <p className="field-error">{message || error}</p>}
+      <DownloadApp />
     </Gate>
   );
 }
 
-export function PendingScreen({ email }: { email: string }) {
+export function PendingScreen({ email, invited, banned }: { email: string; invited?: boolean; banned?: boolean }) {
   return (
     <Gate>
-      <h1>Quase lá</h1>
+      <h1>{banned ? 'Acesso bloqueado' : 'Quase lá'}</h1>
       <div className="pending">
         <Clock size={20} />
         <div>
-          <strong>Aguardando aprovação</strong>
+          <strong>{banned ? 'Esta conta não pode entrar' : 'Aguardando aprovação'}</strong>
           <span className="muted">
-            Sua solicitação foi enviada. Esta tela atualiza sozinha quando um administrador liberar o acesso.
+            {banned
+              ? 'O dono da comunidade bloqueou o acesso desta conta. Se foi engano, fale com ele.'
+              : invited
+                ? 'Seu pedido foi enviado para quem cuida do grupo do convite. Esta tela atualiza sozinha quando aprovarem.'
+                : 'Sua solicitação foi enviada. Esta tela atualiza sozinha quando um administrador liberar o acesso.'}
           </span>
         </div>
       </div>
@@ -101,6 +107,7 @@ export function PendingScreen({ email }: { email: string }) {
       <button className="button ghost" onClick={() => void signOutAccount()}>
         Usar outra conta
       </button>
+      {!banned && <DownloadApp />}
     </Gate>
   );
 }

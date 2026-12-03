@@ -32,9 +32,10 @@ Vale o que está em `scripts/build-rules.mjs` (gera `database.rules.json`); a in
   ids dos próprios cargos e perfil e foto de uma pessoa por vez, pelo id (o id só aparece para quem divide um
   canal com ela). No site isso é `useCommunity` (lista para o proprietário, item a item para os demais) e
   `usePeople`.
-- **Só o proprietário vê o sistema de cargos** (pedido do dono em 17/11/2026). Nome, cor e quem tem cada cargo
-  (`roleDefs`, `roleMembers`) só ele lê, nem quem tem o cargo. Na tela, os demais não veem cadeado, nome de cargo
-  nem cor de cargo, e o administrador configura canais só pela visão geral e pelo nível mínimo.
+- **Só o proprietário vê o sistema de cargos inteiro** (pedido do dono em 17/11/2026). Desde 03/12/2026 há duas
+  aberturas, as duas presas a um cargo: quem **tem** o cargo lê a lista de pessoas dele (`roleMembers/{id}`, só
+  ids: é a barra de pessoas), e quem **cuida** do cargo lê também nome e cor (`roleDefs/{id}`). Ninguém lê nada
+  de um cargo que não é dele. Na tela, quem não cuida de grupo não vê cadeado, nome de cargo nem cor de cargo.
 - **Interface** (estilo Discord): botão direito na pessoa (cargos, nível, revogar), no canal e na categoria
   (editar, permissões, excluir); engrenagem abre a janela de configurações (`ChannelSettings.tsx`, com rascunho e
   barra de salvar); Gerenciar comunidade → Cargos é o editor (`RoleEditor.tsx`: Exibição, Acesso, Membros).
@@ -42,6 +43,34 @@ Vale o que está em `scripts/build-rules.mjs` (gera `database.rules.json`); a in
   que tinha sido recusado é pedido de novo), e o app só tira alguém do canal depois de 3 s sem acesso.
 - Continuam legíveis por qualquer membro aprovado, por conterem só ids: `categoryIds`, `channelIds`,
   `categoryRoles`, `channelRoles`, `categoryAccess`, `channelAccess`.
+
+## Grupos: pessoas, quem cuida e convites (03/12/2026)
+Um cargo funciona como um **ambiente**: pessoas, canais e quem cuida dele. Serve para abrir o Nimbo a gente que o
+dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é regra do banco; a tela só espelha.
+
+- **Barra de pessoas** (`MemberList.tsx`, à direita): online e offline. Cada um vê quem divide um cargo com ele; o
+  proprietário vê todos os aprovados. Presença em `community/presence/{uid}` (`sessions/{sid}` enquanto a conexão
+  durar, `seen` na saída): só a própria conta grava, um aprovado lê uma pessoa por vez, o proprietário lista.
+- **Quem cuida de um grupo** (`community/managers/{uid}/{roleId}`, só o proprietário grava): `accept` aprova os
+  pedidos do grupo; `members` tira gente do grupo e bloqueia a volta. Não vê outros cargos, outras pessoas nem
+  outros canais, não muda nível e não bane da comunidade. Quem recebe um grupo para cuidar entra nele junto.
+- **Convite** (`community/invites/{code}` → cargo; `roleInvites/{roleId}` guarda o código atual): o link é
+  `/?convite=CODE`. Quem entra por ele deixa o pedido em `requests/{uid}` (o dono vê) e em
+  `roleRequests/{roleId}/{uid}` (quem cuida vê). Aprovar pelo grupo libera a conta **e** dá só aquele cargo, na
+  mesma gravação. Gerar um convite novo invalida o anterior.
+- **Banir** (`community/banned/{uid}`, só o proprietário): tira aprovação, nível e cargos e recusa pedidos novos.
+  **Bloquear num grupo** (`roleBans/{roleId}/{uid}`): tira do cargo e recusa pedido para aquele cargo.
+- **Apelido** (`community/nicks/{uid}`, só o proprietário): aparece no lugar do nome que a pessoa escolheu.
+- **Fechar o que já existe**: categoria sem cargo marcado continua aberta a todo aprovado. Em Cargos → Acesso, a
+  caixa "Fechar o que está aberto neste cargo" põe os membros de hoje no cargo e prende a ele as categorias abertas
+  (`lockIntoRole`). A aba Canais mostra "só X" ou "aberta a todos" em cada categoria.
+- **Administrador que não é o dono** só cria categoria já presa a um cargo de que cuida, e canal só dentro de
+  categoria que enxerga.
+- **Baixar o app**: `DownloadApp.tsx` aponta para o instalador do Release mais recente; só aparece no navegador.
+
+Limites conhecidos: os ids de categorias e canais e as listas `categoryRoles`/`channelRoles` seguem legíveis por
+qualquer aprovado (só ids, sem nome nem conteúdo); quem cuida de grupo não renomeia pessoas nem revoga aprovação; o
+app nativo (`feat/full-rust`) ainda não tem a barra de pessoas nem estas telas.
 
 ## Segurança e rollout
 Esta branch prepara UI e serviços. **Não publique regras permissivas nem ofereça administração em produção sem testes de regras**. A autenticação anônima atual não é um sistema de identidade seguro para administrar usuários, pois IDs podem mudar quando o usuário limpa dados locais. Antes de liberar controles administrativos, implementar login durável (Google/email), provisionamento seguro de owner e regras testadas no emulator. O acesso de pessoas e canais restritos deve ser validado no banco, nunca só pela interface.

@@ -30,19 +30,23 @@ import {
   roleLabel,
   isStaff,
   visibleChannelNames,
+  unbanMember,
   watchApprovedMembers,
+  watchBanned,
   watchRequests,
   DEFAULT_CATEGORY_ID,
   type AccessRequest,
+  type Ban,
   type CommunityRole,
 } from '../community';
 import type { CommunityData } from '../hooks/useCommunity';
 import type { SettingsTarget } from './ChannelSettings';
 import { RoleEditor } from './RoleEditor';
+import { GroupAdmin } from './GroupAdmin';
 import { useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
 
-export type AdminTab = 'members' | 'requests' | 'roles' | 'channels' | 'network';
+export type AdminTab = 'members' | 'requests' | 'roles' | 'channels' | 'network' | 'group';
 type Tab = AdminTab;
 const nameRule = (v: string) =>
   v.trim().length < 2 || v.trim().length > 32 ? 'Use de 2 a 32 caracteres.' : '';
@@ -68,9 +72,15 @@ export function AdminPanel({
   const owner = data.roles[uid] === 'owner';
   const staff = isStaff(data.roles[uid] || 'member');
   const network = owner || Boolean(data.netAdmins[uid]);
-  const [tab, setTab] = useState<Tab>(initialTab ?? (owner ? 'requests' : staff ? 'channels' : 'network'));
+  // Quem cuida de algum cargo sem ser o proprietário: vê só o painel dos grupos dele.
+  const managed = owner ? [] : Object.keys(data.managers[uid] || {}).filter((roleId) => data.roleDefs[roleId]);
+  const manager = managed.length > 0;
+  const [tab, setTab] = useState<Tab>(
+    initialTab ?? (owner ? 'requests' : manager ? 'group' : staff ? 'channels' : 'network'),
+  );
   const [requests, setRequests] = useState<Record<string, AccessRequest>>({});
   const [approved, setApproved] = useState<Record<string, boolean>>({});
+  const [banned, setBanned] = useState<Record<string, Ban>>({});
   const [busy, setBusy] = useState('');
   // Grupos marcados em cada solicitação, para aprovar a pessoa já dentro deles.
   const [picked, setPicked] = useState<Record<string, Record<string, true>>>({});
@@ -79,7 +89,11 @@ export function AdminPanel({
 
   useEffect(() => {
     if (!owner) return;
-    const offs = [watchRequests(setRequests, toast.error), watchApprovedMembers(setApproved, toast.error)];
+    const offs = [
+      watchRequests(setRequests, toast.error),
+      watchApprovedMembers(setApproved, toast.error),
+      watchBanned(setBanned),
+    ];
     return () => offs.forEach((off) => off());
   }, [owner, toast]);
 
@@ -95,10 +109,14 @@ export function AdminPanel({
     }
   };
 
-  const pending = Object.entries(requests).filter(([id]) => !approved[id]);
+  // Quem ainda não entrou, e quem já é membro mas pediu, por convite, um grupo que ainda não tem.
+  const pending = Object.entries(requests).filter(
+    ([id, request]) => !approved[id] || Boolean(request.roleId && !data.memberRoles[id]?.[request.roleId]),
+  );
   // Só quem está aprovado: quem teve o acesso revogado sai da lista (o nome e a foto ficam guardados).
   const memberIds = Object.keys(approved).filter((id) => approved[id]);
   const tabs: Array<[Tab, string, number?]> = [
+    ...(manager ? ([['group', managed.length > 1 ? 'Meus grupos' : 'Meu grupo']] as Array<[Tab, string]>) : []),
     ...(owner ? ([['requests', 'Solicitações', pending.length]] as Array<[Tab, string, number]>) : []),
     ...(owner ? ([['members', 'Membros']] as Array<[Tab, string]>) : []),
     ...(owner ? ([['roles', 'Cargos']] as Array<[Tab, string]>) : []),
@@ -135,6 +153,8 @@ export function AdminPanel({
         ))}
       </div>
 
+      {tab === 'group' && manager && <GroupAdmin uid={uid} data={data} onMemberMenu={onMemberMenu} />}
+
       {tab === 'requests' && (
         <div className="admin-list">
           {pending.length === 0 && <p className="empty muted">Nenhuma solicitação pendente.</p>}
@@ -145,19 +165,25 @@ export function AdminPanel({
             </p>
           )}
           {pending.map(([id, request]) => {
-            const chosen = roleEntries.filter(([roleId]) => picked[id]?.[roleId]);
+            // Quem veio por convite já chega com o cargo do convite marcado (dá para desmarcar).
+            const marks = picked[id] ?? (request.roleId && data.roleDefs[request.roleId] ? { [request.roleId]: true as const } : {});
+            const chosen = roleEntries.filter(([roleId]) => marks[roleId]);
             return (
             <div className="admin-row" key={id}>
-              <span className="avatar">{request.email.slice(0, 1).toUpperCase()}</span>
+              <span className="avatar">{(request.name || request.email).slice(0, 1).toUpperCase()}</span>
               <div className="admin-row-text">
-                <strong>{request.email}</strong>
+                <strong>{request.name || request.email}</strong>
                 <small className="muted">
+                  {request.name ? request.email + ' · ' : ''}
                   Pediu acesso em {new Date(request.createdAt).toLocaleString('pt-BR')}
+                  {request.roleId && data.roleDefs[request.roleId]
+                    ? ` · pelo convite de ${data.roleDefs[request.roleId].name}`
+                    : ''}
                 </small>
                 {roleEntries.length > 0 && (
                   <div className="role-chips">
                     {roleEntries.map(([roleId, def]) => {
-                      const on = Boolean(picked[id]?.[roleId]);
+                      const on = Boolean(marks[roleId]);
                       return (
                         <button
                           key={roleId}
@@ -168,7 +194,7 @@ export function AdminPanel({
                           title={on ? 'Não entrar neste grupo' : 'Entrar já neste grupo'}
                           onClick={() =>
                             setPicked((old) => {
-                              const mine = { ...old[id] };
+                              const mine = { ...marks };
                               if (on) delete mine[roleId];
                               else mine[roleId] = true;
                               return { ...old, [id]: mine };
@@ -186,7 +212,7 @@ export function AdminPanel({
               <button
                 className="button ghost"
                 disabled={busy !== ''}
-                onClick={() => void run('reject:' + id, () => rejectRequest(id), 'Solicitação recusada')}
+                onClick={() => void run('reject:' + id, () => rejectRequest(id, request.roleId), 'Solicitação recusada')}
               >
                 Recusar
               </button>
@@ -200,6 +226,7 @@ export function AdminPanel({
                       approveMember(
                         id,
                         chosen.map(([roleId]) => roleId),
+                        request.roleId,
                       ),
                     chosen.length
                       ? 'Acesso liberado em ' + chosen.map(([, def]) => def.name).join(', ')
@@ -335,10 +362,37 @@ export function AdminPanel({
         </div>
       )}
 
+      {tab === 'members' && owner && Object.keys(banned).length > 0 && (
+        <div className="admin-list">
+          <span className="option-label">BANIDOS ({Object.keys(banned).length})</span>
+          <p className="muted admin-note">Quem está aqui não consegue pedir para entrar. Desbanir só devolve o direito de pedir.</p>
+          {Object.entries(banned).map(([id, ban]) => {
+            const name = data.profiles[id]?.displayName || ban.name || 'Pessoa';
+            return (
+              <div className="admin-row" key={id}>
+                <Avatar photo={data.avatars[id]} name={name} />
+                <div className="admin-row-text">
+                  <strong>{name}</strong>
+                  <small className="muted">Banido em {new Date(ban.at).toLocaleString('pt-BR')}</small>
+                </div>
+                <button
+                  className="button ghost"
+                  disabled={busy !== ''}
+                  onClick={() => void run('unban:' + id, () => unbanMember(id), `${name} pode pedir para entrar de novo`)}
+                >
+                  Desbanir
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {tab === 'network' && network && <NetworkSettings uid={uid} owner={owner} data={data} />}
 
       {tab === 'roles' && owner && (
         <RoleEditor
+          uid={uid}
           data={data}
           members={sortedMembers.filter((id) => (data.roles[id] || 'member') !== 'owner')}
           nameOf={nameOfMember}
@@ -356,10 +410,13 @@ export function AdminPanel({
                 validate: nameRule,
                 confirmLabel: 'Criar',
               });
-              if (name) await run('cat', () => createCategory(uid, name), 'Categoria criada');
+              // Quem não é o proprietário cria a categoria já dentro de um grupo de que cuida.
+              if (name) await run('cat', () => createCategory(uid, name, owner ? [] : managed.slice(0, 1)), 'Categoria criada');
             }}
+            disabled={!owner && !manager}
+            title={!owner && !manager ? 'Só quem cuida de um grupo cria categorias' : undefined}
           >
-            <FolderPlus size={16} /> Nova categoria
+            <FolderPlus size={16} /> Nova categoria{!owner && manager ? ` em ${data.roleDefs[managed[0]].name}` : ''}
           </button>
           {Object.entries(data.categories)
             .sort((a, b) => a[1].order - b[1].order)
@@ -367,10 +424,28 @@ export function AdminPanel({
               const channels = Object.entries(data.channels).filter(
                 ([, c]) => (c.categoryId || DEFAULT_CATEGORY_ID) === categoryId,
               );
+              // Quem enxerga a categoria: os cargos marcados nela, ou todo mundo que foi aprovado.
+              const seenBy = (data.categoryRoles[categoryId] || []).map((r) => data.roleDefs[r]?.name).filter(Boolean);
+              const hasRoles = Object.keys(data.roleDefs).length > 0;
               return (
                 <div className="admin-group" key={categoryId}>
                   <div className="admin-group-head">
-                    <strong>{category.name}</strong>
+                    <span className="admin-group-title">
+                      <strong>{category.name}</strong>
+                      {seenBy.length > 0 ? (
+                        <small className="scope-tag">só {seenBy.join(', ')}</small>
+                      ) : (
+                        hasRoles &&
+                        !(data.categoryRoles[categoryId] || []).length && (
+                          <small
+                            className="scope-tag warn"
+                            title="Qualquer pessoa aprovada vê esta categoria, de qualquer grupo. Para fechar, abra Cargos → Acesso."
+                          >
+                            aberta a todos
+                          </small>
+                        )
+                      )}
+                    </span>
                     <span className="row-actions visible">
                       <button
                         className="icon-button tiny"

@@ -16,7 +16,15 @@ import { auth, firebaseConfig, useEmulators } from './firebase';
 import { desktop, desktopSignIn } from './desktop';
 
 export const observeUser = (fn: (user: User | null) => void) => onAuthStateChanged(auth, fn);
-export const signOutAccount = () => signOut(auth);
+export const signOutAccount = () => {
+  // O convite guardado é de quem estava usando este navegador: a próxima conta não herda o pedido.
+  try {
+    localStorage.removeItem('nimbo.invite');
+  } catch {
+    // Sem armazenamento: nada guardado.
+  }
+  return signOut(auth);
+};
 
 const provider = new GoogleAuthProvider();
 provider.setCustomParameters({ prompt: 'select_account' });

@@ -129,7 +129,7 @@ export function Sidebar({
       <header className="sidebar-head">
         <img className="brand-mark" src="/nimbo-icon-128.png" alt="" />
         <strong>Nimbo</strong>
-        {(staff || data.netAdmins[uid]) && (
+        {(staff || data.netAdmins[uid] || Object.keys(data.managers[uid] || {}).length > 0) && (
           <button
             className={'icon-button' + (adminOpen ? ' on' : '')}
             aria-label="Gerenciar comunidade"

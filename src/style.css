@@ -2577,3 +2577,254 @@ button.member-row:hover:not(:disabled),
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ---------- Barra de pessoas (direita) ---------- */
+.app.members-open {
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--members-width, 248px);
+}
+.app.members-open.sidebar-hidden {
+  grid-template-columns: minmax(0, 1fr) var(--members-width, 248px);
+}
+.members {
+  display: none;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--sidebar);
+  border-left: 1px solid var(--border);
+}
+.members-open .members {
+  display: flex;
+}
+.members-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 56px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+}
+/* No computador a barra fecha pelo botão de pessoas do topo; o X é do celular. */
+.members-close {
+  display: none;
+}
+.members-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 8px 14px;
+}
+.members-scroll ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.members-title {
+  margin: 14px 8px 4px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+.members-empty {
+  margin: 14px 8px;
+  font-size: 13px;
+}
+.person {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.person:hover,
+.person:focus-visible {
+  background: var(--surface-2);
+}
+.person.off {
+  opacity: 0.5;
+}
+.person.off:hover,
+.person.off:focus-visible {
+  opacity: 1;
+}
+.person-avatar {
+  position: relative;
+  flex: none;
+  display: flex;
+}
+.status-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--sidebar);
+  border-radius: 50%;
+  background: #5b6478;
+}
+.status-dot.on {
+  background: #3ecf8e;
+}
+.person-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+.person-text strong {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.person-text small {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.person-live {
+  color: var(--live);
+}
+.members-toggle.on {
+  background: var(--surface-2);
+}
+.home-tail {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+.members-backdrop {
+  display: none;
+}
+@media (max-width: 1040px) {
+  /* Tela estreita: a barra de pessoas abre por cima, à direita, e não tira espaço da live. */
+  .app.members-open,
+  .app.members-open.sidebar-hidden {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  }
+  .app.members-open.sidebar-hidden {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .members-open .members {
+    position: fixed;
+    inset: 0 0 0 auto;
+    z-index: 30;
+    width: min(280px, 86vw);
+    box-shadow: -18px 0 40px rgba(0, 0, 0, 0.45);
+  }
+  .members-close {
+    display: inline-flex;
+  }
+  .members-open .members-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 29;
+    border: 0;
+    background: rgba(4, 7, 15, 0.6);
+  }
+}
+@media (max-width: 760px) {
+  .app.members-open,
+  .app.members-open.sidebar-hidden {
+    grid-template-columns: 1fr;
+  }
+}
+.stage-tail {
+  display: flex;
+  margin-left: auto;
+}
+
+/* ---------- Administração por grupo ---------- */
+.group-admin {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 860px;
+}
+.group-admin h3 {
+  margin: 0;
+  font-size: 20px;
+}
+.admin-list.compact {
+  gap: 8px;
+}
+/* Baixar o app (só no navegador). */
+.download-app {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.download-app a.button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  text-decoration: none;
+}
+.admin-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.scope-tag {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.scope-tag.warn {
+  border-color: color-mix(in srgb, #f5b93f 55%, transparent);
+  color: #f5b93f;
+}
+.invite-box,
+.lock-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.invite-row {
+  display: flex;
+  gap: 8px;
+}
+.invite-row input {
+  flex: 1;
+  min-width: 0;
+}
+.invite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.manager-row {
+  flex-wrap: wrap;
+}
+.check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+}
