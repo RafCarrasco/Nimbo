@@ -70,6 +70,34 @@ const adminOver = (visible) => and(approvedAdmin, or(isOwner, visible));
 const accessWrite = (visible) =>
   and(adminOver(visible), or(isOwner, and("data.val() !== 'owner'", "newData.val() !== 'owner'")));
 const own = (uidVar) => and(approved, `auth.uid === ${uidVar}`);
+
+// Gerentes de um cargo: pessoas que o proprietário escolhe para cuidar de UM grupo, sem ver os outros.
+//   accept:  aprova e recusa os pedidos de entrada feitos para aquele cargo (por convite);
+//   members: tira pessoas daquele cargo e bloqueia a volta delas a ele.
+// Ficam em community/managers/{uid}/{cargo}/{accept|members}: cada um lê só a própria entrada.
+const manages = (roleId, perm) =>
+  `root.child('community/managers').child(auth.uid).child(${roleId}).child('${perm}').val() === true`;
+const managesAny = (roleId) => `root.child('community/managers').child(auth.uid).child(${roleId}).exists()`;
+const notOwner = (uidVar) => `root.child('community/roles').child(${uidVar}).val() !== 'owner'`;
+const isBanned = (uidExpr) => `root.child('community/banned').child(${uidExpr}).exists()`;
+// O pedido de entrada de alguém aponta para um cargo (veio por convite) e quem está agindo aceita por ele.
+const requestRole = (uidVar) => `root.child('community/requests').child(${uidVar}).child('roleId')`;
+const acceptsRequestOf = (uidVar) =>
+  and(`${requestRole(uidVar)}.exists()`, manages(`${requestRole(uidVar)}.val()`, 'accept'));
+// Entrada num cargo dada por um gerente: só para quem pediu aquele cargo. Saída: só com a permissão de
+// pessoas, e nunca o proprietário.
+const managerGrant = (roleVar, uidVar) =>
+  and(
+    approved,
+    or(
+      and(
+        manages(roleVar, 'accept'),
+        'newData.val() === true',
+        `root.child('community/roleRequests').child(${roleVar}).child(${uidVar}).exists()`,
+      ),
+      and(manages(roleVar, 'members'), '!newData.exists()', notOwner(uidVar)),
+    ),
+  );
 const noOtherFields = { $other: { '.validate': false } };
 const str = (field, min, max) =>
   and(
@@ -226,26 +254,201 @@ const rules = {
         '.read': and(google, isOwner),
         $uid: {
           '.read': and(google, 'auth.uid === $uid'),
-          // O proprietário não pode revogar a própria aprovação por acidente.
-          '.write': and(approvedOwner, or('$uid !== auth.uid', 'newData.val() === true')),
+          // O proprietário não pode revogar a própria aprovação por acidente. Gerente só aprova quem
+          // pediu o cargo dele. Ninguém aprova quem está banido sem antes tirar o banimento.
+          '.write': or(
+            and(
+              approvedOwner,
+              or('$uid !== auth.uid', 'newData.val() === true'),
+              or('newData.val() !== true', `!${isBanned('$uid')}`),
+            ),
+            and(approved, 'newData.val() === true', acceptsRequestOf('$uid'), `!${isBanned('$uid')}`),
+          ),
           '.validate': 'newData.isBoolean()',
         },
       },
+      // Pedido de entrada. Sem convite, só o proprietário vê. Com convite (invite + roleId), também
+      // aparece na fila do cargo (roleRequests) para quem aceita por ele.
       requests: {
         '.read': and(google, isOwner),
         $uid: {
+          '.read': and(google, 'auth.uid === $uid'),
           '.write': or(
-            and(google, 'auth.uid === $uid', "auth.token.email === newData.child('email').val()"),
+            and(
+              google,
+              'auth.uid === $uid',
+              "auth.token.email === newData.child('email').val()",
+              `!${isBanned('auth.uid')}`,
+            ),
+            and(google, 'auth.uid === $uid', '!newData.exists()'),
             and(approvedOwner, '!newData.exists()'),
+            and(
+              approved,
+              '!newData.exists()',
+              "data.child('roleId').exists()",
+              manages("data.child('roleId').val()", 'accept'),
+            ),
           ),
           '.validate': and(
             "newData.hasChildren(['email','createdAt'])",
             "newData.child('email').isString()",
             "newData.child('createdAt').isNumber()",
+            // O cargo pedido tem de ser o do convite, e a pessoa não pode estar bloqueada nele.
+            or(
+              "(!newData.child('invite').exists() && !newData.child('roleId').exists())",
+              and(
+                "newData.child('invite').isString()",
+                "newData.child('roleId').isString()",
+                "root.child('community/invites').child(newData.child('invite').val()).child('roleId').val() === newData.child('roleId').val()",
+                "!root.child('community/roleBans').child(newData.child('roleId').val()).child($uid).exists()",
+              ),
+            ),
           ),
-          email: { '.validate': 'newData.isString()' },
+          email: { '.validate': 'newData.isString() && newData.val().length <= 200' },
+          createdAt: { '.validate': 'newData.isNumber()' },
+          // Nome da conta Google, para quem aprova reconhecer a pessoa.
+          name: { '.validate': 'newData.isString() && newData.val().length <= 60' },
+          invite: { '.validate': 'newData.isString() && newData.val().length <= 40' },
+          roleId: { '.validate': 'newData.isString() && newData.val().length <= 40' },
+          ...noOtherFields,
+        },
+      },
+      // A fila de cada cargo: o mesmo pedido, gravado junto por quem pede, onde o gerente daquele
+      // cargo consegue ler (ele não lê `requests`, que mostraria os pedidos dos outros grupos).
+      roleRequests: {
+        '.read': approvedOwner,
+        $roleId: {
+          '.read': and(approved, or(isOwner, manages('$roleId', 'accept'))),
+          $uid: {
+            '.write': or(
+              and(
+                google,
+                'auth.uid === $uid',
+                'newData.exists()',
+                "newData.parent().parent().parent().child('requests').child($uid).child('roleId').val() === $roleId",
+              ),
+              and(google, 'auth.uid === $uid', '!newData.exists()'),
+              and(approvedOwner, '!newData.exists()'),
+              and(approved, '!newData.exists()', manages('$roleId', 'accept')),
+            ),
+            '.validate': and(
+              "newData.hasChildren(['email','createdAt'])",
+              "newData.child('email').val() === auth.token.email",
+              "newData.child('createdAt').isNumber()",
+            ),
+            email: { '.validate': 'newData.isString() && newData.val().length <= 200' },
+            createdAt: { '.validate': 'newData.isNumber()' },
+            name: { '.validate': 'newData.isString() && newData.val().length <= 60' },
+            ...noOtherFields,
+          },
+        },
+      },
+      // Convite de um cargo: um código que leva o pedido de entrada para a fila daquele cargo. Quem
+      // tem o código lê só para qual cargo ele é (um id, sem nome). Cria e apaga: o proprietário ou
+      // quem aceita pedidos daquele cargo.
+      invites: {
+        '.read': approvedOwner,
+        $code: {
+          '.read': google,
+          '.write': and(
+            approved,
+            or(
+              isOwner,
+              and('newData.exists()', manages("newData.child('roleId').val()", 'accept')),
+              and('!newData.exists()', manages("data.child('roleId').val()", 'accept')),
+            ),
+          ),
+          '.validate': and(
+            "newData.hasChildren(['roleId','createdBy','createdAt'])",
+            "newData.child('roleId').isString()",
+            "root.child('community/roleDefs').child(newData.child('roleId').val()).exists()",
+            "newData.child('createdBy').val() === auth.uid",
+            "newData.child('createdAt').isNumber()",
+            '$code.length >= 12 && $code.length <= 40',
+          ),
+          roleId: { '.validate': 'newData.isString()' },
+          createdBy: { '.validate': 'newData.isString()' },
           createdAt: { '.validate': 'newData.isNumber()' },
           ...noOtherFields,
+        },
+      },
+      // O convite em vigor de cada cargo (o código), para quem cuida do cargo copiar o link.
+      roleInvites: {
+        '.read': approvedOwner,
+        $roleId: {
+          '.read': and(approved, or(isOwner, manages('$roleId', 'accept'))),
+          '.write': and(approved, or(isOwner, manages('$roleId', 'accept'))),
+          '.validate': and(
+            'newData.isString()',
+            // O código tem de ser de um convite deste cargo (que pode estar sendo criado nesta mesma gravação).
+            "newData.parent().parent().child('invites').child(newData.val()).child('roleId').val() === $roleId",
+          ),
+        },
+      },
+      // Quem cuida de cada cargo e com qual permissão. Só o proprietário escolhe; cada um lê a própria.
+      managers: {
+        '.read': approvedOwner,
+        $uid: {
+          '.read': own('$uid'),
+          '.write': approvedOwner,
+          $roleId: {
+            '.validate': 'newData.hasChildren()',
+            accept: { '.validate': 'newData.val() === true' },
+            members: { '.validate': 'newData.val() === true' },
+            ...noOtherFields,
+          },
+        },
+      },
+      // Banidos da comunidade: só o proprietário. Quem está aqui não pede acesso nem é aprovado.
+      banned: {
+        '.read': approvedOwner,
+        $uid: {
+          '.read': and(google, 'auth.uid === $uid'),
+          '.write': and(approvedOwner, '$uid !== auth.uid'),
+          '.validate': "newData.hasChildren(['at']) && newData.child('at').isNumber()",
+          at: { '.validate': 'newData.isNumber()' },
+          // Nome guardado na hora, para a lista de banidos fazer sentido depois.
+          name: { '.validate': 'newData.isString() && newData.val().length <= 60' },
+          ...noOtherFields,
+        },
+      },
+      // Bloqueados de um cargo: não conseguem pedir a entrada nele de novo. Proprietário ou quem
+      // gerencia as pessoas daquele cargo.
+      roleBans: {
+        '.read': approvedOwner,
+        $roleId: {
+          '.read': and(approved, or(isOwner, manages('$roleId', 'members'))),
+          $uid: {
+            '.write': and(approved, or(isOwner, manages('$roleId', 'members')), notOwner('$uid')),
+            '.validate': 'newData.isNumber()',
+          },
+        },
+      },
+      // Quem está com o Nimbo aberto: cada sessão marca a própria entrada e ela some quando a conexão
+      // cai. `seen` é a última vez em que a pessoa esteve online. Lido uma pessoa por vez, pelo id.
+      presence: {
+        '.read': approvedOwner,
+        $uid: {
+          '.read': approved,
+          // Só conta aprovada marca presença: quem só fez login (ou foi banido) não grava nada aqui.
+          // Apagar a própria sessão vale sempre, para a marca não ficar presa em quem perdeu o acesso.
+          sessions: {
+            $sid: {
+              '.write': and(google, 'auth.uid === $uid', or('!newData.exists()', approved)),
+              '.validate': 'newData.val() === true && $sid.length <= 24',
+            },
+          },
+          seen: { '.write': and(approved, 'auth.uid === $uid'), '.validate': 'newData.isNumber()' },
+          ...noOtherFields,
+        },
+      },
+      // Apelido dado pelo proprietário: aparece no lugar do nome que a pessoa escolheu.
+      nicks: {
+        '.read': approvedOwner,
+        $uid: {
+          '.read': approved,
+          '.write': approvedOwner,
+          '.validate': 'newData.isString() && newData.val().length >= 3 && newData.val().length <= 24',
         },
       },
       // Só o proprietário lista a comunidade inteira (níveis, perfis, fotos, grupos). Os demais leem o
@@ -357,7 +560,18 @@ const rules = {
       categories: {
         $id: {
           '.read': and(approved, categoryVisible('$id')),
-          '.write': and(adminOver(or('!data.exists()', categoryVisible('$id'))), `$id !== '${DEFAULT_CATEGORY}'`),
+          // Administrador que não é o proprietário só cria categoria já presa a um cargo de que ele cuida
+          // (gravado junto em categoryRoles): sem isso ela nasceria aberta a todos os grupos.
+          '.write': and(
+            adminOver(or('!data.exists()', categoryVisible('$id'))),
+            `$id !== '${DEFAULT_CATEGORY}'`,
+            or(
+              isOwner,
+              'data.exists()',
+              '!newData.exists()',
+              "newData.parent().parent().child('categoryRoles').child($id).child('0').exists()",
+            ),
+          ),
           '.validate': and(
             "newData.hasChildren(['name','createdAt','createdBy','order'])",
             str('name', 2, 32),
@@ -370,9 +584,17 @@ const rules = {
       channels: {
         $channel: {
           '.read': and(approved, channelVisible('$channel')),
+          // Canal novo de quem não é o proprietário: só dentro de uma categoria que a pessoa enxerga.
           '.write': and(
             adminOver(or('!data.exists()', channelVisible('$channel'))),
             ...SYSTEM_CHANNELS.map((id) => `$channel !== '${id}'`),
+            or(
+              isOwner,
+              'data.exists()',
+              '!newData.exists()',
+              and("newData.child('categoryId').exists()", categoryVisible("newData.child('categoryId').val()")),
+              and("!newData.child('categoryId').exists()", categoryVisible(`'${DEFAULT_CATEGORY}'`)),
+            ),
           ),
           '.validate': and(
             "newData.hasChildren(['name','description','createdBy','createdAt','visibility','enabled'])",
@@ -400,6 +622,8 @@ const rules = {
       roleDefs: {
         '.read': approvedOwner,
         $roleId: {
+          // Quem cuida de um cargo lê o nome e a cor dele (e só dele).
+          '.read': and(approved, managesAny('$roleId')),
           '.write': approvedOwner,
           '.validate': and(
             "newData.hasChildren(['name','color','createdAt'])",
@@ -420,17 +644,19 @@ const rules = {
         $uid: {
           '.read': own('$uid'),
           '.write': approvedOwner,
-          $roleId: { '.validate': 'newData.val() === true' },
+          // Gerente: põe no cargo dele quem pediu a entrada, e tira quem está nele.
+          $roleId: { '.write': managerGrant('$roleId', '$uid'), '.validate': 'newData.val() === true' },
         },
       },
-      // O mesmo dado ao contrário (cargo → pessoas), gravado junto pelo proprietário: quem tem o cargo
-      // vê os colegas daquele grupo (a cor do nome), e só daquele.
-      // Quem tem cada cargo: só o proprietário (ver roleDefs).
+      // O mesmo dado ao contrário (cargo → pessoas). Quem tem o cargo vê os colegas daquele grupo (é a
+      // lista de pessoas da barra da direita), e quem cuida do cargo também. Ninguém lê a lista de um
+      // cargo que não é dele: um grupo não enumera o outro. Nome e cor do cargo continuam em roleDefs.
       roleMembers: {
         '.read': approvedOwner,
         $roleId: {
+          '.read': and(approved, or(hasRole('$roleId'), managesAny('$roleId'))),
           '.write': approvedOwner,
-          $uid: { '.validate': 'newData.val() === true' },
+          $uid: { '.write': managerGrant('$roleId', '$uid'), '.validate': 'newData.val() === true' },
         },
       },
       ...Object.fromEntries(
@@ -439,7 +665,22 @@ const rules = {
           {
             '.read': approved,
             $id: {
-              '.write': approvedOwner,
+              // Além do proprietário: o administrador que está criando a categoria, e só com cargos de
+              // que ele cuida (ver categories).
+              '.write':
+                key === 'categoryRoles'
+                  ? or(
+                      approvedOwner,
+                      and(
+                        approvedAdmin,
+                        "!root.child('community/categories').child($id).exists()",
+                        "newData.child('0').exists()",
+                        ...slots.map((i) =>
+                          or(`!newData.child('${i}').exists()`, managesAny(`newData.child('${i}').val()`)),
+                        ),
+                      ),
+                    )
+                  : approvedOwner,
               $slot: {
                 '.validate': and(or(...slots.map((i) => `$slot === '${i}'`)), 'newData.isString()'),
               },

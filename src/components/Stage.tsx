@@ -50,6 +50,7 @@ export function Stage({
   onPreviews,
   onRetry,
   lead,
+  tail,
 }: {
   uid: string;
   channelName: string;
@@ -63,6 +64,8 @@ export function Stage({
   onRetry: (id: string) => void;
   // Botão à esquerda do nome do canal (ocultar ou mostrar a barra lateral).
   lead?: ReactNode;
+  // Fica no fim do cabeçalho, à direita (o botão da lista de pessoas).
+  tail?: ReactNode;
 }) {
   const [layout, setLayout] = useState<'grid' | 'focus'>('grid');
   const [focused, setFocused] = useState('');
@@ -227,6 +230,7 @@ export function Stage({
             </button>
           </div>
         )}
+        {tail && <span className="stage-tail">{tail}</span>}
       </header>
       <div className="stage-area" ref={area}>
         {cards ? (

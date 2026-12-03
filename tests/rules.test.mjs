@@ -37,7 +37,11 @@ beforeEach(async () => {
   await env.withSecurityRulesDisabled(async (ctx) => {
     await set(ref(ctx.database(), '/'), {
       community: {
-        approved: { owner: true, admin: true, member: true, outro: true, anon: true },
+        approved: { owner: true, admin: true, member: true, outro: true, anon: true, gerente: true, porteiro: true },
+        // gerente: aceita pedidos e cuida das pessoas do cargo "trampo". porteiro: só aceita pedidos.
+        managers: { gerente: { trampo: { accept: true, members: true } }, porteiro: { trampo: { accept: true } } },
+        invites: { 'convite-trampo-0001': { roleId: 'trampo', createdBy: 'owner', createdAt: 1 } },
+        roleInvites: { trampo: 'convite-trampo-0001' },
         roles: { owner: 'owner', admin: 'admin', member: 'member' },
         profiles: {
           member: { displayName: 'Membro', createdAt: 1, updatedAt: 1 },
@@ -572,9 +576,11 @@ describe('cargos personalizados (grupos)', () => {
     await assertFails(get(ref(member(), 'community/memberRoles')));
     await assertFails(get(ref(admin(), 'community/memberRoles')));
     await assertSucceeds(get(ref(owner(), 'community/memberRoles')));
-    // Quem tem cada cargo: só o proprietário, nem os colegas do mesmo grupo.
-    await assertFails(get(ref(member(), 'community/roleMembers/faculdade')));
+    // Quem tem cada cargo: os colegas do mesmo grupo veem a lista dele (é a barra de pessoas), e só dele.
+    await assertSucceeds(get(ref(member(), 'community/roleMembers/faculdade')));
     await assertFails(get(ref(member(), 'community/roleMembers/trampo')));
+    await assertSucceeds(get(ref(as('outro'), 'community/roleMembers/trampo')));
+    await assertFails(get(ref(as('outro'), 'community/roleMembers/faculdade')));
     await assertFails(get(ref(member(), 'community/roleMembers')));
     await assertFails(get(ref(admin(), 'community/roleMembers/faculdade')));
     await assertSucceeds(get(ref(owner(), 'community/roleMembers')));
@@ -600,7 +606,7 @@ describe('cargos personalizados (grupos)', () => {
     await assertSucceeds(get(ref(member(), 'community/netAdmins/member')));
     await assertFails(get(ref(member(), 'community/netAdmins/admin')));
   });
-  test('o índice cargo → pessoas é só do proprietário', async () => {
+  test('o índice cargo → pessoas: só o proprietário grava; quem ganha o cargo passa a ler o dele', async () => {
     await assertFails(set(ref(member(), 'community/roleMembers/trampo/member'), true));
     await assertFails(set(ref(admin(), 'community/roleMembers/trampo/admin'), true));
     await assertFails(set(ref(owner(), 'community/roleMembers/trampo/member'), 'sim'));
@@ -610,8 +616,8 @@ describe('cargos personalizados (grupos)', () => {
         'roleMembers/trampo/member': true,
       }),
     );
-    // Ganhar o cargo não dá acesso à lista de quem tem: continua só do proprietário.
-    await assertFails(get(ref(member(), 'community/roleMembers/trampo')));
+    // Antes de ganhar o cargo a lista era recusada (ver o teste acima); agora é dele também.
+    await assertSucceeds(get(ref(member(), 'community/roleMembers/trampo')));
     await assertSucceeds(get(ref(member(), 'community/memberRoles/member')));
     await assertSucceeds(get(ref(owner(), 'community/roleMembers/trampo')));
     await assertSucceeds(
@@ -672,5 +678,289 @@ describe('cargos personalizados (grupos)', () => {
     );
     await assertFails(set(ref(owner(), 'community/categoryRoles/grupoA'), { 7: 'trampo' }));
     await assertFails(set(ref(owner(), 'community/memberRoles/member/trampo'), 'sim'));
+  });
+});
+
+describe('gerentes de cargo', () => {
+  test('cada um lê só a própria gerência; só o proprietário escolhe gerentes', async () => {
+    await assertSucceeds(get(ref(as('gerente'), 'community/managers/gerente')));
+    await assertFails(get(ref(as('gerente'), 'community/managers/porteiro')));
+    await assertFails(get(ref(as('gerente'), 'community/managers')));
+    await assertSucceeds(get(ref(owner(), 'community/managers')));
+    await assertFails(set(ref(as('gerente'), 'community/managers/gerente/faculdade'), { accept: true }));
+    await assertFails(set(ref(admin(), 'community/managers/admin/trampo'), { accept: true }));
+    await assertSucceeds(set(ref(owner(), 'community/managers/member/faculdade'), { accept: true }));
+    await assertFails(set(ref(owner(), 'community/managers/member/faculdade'), { accept: true, tudo: true }));
+    await assertFails(set(ref(owner(), 'community/managers/member/faculdade'), { accept: 'sim' }));
+  });
+  test('gerente vê o cargo dele (nome, cor e pessoas) e nada dos outros', async () => {
+    await assertSucceeds(get(ref(as('gerente'), 'community/roleDefs/trampo')));
+    await assertSucceeds(get(ref(as('gerente'), 'community/roleMembers/trampo')));
+    await assertFails(get(ref(as('gerente'), 'community/roleDefs/faculdade')));
+    await assertFails(get(ref(as('gerente'), 'community/roleMembers/faculdade')));
+    await assertFails(get(ref(as('gerente'), 'community/roleDefs')));
+    await assertFails(get(ref(as('gerente'), 'community/roleMembers')));
+    await assertFails(get(ref(as('gerente'), 'community/memberRoles/member')));
+    await assertFails(get(ref(as('gerente'), 'community/requests')));
+    // Não vê o que é do outro grupo.
+    await assertFails(get(ref(as('gerente'), 'community/categories/grupoA')));
+    await assertFails(get(ref(as('gerente'), 'rooms/canalA/members')));
+    // E não mexe no cargo em si.
+    await assertFails(update(ref(as('gerente'), 'community/roleDefs/trampo'), { name: 'Meu' }));
+  });
+  test('gerente tira pessoas do cargo dele; quem só aceita pedidos não tira', async () => {
+    const leave = { 'memberRoles/outro/trampo': null, 'roleMembers/trampo/outro': null };
+    await assertFails(update(ref(as('porteiro'), 'community'), leave));
+    await assertFails(update(ref(member(), 'community'), leave));
+    await assertSucceeds(update(ref(as('gerente'), 'community'), leave));
+    // Nunca de outro cargo, e nunca pondo alguém que não pediu.
+    await assertFails(
+      update(ref(as('gerente'), 'community'), { 'memberRoles/member/faculdade': null, 'roleMembers/faculdade/member': null }),
+    );
+    await assertFails(
+      update(ref(as('gerente'), 'community'), { 'memberRoles/member/trampo': true, 'roleMembers/trampo/member': true }),
+    );
+    await assertFails(set(ref(as('gerente'), 'community/memberRoles/gerente/faculdade'), true));
+  });
+  test('gerente não tira o proprietário nem mexe em nível, aprovação ou apelido', async () => {
+    await env.withSecurityRulesDisabled((ctx) =>
+      update(ref(ctx.database(), 'community'), { 'memberRoles/owner/trampo': true, 'roleMembers/trampo/owner': true }),
+    );
+    await assertFails(
+      update(ref(as('gerente'), 'community'), { 'memberRoles/owner/trampo': null, 'roleMembers/trampo/owner': null }),
+    );
+    await assertFails(set(ref(as('gerente'), 'community/roles/outro'), 'admin'));
+    await assertFails(set(ref(as('gerente'), 'community/approved/outro'), false));
+    await assertFails(remove(ref(as('gerente'), 'community/approved/outro')));
+    await assertFails(set(ref(as('gerente'), 'community/nicks/outro'), 'Apelido'));
+    await assertFails(set(ref(as('gerente'), 'community/banned/outro'), { at: 1 }));
+  });
+});
+
+describe('convites e pedidos por cargo', () => {
+  const request = (uid, extra = {}) => ({ email: uid + '@example.com', createdAt: 1, ...extra });
+  const invited = { invite: 'convite-trampo-0001', roleId: 'trampo' };
+  const ask = (uid) =>
+    update(ref(as(uid), 'community'), {
+      ['requests/' + uid]: request(uid, { ...invited, name: 'Pessoa Nova' }),
+      ['roleRequests/trampo/' + uid]: request(uid, { name: 'Pessoa Nova' }),
+    });
+  test('quem tem o código lê para qual cargo é; ninguém lista os convites', async () => {
+    await assertSucceeds(get(ref(as('novo'), 'community/invites/convite-trampo-0001')));
+    await assertFails(get(ref(as('novo'), 'community/invites')));
+    await assertFails(get(ref(as('gerente'), 'community/invites')));
+    await assertFails(get(ref(env.unauthenticatedContext().database(), 'community/invites/convite-trampo-0001')));
+    // O código em vigor: só quem aceita pedidos do cargo (e o proprietário).
+    await assertSucceeds(get(ref(as('porteiro'), 'community/roleInvites/trampo')));
+    await assertFails(get(ref(member(), 'community/roleInvites/trampo')));
+    await assertFails(get(ref(as('porteiro'), 'community/roleInvites/faculdade')));
+  });
+  test('pedido com convite entra na fila do cargo; o cargo tem de ser o do convite', async () => {
+    await assertSucceeds(ask('novo'));
+    // Cargo diferente do convite, convite inexistente ou fila de outro cargo: recusado.
+    await assertFails(set(ref(as('nova2'), 'community/requests/nova2'), request('nova2', { ...invited, roleId: 'faculdade' })));
+    await assertFails(set(ref(as('nova2'), 'community/requests/nova2'), request('nova2', { invite: 'nao-existe-00000', roleId: 'trampo' })));
+    await assertFails(set(ref(as('nova2'), 'community/requests/nova2'), request('nova2', { roleId: 'trampo' })));
+    await assertFails(
+      update(ref(as('nova2'), 'community'), {
+        'requests/nova2': request('nova2', invited),
+        'roleRequests/faculdade/nova2': request('nova2'),
+      }),
+    );
+    // Sem pedido apontando para o cargo, ninguém entra na fila dele.
+    await assertFails(set(ref(as('nova2'), 'community/roleRequests/trampo/nova2'), request('nova2')));
+    // Nem em nome de outra pessoa.
+    await assertFails(set(ref(as('nova2'), 'community/roleRequests/trampo/novo'), request('novo')));
+    // Pedido sem convite continua valendo (só o proprietário vê).
+    await assertSucceeds(set(ref(as('nova2'), 'community/requests/nova2'), request('nova2')));
+  });
+  test('a fila de um cargo é lida só por quem aceita pedidos dele', async () => {
+    await ask('novo');
+    await assertSucceeds(get(ref(as('porteiro'), 'community/roleRequests/trampo')));
+    await assertSucceeds(get(ref(as('gerente'), 'community/roleRequests/trampo')));
+    await assertSucceeds(get(ref(owner(), 'community/roleRequests')));
+    await assertFails(get(ref(as('porteiro'), 'community/roleRequests/faculdade')));
+    await assertFails(get(ref(as('porteiro'), 'community/roleRequests')));
+    await assertFails(get(ref(member(), 'community/roleRequests/trampo')));
+    await assertFails(get(ref(as('outro'), 'community/roleRequests/trampo')));
+    await assertFails(get(ref(as('porteiro'), 'community/requests')));
+    // Quem pediu lê o próprio pedido.
+    await assertSucceeds(get(ref(as('novo'), 'community/requests/novo')));
+    await assertFails(get(ref(as('nova2'), 'community/requests/novo')));
+  });
+  test('quem aceita pedidos aprova a pessoa só no cargo que ela pediu', async () => {
+    await ask('novo');
+    const approve = (extra = {}) => ({
+      'approved/novo': true,
+      'memberRoles/novo/trampo': true,
+      'roleMembers/trampo/novo': true,
+      'roleRequests/trampo/novo': null,
+      'requests/novo': null,
+      ...extra,
+    });
+    // Quem não aceita por este cargo não aprova.
+    await assertFails(update(ref(member(), 'community'), approve()));
+    await assertFails(update(ref(admin(), 'community'), approve()));
+    // Nem dá outro cargo, nível ou gerência de carona.
+    await assertFails(update(ref(as('porteiro'), 'community'), approve({ 'memberRoles/novo/faculdade': true })));
+    await assertFails(update(ref(as('porteiro'), 'community'), approve({ 'roles/novo': 'admin' })));
+    await assertFails(update(ref(as('porteiro'), 'community'), approve({ 'managers/novo/trampo': { accept: true } })));
+    await assertSucceeds(update(ref(as('porteiro'), 'community'), approve()));
+    // Aprovada, a pessoa vê o grupo dela e só ele.
+    await assertSucceeds(get(ref(as('novo'), 'community/categories/grupoB')));
+    await assertSucceeds(get(ref(as('novo'), 'community/roleMembers/trampo')));
+    await assertFails(get(ref(as('novo'), 'community/categories/grupoA')));
+    await assertFails(get(ref(as('novo'), 'community/roleMembers/faculdade')));
+  });
+  test('quem aceita pedidos não aprova quem não pediu o cargo dele', async () => {
+    // "pending" pediu sem convite: só o proprietário decide.
+    await assertFails(set(ref(as('porteiro'), 'community/approved/pending'), true));
+    await assertFails(
+      update(ref(as('porteiro'), 'community'), {
+        'approved/pending': true,
+        'memberRoles/pending/trampo': true,
+        'roleMembers/trampo/pending': true,
+      }),
+    );
+    await assertFails(remove(ref(as('porteiro'), 'community/requests/pending')));
+  });
+  test('recusar: quem aceita pedidos do cargo apaga o pedido; a pessoa pode desistir', async () => {
+    await ask('novo');
+    const reject = { 'roleRequests/trampo/novo': null, 'requests/novo': null };
+    await assertFails(update(ref(member(), 'community'), reject));
+    await assertSucceeds(update(ref(as('porteiro'), 'community'), reject));
+    await ask('novo');
+    await assertSucceeds(update(ref(as('novo'), 'community'), reject));
+  });
+  test('convite: o proprietário e quem aceita pedidos do cargo criam e trocam; o código é do cargo', async () => {
+    const invite = (by, roleId = 'trampo') => ({ roleId, createdBy: by, createdAt: 2 });
+    const swap = (by, roleId = 'trampo') => ({
+      'invites/convite-trampo-0002': invite(by, roleId),
+      'invites/convite-trampo-0001': null,
+      ['roleInvites/' + roleId]: 'convite-trampo-0002',
+    });
+    await assertFails(update(ref(member(), 'community'), swap('member')));
+    await assertFails(update(ref(as('porteiro'), 'community'), swap('porteiro', 'faculdade')));
+    await assertFails(set(ref(as('porteiro'), 'community/invites/curto'), invite('porteiro')));
+    await assertFails(set(ref(as('porteiro'), 'community/invites/convite-trampo-0003'), invite('owner')));
+    await assertFails(set(ref(owner(), 'community/invites/convite-fantasma-01'), invite('owner', 'nao-existe')));
+    // O código em vigor não pode apontar para convite de outro cargo.
+    await assertFails(set(ref(as('porteiro'), 'community/roleInvites/trampo'), 'nao-existe-00000'));
+    await assertSucceeds(update(ref(as('porteiro'), 'community'), swap('porteiro')));
+    await assertSucceeds(set(ref(owner(), 'community/invites/convite-facul-00001'), invite('owner', 'faculdade')));
+    await assertSucceeds(remove(ref(owner(), 'community/invites/convite-facul-00001')));
+  });
+});
+
+describe('banimento', () => {
+  test('só o proprietário bane; banido não pede acesso nem é aprovado', async () => {
+    await assertFails(set(ref(as('gerente'), 'community/banned/outro'), { at: 1 }));
+    await assertFails(set(ref(admin(), 'community/banned/outro'), { at: 1 }));
+    await assertFails(set(ref(owner(), 'community/banned/owner'), { at: 1 }));
+    await assertSucceeds(
+      update(ref(owner(), 'community'), {
+        'banned/pending': { at: 1, name: 'Pendente' },
+        'requests/pending': null,
+      }),
+    );
+    await assertFails(set(ref(pending(), 'community/requests/pending'), { email: 'pending@example.com', createdAt: 2 }));
+    await assertFails(set(ref(owner(), 'community/approved/pending'), true));
+    // O banido sabe que está banido; os outros não leem a lista.
+    await assertSucceeds(get(ref(pending(), 'community/banned/pending')));
+    await assertFails(get(ref(member(), 'community/banned/pending')));
+    await assertFails(get(ref(as('gerente'), 'community/banned')));
+    await assertSucceeds(get(ref(owner(), 'community/banned')));
+    // Tirar o banimento devolve o direito de pedir.
+    await assertSucceeds(remove(ref(owner(), 'community/banned/pending')));
+    await assertSucceeds(set(ref(pending(), 'community/requests/pending'), { email: 'pending@example.com', createdAt: 2 }));
+  });
+  test('bloqueio num cargo: quem cuida das pessoas dele bloqueia; o bloqueado não pede aquele cargo de novo', async () => {
+    await assertFails(set(ref(as('porteiro'), 'community/roleBans/trampo/outro'), 1));
+    await assertFails(set(ref(as('gerente'), 'community/roleBans/faculdade/member'), 1));
+    await assertFails(set(ref(as('gerente'), 'community/roleBans/trampo/owner'), 1));
+    await assertSucceeds(
+      update(ref(as('gerente'), 'community'), {
+        'memberRoles/outro/trampo': null,
+        'roleMembers/trampo/outro': null,
+        'roleBans/trampo/outro': 1,
+      }),
+    );
+    await assertSucceeds(get(ref(as('gerente'), 'community/roleBans/trampo')));
+    await assertFails(get(ref(as('porteiro'), 'community/roleBans/trampo')));
+    await assertFails(
+      set(ref(as('outro'), 'community/requests/outro'), {
+        email: 'outro@example.com',
+        createdAt: 3,
+        invite: 'convite-trampo-0001',
+        roleId: 'trampo',
+      }),
+    );
+    await assertSucceeds(remove(ref(as('gerente'), 'community/roleBans/trampo/outro')));
+  });
+});
+
+describe('presença e apelidos', () => {
+  test('cada um marca a própria presença; aprovados leem uma pessoa por vez', async () => {
+    await assertSucceeds(set(ref(member(), 'community/presence/member/sessions/s1'), true));
+    await assertSucceeds(set(ref(member(), 'community/presence/member/seen'), 123));
+    await assertFails(set(ref(member(), 'community/presence/outro/sessions/s1'), true));
+    await assertFails(set(ref(member(), 'community/presence/member/sessions/s1'), 'sim'));
+    await assertFails(set(ref(member(), 'community/presence/member/outra'), 1));
+    await assertSucceeds(get(ref(as('outro'), 'community/presence/member')));
+    await assertFails(get(ref(as('outro'), 'community/presence')));
+    await assertFails(get(ref(pending(), 'community/presence/member')));
+    await assertSucceeds(get(ref(owner(), 'community/presence')));
+    await assertSucceeds(remove(ref(member(), 'community/presence/member/sessions/s1')));
+  });
+  test('conta sem aprovação não grava presença, mas apaga a própria sessão', async () => {
+    await assertFails(set(ref(pending(), 'community/presence/pending/sessions/s1'), true));
+    await assertFails(set(ref(pending(), 'community/presence/pending/seen'), 123));
+    await assertFails(set(ref(pending(), 'community/presence/pending'), { seen: 1 }));
+    // Ficou uma sessão de quando a conta ainda tinha acesso: ela mesma consegue tirar.
+    await env.withSecurityRulesDisabled((ctx) =>
+      set(ref(ctx.database(), 'community/presence/pending/sessions/velha'), true),
+    );
+    await assertSucceeds(remove(ref(pending(), 'community/presence/pending/sessions/velha')));
+  });
+  test('apelido: só o proprietário dá; aprovados leem um por vez', async () => {
+    await assertFails(set(ref(member(), 'community/nicks/member'), 'Eu Mesmo'));
+    await assertFails(set(ref(admin(), 'community/nicks/member'), 'Apelido'));
+    await assertFails(set(ref(owner(), 'community/nicks/member'), 'ab'));
+    await assertSucceeds(set(ref(owner(), 'community/nicks/member'), 'Apelido'));
+    await assertSucceeds(get(ref(as('outro'), 'community/nicks/member')));
+    await assertFails(get(ref(as('outro'), 'community/nicks')));
+    await assertFails(get(ref(pending(), 'community/nicks/member')));
+    await assertSucceeds(remove(ref(owner(), 'community/nicks/member')));
+  });
+});
+
+describe('administrador de um grupo', () => {
+  const category = { name: 'Nova', createdAt: 1, createdBy: 'admin', order: 9 };
+  test('administrador que não é o proprietário só cria categoria presa a um cargo de que ele cuida', async () => {
+    const create = (roles) => ({
+      'categories/novacat': category,
+      'categoryIds/novacat': 9,
+      ...(roles ? { 'categoryRoles/novacat': roles } : {}),
+    });
+    // Aberta a todos, ou presa a um cargo que não é dele: recusada.
+    await assertFails(update(ref(admin(), 'community'), create()));
+    await assertFails(update(ref(admin(), 'community'), create(['trampo'])));
+    await env.withSecurityRulesDisabled((ctx) =>
+      update(ref(ctx.database(), 'community'), { 'managers/admin/trampo': { accept: true }, 'memberRoles/admin/trampo': true }),
+    );
+    await assertFails(update(ref(admin(), 'community'), create(['faculdade'])));
+    await assertFails(update(ref(admin(), 'community'), create(['trampo', 'faculdade'])));
+    await assertSucceeds(update(ref(admin(), 'community'), create(['trampo'])));
+    // Depois de criada, os cargos dela são do proprietário.
+    await assertFails(set(ref(admin(), 'community/categoryRoles/novacat'), null));
+    await assertFails(set(ref(admin(), 'community/categoryRoles/grupoB'), ['trampo', 'faculdade']));
+    await assertSucceeds(update(ref(owner(), 'community'), create()));
+  });
+  test('canal novo só dentro de categoria que a pessoa enxerga', async () => {
+    const channel = { name: 'Xis', description: '', createdBy: 'admin', createdAt: 1, visibility: 'public', enabled: true };
+    await assertFails(set(ref(admin(), 'community/channels/escondido'), { ...channel, categoryId: 'grupoB' }));
+    await assertFails(set(ref(admin(), 'community/channels/escondido'), { ...channel, categoryId: 'vipcat' }));
+    await assertSucceeds(set(ref(admin(), 'community/channels/aberto'), { ...channel, categoryId: 'lives' }));
+    await assertSucceeds(set(ref(owner(), 'community/channels/dodono'), { ...channel, categoryId: 'grupoB' }));
   });
 });
