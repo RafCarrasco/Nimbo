@@ -430,9 +430,15 @@ const rules = {
         '.read': approvedOwner,
         $uid: {
           '.read': approved,
-          '.write': and(google, 'auth.uid === $uid'),
-          sessions: { $sid: { '.validate': 'newData.val() === true && $sid.length <= 24' } },
-          seen: { '.validate': 'newData.isNumber()' },
+          // Só conta aprovada marca presença: quem só fez login (ou foi banido) não grava nada aqui.
+          // Apagar a própria sessão vale sempre, para a marca não ficar presa em quem perdeu o acesso.
+          sessions: {
+            $sid: {
+              '.write': and(google, 'auth.uid === $uid', or('!newData.exists()', approved)),
+              '.validate': 'newData.val() === true && $sid.length <= 24',
+            },
+          },
+          seen: { '.write': and(approved, 'auth.uid === $uid'), '.validate': 'newData.isNumber()' },
           ...noOtherFields,
         },
       },

@@ -209,13 +209,14 @@
         ".read": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('community/approved').child(auth.uid).val() === true) && root.child('community/roles').child(auth.uid).val() === 'owner')",
         "$uid": {
           ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('community/approved').child(auth.uid).val() === true)",
-          ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
           "sessions": {
             "$sid": {
+              ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && (!newData.exists() || (auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('community/approved').child(auth.uid).val() === true)))",
               ".validate": "newData.val() === true && $sid.length <= 24"
             }
           },
           "seen": {
+            ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('community/approved').child(auth.uid).val() === true) && auth.uid === $uid)",
             ".validate": "newData.isNumber()"
           },
           "$other": {

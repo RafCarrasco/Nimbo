@@ -912,6 +912,16 @@ describe('presença e apelidos', () => {
     await assertSucceeds(get(ref(owner(), 'community/presence')));
     await assertSucceeds(remove(ref(member(), 'community/presence/member/sessions/s1')));
   });
+  test('conta sem aprovação não grava presença, mas apaga a própria sessão', async () => {
+    await assertFails(set(ref(pending(), 'community/presence/pending/sessions/s1'), true));
+    await assertFails(set(ref(pending(), 'community/presence/pending/seen'), 123));
+    await assertFails(set(ref(pending(), 'community/presence/pending'), { seen: 1 }));
+    // Ficou uma sessão de quando a conta ainda tinha acesso: ela mesma consegue tirar.
+    await env.withSecurityRulesDisabled((ctx) =>
+      set(ref(ctx.database(), 'community/presence/pending/sessions/velha'), true),
+    );
+    await assertSucceeds(remove(ref(pending(), 'community/presence/pending/sessions/velha')));
+  });
   test('apelido: só o proprietário dá; aprovados leem um por vez', async () => {
     await assertFails(set(ref(member(), 'community/nicks/member'), 'Eu Mesmo'));
     await assertFails(set(ref(admin(), 'community/nicks/member'), 'Apelido'));
