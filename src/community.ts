@@ -669,7 +669,16 @@ export async function requestAccessWith(uid: string, email: string, name: string
       if (sent) return roleId;
     }
   }
-  if (plain) await set(ref(db, 'community/requests/' + uid), base);
+  if (!plain) return '';
+  // Sem convite nesta sessão: um pedido que já existe fica como está. O convite pode ter sido aberto
+  // em outro lugar (no navegador, e agora a pessoa entrou pelo app): regravar apagaria o cargo pedido,
+  // e quem cuida do grupo não conseguiria mais aprovar.
+  const current = await get(ref(db, 'community/requests/' + uid)).then(
+    (s) => s.val() as { roleId?: unknown } | null,
+    () => null,
+  );
+  if (current) return typeof current.roleId === 'string' ? current.roleId : '';
+  await set(ref(db, 'community/requests/' + uid), base);
   return '';
 }
 export const watchRoleRequests = (roleId: string, cb: (v: Record<string, RoleRequest>) => void) =>
