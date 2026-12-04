@@ -28,6 +28,7 @@ import {
 import { useAuth } from './hooks/useAuth';
 import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
 import { Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
+import { useAutoIdle } from './hooks/useAutoIdle';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
 import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './live/capture';
@@ -139,6 +140,8 @@ function Community({ uid, email }: { uid: string; email: string }) {
   });
   const { snapshot } = live;
   useRoomSounds(snapshot, status === 'dnd');
+  // Ausente automático: só para quem está "online"; transmitindo, ninguém fica ausente.
+  useAutoIdle(uid, status === 'online', Object.keys(snapshot.local).length > 0);
   const room = snapshot.room;
 
   // Lives abertas no palco, por chave "uid:screen" / "uid:camera".
