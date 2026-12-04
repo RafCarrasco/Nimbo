@@ -22,6 +22,7 @@ import {
   deleteCategory,
   deleteChannel,
   editChannel,
+  moveChannel,
   isSystemChannel,
   rejectRequest,
   renameCategory,
@@ -499,7 +500,11 @@ export function AdminPanel({
                                 danger: true,
                               });
                               if (ok)
-                                await run('dcat', () => deleteCategory(categoryId), 'Categoria excluída');
+                                await run(
+                                  'dcat',
+                                  () => deleteCategory(categoryId, data.categoryRoles[categoryId]),
+                                  'Categoria excluída',
+                                );
                             }}
                           >
                             <Trash2 size={14} />
@@ -522,7 +527,13 @@ export function AdminPanel({
                           onChange={(e) =>
                             void run(
                               'move',
-                              () => editChannel(id, { categoryId: e.target.value }),
+                              () =>
+                                moveChannel(
+                                  id,
+                                  channel.categoryId || DEFAULT_CATEGORY_ID,
+                                  e.target.value,
+                                  Boolean(data.channelRoles[id]?.length),
+                                ),
                               'Canal movido',
                             )
                           }
@@ -571,7 +582,12 @@ export function AdminPanel({
                                 confirmLabel: 'Excluir',
                                 danger: true,
                               });
-                              if (ok) await run('dch', () => deleteChannel(id), 'Canal excluído');
+                              if (ok)
+                                await run(
+                                  'dch',
+                                  () => deleteChannel(id, channel.categoryId || DEFAULT_CATEGORY_ID, data.channelRoles[id]),
+                                  'Canal excluído',
+                                );
                             }}
                           >
                             <Trash2 size={14} />

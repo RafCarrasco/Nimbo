@@ -53,8 +53,16 @@ beforeEach(async () => {
           grupoA: { name: 'Faculdade', createdAt: 1, createdBy: 'owner', order: 2 },
           grupoB: { name: 'Trampo', createdAt: 1, createdBy: 'owner', order: 3 },
         },
-        categoryIds: { vipcat: 1, grupoA: 2, grupoB: 3 },
-        channelIds: { staff: true, vip: true, off: true, canalA: true, canalB: true },
+        // Índices: categoryIds só tem categoria sem cargo; as de um cargo ficam em roleCategories, e os
+        // canais em categoryChannels (ou em roleChannels, quando o canal tem cargo próprio).
+        categoryIds: { vipcat: 1 },
+        roleCategories: { faculdade: { grupoA: true }, trampo: { grupoB: true } },
+        categoryChannels: {
+          lives: { staff: true, off: true },
+          vipcat: { vip: true },
+          grupoA: { canalA: true },
+          grupoB: { canalB: true },
+        },
         roleDefs: {
           faculdade: { name: 'Faculdade', color: '#7c6cff', createdAt: 1 },
           trampo: { name: 'Trampo', color: '#3ecf8e', createdAt: 1 },
@@ -563,9 +571,12 @@ describe('cargos personalizados (grupos)', () => {
     };
     await assertFails(set(ref(admin(), 'community/channels/canalB'), channel));
     await assertFails(update(ref(admin(), 'community/channels/canalB'), { name: 'Hackeado' }));
-    await assertFails(update(ref(admin(), 'community'), { 'channels/canalB': null, 'channelIds/canalB': null }));
-    await assertFails(remove(ref(admin(), 'community/channelIds/canalB')));
-    await assertFails(remove(ref(admin(), 'community/categoryIds/grupoB')));
+    await assertFails(
+      update(ref(admin(), 'community'), { 'channels/canalB': null, 'categoryChannels/grupoB/canalB': null }),
+    );
+    await assertFails(remove(ref(admin(), 'community/categoryChannels/grupoB/canalB')));
+    await assertFails(remove(ref(admin(), 'community/categoryChannels/grupoB')));
+    await assertFails(remove(ref(admin(), 'community/roleCategories/trampo/grupoB')));
     await assertFails(update(ref(admin(), 'community/categories/grupoB'), { name: 'Hackeado' }));
     await assertFails(set(ref(admin(), 'community/channelAccess/canalB'), 'admin'));
     await assertFails(set(ref(admin(), 'community/categoryAccess/grupoB'), 'admin'));
@@ -578,10 +589,12 @@ describe('cargos personalizados (grupos)', () => {
     await assertSucceeds(
       update(ref(admin(), 'community'), {
         'channels/novo': { ...channel, categoryId: 'lives' },
-        'channelIds/novo': true,
+        'categoryChannels/lives/novo': true,
       }),
     );
-    await assertSucceeds(update(ref(admin(), 'community'), { 'channels/novo': null, 'channelIds/novo': null }));
+    await assertSucceeds(
+      update(ref(admin(), 'community'), { 'channels/novo': null, 'categoryChannels/lives/novo': null }),
+    );
     await assertSucceeds(update(ref(owner(), 'community/channels/canalB'), { name: 'B2' }));
     await assertSucceeds(remove(ref(owner(), 'rooms/canalB/members/outro')));
   });
@@ -613,6 +626,9 @@ describe('cargos personalizados (grupos)', () => {
     await env.withSecurityRulesDisabled((ctx) =>
       update(ref(ctx.database(), '/'), {
         'community/channelRoles/canalB': ['trampo'],
+        'community/roleChannels/trampo/canalB': true,
+        'community/categoryChannels/grupoB/canalB': null,
+        'community/channelAccess/canalB': 'member',
         'community/roleRequests/trampo/alguem': { email: 'alguem@example.com', createdAt: 1 },
         'community/roleBans/trampo/fulano': 1,
         'rooms/canalB/members/outro': { joinedAt: 1 },
@@ -629,6 +645,29 @@ describe('cargos personalizados (grupos)', () => {
       await assertFails(get(ref(who(), 'community/channels/canalB')));
       await assertFails(get(ref(who(), 'rooms/canalB/members')));
       await assertFails(get(ref(who(), 'rooms/canalB/streams')));
+      // Nem os códigos: nenhum índice ou lista que a pessoa lê entrega a categoria, o canal ou o cargo.
+      for (const path of [
+        'roleCategories',
+        'roleCategories/trampo',
+        'roleChannels',
+        'roleChannels/trampo',
+        'categoryChannels',
+        'categoryChannels/grupoB',
+        'categoryRoles',
+        'categoryRoles/grupoB',
+        'channelRoles',
+        'channelRoles/canalB',
+        'categoryAccess',
+        'categoryAccess/grupoB',
+        'channelAccess',
+        'channelAccess/canalB',
+        'categories',
+        'channels',
+        'channelIds',
+      ])
+        await assertFails(get(ref(who(), 'community/' + path)));
+      const open = (await get(ref(who(), 'community/categoryIds'))).val();
+      if ('grupoB' in open || 'grupoA' in open) throw Error('categoria de cargo listada em categoryIds');
       // A entrada do cargo: fila de pedidos, convite atual, bloqueados e quem cuida dele.
       await assertFails(get(ref(who(), 'community/roleRequests/trampo')));
       await assertFails(get(ref(who(), 'community/roleInvites/trampo')));
@@ -647,8 +686,18 @@ describe('cargos personalizados (grupos)', () => {
     await assertSucceeds(get(ref(as('outro'), 'rooms/canalB/members')));
     await assertSucceeds(get(ref(as('outro'), 'community/roleMembers/trampo')));
     await assertFails(get(ref(as('outro'), 'community/roleDefs/trampo')));
+    // Quem tem o cargo acha a categoria e o canal pelos índices do próprio cargo, e só por eles.
+    await assertSucceeds(get(ref(as('outro'), 'community/roleCategories/trampo')));
+    await assertSucceeds(get(ref(as('outro'), 'community/roleChannels/trampo')));
+    await assertSucceeds(get(ref(as('outro'), 'community/categoryChannels/grupoB')));
+    await assertFails(get(ref(as('outro'), 'community/roleCategories/faculdade')));
+    await assertFails(get(ref(as('outro'), 'community/categoryChannels/grupoA')));
+    await assertFails(get(ref(as('outro'), 'community/categoryRoles/grupoB')));
+    await assertFails(get(ref(as('outro'), 'community/channelRoles/canalB')));
     await assertSucceeds(get(ref(owner(), 'community/roleDefs/trampo')));
     await assertSucceeds(get(ref(owner(), 'rooms/canalB/members')));
+    for (const path of ['roleCategories', 'roleChannels', 'categoryChannels', 'categoryRoles', 'channelRoles', 'categories', 'channels', 'categoryAccess', 'channelAccess'])
+      await assertSucceeds(get(ref(owner(), 'community/' + path)));
   });
   test('só o proprietário lista a comunidade; os demais leem uma pessoa por vez', async () => {
     for (const path of ['profiles', 'avatars', 'roles', 'netAdmins']) {
@@ -730,6 +779,35 @@ describe('cargos personalizados (grupos)', () => {
     await assertSucceeds(set(ref(owner(), 'community/roleDefs/novo'), role));
     await assertSucceeds(set(ref(owner(), 'community/categoryRoles/grupoA'), ['trampo', 'novo']));
   });
+  test('excluir um cargo: o proprietário apaga tudo o que é dele numa gravação', async () => {
+    // É o que o botão "Excluir cargo" grava. A fila de pedidos e a lista de bloqueados saem inteiras.
+    await env.withSecurityRulesDisabled((ctx) =>
+      update(ref(ctx.database(), 'community'), {
+        'roleRequests/trampo/alguem': { email: 'alguem@example.com', createdAt: 1 },
+        'roleBans/trampo/fulano': 1,
+      }),
+    );
+    const gone = {
+      'roleDefs/trampo': null,
+      'roleMembers/trampo': null,
+      'roleRequests/trampo': null,
+      'roleBans/trampo': null,
+      'roleInvites/trampo': null,
+      'roleCategories/trampo': null,
+      'roleChannels/trampo': null,
+      'invites/convite-trampo-0001': null,
+      'managers/gerente/trampo': null,
+      'managers/porteiro/trampo': null,
+      'memberRoles/outro/trampo': null,
+    };
+    await assertFails(update(ref(admin(), 'community'), gone));
+    await assertFails(update(ref(as('gerente'), 'community'), gone));
+    await assertFails(remove(ref(as('gerente'), 'community/roleRequests/trampo')));
+    await assertFails(remove(ref(as('gerente'), 'community/roleBans/trampo')));
+    // Nem o proprietário grava uma fila ou lista inteira: só apaga.
+    await assertFails(set(ref(owner(), 'community/roleBans/trampo'), { fulano: 'sempre' }));
+    await assertSucceeds(update(ref(owner(), 'community'), gone));
+  });
   test('validação de cargos', async () => {
     await assertFails(set(ref(owner(), 'community/roleDefs/x'), { name: 'X', color: 'roxo', createdAt: 1 }));
     await assertFails(
@@ -737,6 +815,117 @@ describe('cargos personalizados (grupos)', () => {
     );
     await assertFails(set(ref(owner(), 'community/categoryRoles/grupoA'), { 7: 'trampo' }));
     await assertFails(set(ref(owner(), 'community/memberRoles/member/trampo'), 'sim'));
+  });
+});
+
+describe('índices de categorias e canais', () => {
+  const channel = { name: 'Xis', description: '', createdBy: 'owner', createdAt: 1, visibility: 'public', enabled: true };
+  test('cada um lê só os índices do que enxerga', async () => {
+    // "member" tem o cargo faculdade (categoria grupoA); a categoria vipcat é só do proprietário.
+    await assertSucceeds(get(ref(member(), 'community/categoryIds')));
+    await assertSucceeds(get(ref(member(), 'community/roleCategories/faculdade')));
+    await assertSucceeds(get(ref(member(), 'community/roleChannels/faculdade')));
+    await assertSucceeds(get(ref(member(), 'community/categoryChannels/grupoA')));
+    await assertSucceeds(get(ref(member(), 'community/categoryChannels/lives')));
+    await assertFails(get(ref(member(), 'community/categoryChannels/vipcat')));
+    await assertFails(get(ref(member(), 'community/categoryChannels/grupoB')));
+    await assertFails(get(ref(admin(), 'community/categoryChannels/vipcat')));
+    await assertSucceeds(get(ref(owner(), 'community/categoryChannels/vipcat')));
+    // Quem cuida de um cargo, mesmo sem tê-lo, lê os índices dele (e só dele).
+    await assertSucceeds(get(ref(as('gerente'), 'community/roleCategories/trampo')));
+    await assertFails(get(ref(as('gerente'), 'community/roleCategories/faculdade')));
+    // Quem não foi aprovado não lê índice nenhum.
+    await assertFails(get(ref(pending(), 'community/categoryIds')));
+    await assertFails(get(ref(pending(), 'community/categoryChannels/lives')));
+    // O índice antigo, com todos os canais, não existe mais para ninguém.
+    await assertFails(get(ref(owner(), 'community/channelIds')));
+    await assertFails(set(ref(owner(), 'community/channelIds/canalA'), true));
+  });
+  test('categoria padrão presa a um cargo: quem está fora não lê nem a lista de canais dela', async () => {
+    await env.withSecurityRulesDisabled((ctx) =>
+      set(ref(ctx.database(), 'community/categoryRoles/lives'), ['trampo']),
+    );
+    // O app pergunta direto pela categoria padrão e pelos canais do sistema: recusado para quem não tem.
+    await assertFails(get(ref(member(), 'community/categories/lives')));
+    await assertFails(get(ref(member(), 'community/channels/geral')));
+    await assertFails(get(ref(member(), 'community/categoryChannels/lives')));
+    await assertSucceeds(get(ref(as('outro'), 'community/categories/lives')));
+    await assertSucceeds(get(ref(as('outro'), 'community/channels/geral')));
+    await assertSucceeds(get(ref(as('outro'), 'community/categoryChannels/lives')));
+  });
+  test('nível de acesso: só a equipe lê, e só do que enxerga', async () => {
+    await assertSucceeds(get(ref(admin(), 'community/channelAccess/staff')));
+    await assertSucceeds(get(ref(admin(), 'community/categoryAccess/lives')));
+    await assertFails(get(ref(admin(), 'community/categoryAccess/vipcat')));
+    await assertFails(get(ref(admin(), 'community/channelAccess/vip')));
+    await assertFails(get(ref(member(), 'community/channelAccess/staff')));
+    await assertFails(get(ref(member(), 'community/channelAccess/canalA')));
+    await assertFails(get(ref(admin(), 'community/channelAccess')));
+    await assertSucceeds(get(ref(owner(), 'community/categoryAccess')));
+  });
+  test('os índices só aceitam o que é verdade', async () => {
+    // categoryIds: só categoria que existe e sem cargo.
+    await assertFails(set(ref(owner(), 'community/categoryIds/grupoA'), 2));
+    await assertFails(set(ref(owner(), 'community/categoryIds/fantasma'), 2));
+    await assertFails(set(ref(owner(), 'community/categoryIds/vipcat'), 'primeiro'));
+    await assertSucceeds(
+      update(ref(owner(), 'community'), { 'categoryRoles/grupoA': null, 'categoryIds/grupoA': 2 }),
+    );
+    // categoryChannels: o canal tem de existir, ser daquela categoria e não ter cargo próprio.
+    await assertFails(set(ref(owner(), 'community/categoryChannels/grupoA/canalB'), true));
+    await assertFails(set(ref(owner(), 'community/categoryChannels/grupoA/fantasma'), true));
+    await assertFails(set(ref(owner(), 'community/categoryChannels/lives/canalA'), true));
+    await assertFails(set(ref(owner(), 'community/categoryChannels/lives/staff'), 1));
+    await assertSucceeds(set(ref(owner(), 'community/categoryChannels/lives/staff'), true));
+    await assertFails(
+      update(ref(owner(), 'community'), { 'channelRoles/canalA': ['trampo'], 'categoryChannels/grupoA/canalA': true }),
+    );
+    // Mover um canal: o campo e a entrada da categoria nova vão juntos; a antiga sai depois.
+    await assertFails(set(ref(owner(), 'community/categoryChannels/grupoA/vip'), true));
+    await assertSucceeds(
+      update(ref(owner(), 'community'), { 'channels/vip/categoryId': 'grupoA', 'categoryChannels/grupoA/vip': true }),
+    );
+    await assertSucceeds(remove(ref(owner(), 'community/categoryChannels/vipcat/vip')));
+    // Canal novo do administrador entra no índice da categoria que ele enxerga, e só dela.
+    await assertFails(
+      update(ref(admin(), 'community'), {
+        'channels/novo': { ...channel, categoryId: 'lives' },
+        'categoryChannels/grupoB/novo': true,
+      }),
+    );
+    await assertFails(set(ref(member(), 'community/categoryChannels/lives/staff'), true));
+  });
+  test('canal com cargo próprio: índice do cargo, gravado pelo proprietário', async () => {
+    await assertFails(set(ref(admin(), 'community/roleChannels/trampo/canalB'), true));
+    await assertFails(set(ref(as('outro'), 'community/roleChannels/trampo/canalB'), true));
+    await assertFails(set(ref(owner(), 'community/roleChannels/trampo/canalB'), 'sim'));
+    await assertSucceeds(
+      update(ref(owner(), 'community'), {
+        'channelRoles/canalB': ['trampo'],
+        'roleChannels/trampo/canalB': true,
+        'categoryChannels/grupoB/canalB': null,
+      }),
+    );
+    // Administrador que tem o cargo apaga o canal e a entrada dele; a entrada sozinha, não.
+    await env.withSecurityRulesDisabled((ctx) => set(ref(ctx.database(), 'community/memberRoles/admin/trampo'), true));
+    await assertFails(remove(ref(admin(), 'community/roleChannels/trampo/canalB')));
+    await assertSucceeds(
+      update(ref(admin(), 'community'), {
+        'channels/canalB': null,
+        'categoryChannels/grupoB/canalB': null,
+        'roleChannels/trampo/canalB': null,
+      }),
+    );
+  });
+  test('carimbo de permissões: a equipe grava um número, todo aprovado lê', async () => {
+    await assertSucceeds(set(ref(admin(), 'community/accessRev'), 5));
+    await assertSucceeds(
+      update(ref(admin(), 'community'), { 'channelAccess/geral': 'admin', accessRev: { '.sv': 'timestamp' } }),
+    );
+    await assertFails(set(ref(admin(), 'community/accessRev'), 'agora'));
+    await assertFails(set(ref(member(), 'community/accessRev'), 6));
+    await assertSucceeds(get(ref(member(), 'community/accessRev')));
+    await assertFails(get(ref(pending(), 'community/accessRev')));
   });
 });
 
@@ -1020,8 +1209,9 @@ describe('administrador de um grupo', () => {
   test('administrador que não é o proprietário só cria categoria presa a um cargo de que ele cuida', async () => {
     const create = (roles) => ({
       'categories/novacat': category,
-      'categoryIds/novacat': 9,
-      ...(roles ? { 'categoryRoles/novacat': roles } : {}),
+      ...(roles
+        ? { 'categoryRoles/novacat': roles, [`roleCategories/${roles[0]}/novacat`]: true }
+        : { 'categoryIds/novacat': 9 }),
     });
     // Aberta a todos, ou presa a um cargo que não é dele: recusada.
     await assertFails(update(ref(admin(), 'community'), create()));
@@ -1035,7 +1225,36 @@ describe('administrador de um grupo', () => {
     // Depois de criada, os cargos dela são do proprietário.
     await assertFails(set(ref(admin(), 'community/categoryRoles/novacat'), null));
     await assertFails(set(ref(admin(), 'community/categoryRoles/grupoB'), ['trampo', 'faculdade']));
-    await assertSucceeds(update(ref(owner(), 'community'), create()));
+    // Categoria de um cargo não entra na lista aberta, nem pelo proprietário (o código apareceria a todos).
+    await assertFails(set(ref(admin(), 'community/categoryIds/novacat'), 9));
+    await assertFails(set(ref(owner(), 'community/categoryIds/novacat'), 9));
+    // Só entra no índice do cargo a categoria que está nascendo nesta gravação, e presa àquele cargo.
+    await assertFails(set(ref(admin(), 'community/roleCategories/trampo/grupoA'), true));
+    await assertFails(set(ref(admin(), 'community/roleCategories/trampo/outracat'), true));
+    await assertFails(
+      update(ref(admin(), 'community'), {
+        'categories/outracat': category,
+        'categoryRoles/outracat': ['trampo'],
+        'roleCategories/faculdade/outracat': true,
+      }),
+    );
+    // A categoria padrão e uma lista que já existe não são dele: não prende "Lives" ao próprio cargo.
+    await assertFails(set(ref(admin(), 'community/categoryRoles/lives'), ['trampo']));
+    await assertFails(set(ref(admin(), 'community/categoryRoles/fantasma'), ['trampo']));
+    // Apaga a categoria que criou, com as entradas dela nos índices; a entrada sozinha, não.
+    await assertFails(remove(ref(admin(), 'community/roleCategories/trampo/novacat')));
+    await assertSucceeds(
+      update(ref(admin(), 'community'), {
+        'categories/novacat': null,
+        'categoryIds/novacat': null,
+        'categoryChannels/novacat': null,
+        'roleCategories/trampo/novacat': null,
+      }),
+    );
+    // O proprietário cria categoria aberta, que entra na lista de todos.
+    await assertSucceeds(
+      update(ref(owner(), 'community'), { 'categories/aberta': category, 'categoryIds/aberta': 9 }),
+    );
   });
   test('canal novo só dentro de categoria que a pessoa enxerga', async () => {
     const channel = { name: 'Xis', description: '', createdBy: 'admin', createdAt: 1, visibility: 'public', enabled: true };

@@ -155,7 +155,16 @@ export function RoleEditor({
                 if (ok)
                   await run(
                     'delete',
-                    () => deleteRole(current, data.memberRoles, data.categoryRoles, data.channelRoles, data.managers),
+                    () =>
+                      deleteRole(
+                        current,
+                        data.memberRoles,
+                        data.categoryRoles,
+                        data.channelRoles,
+                        data.managers,
+                        data.categories,
+                        data.channels,
+                      ),
                     'Cargo excluído',
                   );
               }}
@@ -260,7 +269,10 @@ function AccessTab({
     const next = on ? list.filter((r) => r !== roleId) : [...list, roleId];
     void run(
       kind + id,
-      () => (kind === 'category' ? setCategoryRoles(id, next) : setChannelRoles(id, next)),
+      () =>
+        kind === 'category'
+          ? setCategoryRoles(id, next, list, data.categories[id]?.order ?? 0)
+          : setChannelRoles(id, next, list, data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID),
       on ? 'Acesso removido' : 'Acesso liberado',
     );
   };
