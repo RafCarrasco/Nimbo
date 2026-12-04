@@ -7,6 +7,7 @@ import {
   deleteCategory,
   deleteChannel,
   editChannel,
+  moveChannel,
   isSystemChannel,
   renameCategory,
   setCategoryAccess,
@@ -142,14 +143,17 @@ export function ChannelSettings({
         const fields: Parameters<typeof editChannel>[1] = {};
         if (name !== saved.name) fields.name = name;
         if (draft.description.trim() !== saved.description) fields.description = draft.description.trim().slice(0, 160);
-        if (draft.categoryId !== saved.categoryId) fields.categoryId = draft.categoryId;
         if (Object.keys(fields).length) await editChannel(id, fields);
+        if (draft.categoryId !== saved.categoryId)
+          await moveChannel(id, saved.categoryId, draft.categoryId, saved.roles.length > 0);
       }
       if (kind === 'category' && !fixed && name !== saved.name) await renameCategory(id, name);
       if (draft.level !== saved.level)
         await (kind === 'channel' ? setChannelAccess(id, draft.level) : setCategoryAccess(id, draft.level));
       if (owner && draftRoles.join('|') !== saved.roles.join('|'))
-        await (kind === 'channel' ? setChannelRoles(id, draftRoles) : setCategoryRoles(id, draftRoles));
+        await (kind === 'channel'
+          ? setChannelRoles(id, draftRoles, saved.roles, draft.categoryId)
+          : setCategoryRoles(id, draftRoles, saved.roles, category?.order ?? 0));
       toast.success('Alterações salvas');
     } catch (e) {
       toast.error(e);
@@ -181,7 +185,7 @@ export function ChannelSettings({
     });
     if (!ok) return;
     try {
-      await (kind === 'channel' ? deleteChannel(id) : deleteCategory(id));
+      await (kind === 'channel' ? deleteChannel(id, saved.categoryId, saved.roles) : deleteCategory(id, saved.roles));
       toast.success(kind === 'channel' ? 'Canal excluído' : 'Categoria excluída');
       onClose();
     } catch (e) {

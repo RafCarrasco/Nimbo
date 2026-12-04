@@ -3,12 +3,16 @@ import { onValue, ref } from 'firebase/database';
 import { db } from '../firebase';
 import {
   DEFAULT_CATEGORIES,
+  DEFAULT_CATEGORY_ID,
   SYSTEM_CHANNELS,
+  repairIndexes,
   repairRoleMembers,
-  watchCategories,
+  watchAccessRev,
+  watchAllCategories,
+  watchAllChannels,
   watchCategoryAccess,
   watchChannelAccess,
-  watchChannels,
+  watchIndex,
   watchOne,
   watchProfiles,
   watchRoles,
@@ -28,7 +32,7 @@ import {
   type ManagerPerms,
   type Managers,
   type Presence,
-  type IndexedWatch,
+  type Indexes,
   type AccessLevel,
   type Category,
   type Channel,
@@ -97,6 +101,60 @@ function useWatchMany<T>(keys: string[], pathOf: (key: string) => string) {
 
 type Flags = Record<string, true>;
 const NOBODY: Flags = {};
+const NO_MANAGERS: Record<string, ManagerPerms> = {};
+
+// O que o servidor respondeu a um pedido: o valor (null quando não existe) ou a recusa. Um pedido ainda
+// sem resposta não aparece.
+type Served<T> = { ok: true; value: T | null } | { ok: false };
+const valueOf = <T>(item: Served<T> | undefined) => (item?.ok ? item.value : null);
+const answered = (keys: string[], served: Record<string, unknown>) => keys.every((key) => served[key]);
+// Uma lista de ids vazia sempre igual, para não refazer o que depende dela a cada desenho.
+const NONE: string[] = [];
+
+// Lê vários caminhos, um por chave, guardando o que o servidor entrega e o que ele recusa. É assim que
+// quem não é o proprietário descobre categorias e canais: só existe, para a pessoa, o que foi entregue.
+// Quando `again` muda (nível, cargos ou o carimbo de permissões), todos os pedidos são refeitos: o que
+// tinha sido recusado pode ter sido liberado, e o que era entregue pode ter sido fechado. O valor
+// antigo fica até chegar a resposta nova, para nada sumir por um instante (sumir tira a pessoa da live).
+function useServed<T>(keys: string[], pathOf: (key: string) => string, again: string) {
+  const [served, setServed] = useState<Record<string, Served<T>>>({});
+  const subs = useRef(new Map<string, () => void>());
+  const signature = [...new Set(keys)].sort().join('|');
+  const path = useRef(pathOf);
+  path.current = pathOf;
+  const asked = useRef(again);
+  useEffect(() => {
+    const wanted = new Set(signature ? signature.split('|') : []);
+    const redo = asked.current !== again;
+    asked.current = again;
+    for (const [key, off] of [...subs.current]) {
+      if (wanted.has(key) && !redo) continue;
+      off();
+      subs.current.delete(key);
+      if (!wanted.has(key)) setServed((old) => patch(old, key, null));
+    }
+    for (const key of wanted) {
+      if (subs.current.has(key)) continue;
+      subs.current.set(
+        key,
+        onValue(
+          ref(db, path.current(key)),
+          (snap) =>
+            setServed((old) => ({ ...old, [key]: { ok: true, value: snap.exists() ? (snap.val() as T) : null } })),
+          () => setServed((old) => ({ ...old, [key]: { ok: false } })),
+        ),
+      );
+    }
+  }, [signature, again]);
+  useEffect(() => {
+    const active = subs.current;
+    return () => {
+      active.forEach((off) => off());
+      active.clear();
+    };
+  }, []);
+  return served;
+}
 const patch = <T>(old: Record<string, T>, id: string, value: T | null) => {
   const next = { ...old };
   if (value === null) delete next[id];
@@ -105,26 +163,30 @@ const patch = <T>(old: Record<string, T>, id: string, value: T | null) => {
 };
 
 export function useCommunity(uid: string): CommunityData {
-  const [channels, setChannels] = useState<Record<string, Channel>>(SYSTEM_CHANNELS);
-  const [categories, setCategories] = useState<Record<string, Category>>(DEFAULT_CATEGORIES);
-  const [channelAccess, setChannelAccess] = useState<Record<string, AccessLevel>>({});
-  const [categoryAccess, setCategoryAccess] = useState<Record<string, AccessLevel>>({});
-  const [categoryRoles, setCategoryRoles] = useState<RoleLists>({});
-  const [channelRoles, setChannelRoles] = useState<RoleLists>({});
   // Nível da própria conta: decide se o resto é lido em lista (proprietário) ou item a item.
   const [level, setLevel] = useState<CommunityRole | undefined>(undefined);
   const owner = level === 'owner';
+  const [accessRev, setAccessRev] = useState<number | null>(null);
   const [profiles, setProfiles] = useState<Record<string, Profile> | null>(null);
   const [avatars, setAvatars] = useState<Record<string, string>>({});
   const [netAdmins, setNetAdmins] = useState<Flags>({});
   // Proprietário: árvores inteiras. Demais: só os próprios cargos (ids).
+  const [allCategories, setAllCategories] = useState<Record<string, Category> | null>(null);
+  const [allChannels, setAllChannels] = useState<Record<string, Channel> | null>(null);
+  const [allChannelAccess, setAllChannelAccess] = useState<Record<string, AccessLevel>>({});
+  const [allCategoryAccess, setAllCategoryAccess] = useState<Record<string, AccessLevel>>({});
+  const [allCategoryRoles, setAllCategoryRoles] = useState<RoleLists | null>(null);
+  const [allChannelRoles, setAllChannelRoles] = useState<RoleLists | null>(null);
+  const [indexes, setIndexes] = useState<Partial<Indexes>>({});
   const [allRoles, setAllRoles] = useState<Record<string, CommunityRole>>({});
   const [allDefs, setAllDefs] = useState<Record<string, RoleDef>>({});
   const [allMemberRoles, setAllMemberRoles] = useState<Record<string, Flags> | null>(null);
   const [roleMembers, setRoleMembers] = useState<Record<string, Flags> | null>(null);
-  const [ownRoles, setOwnRoles] = useState<Flags>({});
+  const [ownRolesRead, setOwnRoles] = useState<Flags | null>(null);
+  const [ownManagersRead, setOwnManagers] = useState<Record<string, ManagerPerms> | null>(null);
+  const ownRoles = ownRolesRead || NOBODY;
+  const ownManagers = ownManagersRead || NO_MANAGERS;
   const [allManagers, setAllManagers] = useState<Managers>({});
-  const [ownManagers, setOwnManagers] = useState<Record<string, ManagerPerms>>({});
   const [allNicks, setAllNicks] = useState<Record<string, string>>({});
   const [allPresence, setAllPresence] = useState<Record<string, Presence>>({});
   const [approvedAll, setApprovedAll] = useState<Record<string, boolean>>({});
@@ -132,16 +194,15 @@ export function useCommunity(uid: string): CommunityData {
   useEffect(() => {
     const unsubs = [
       watchOne<CommunityRole>(`community/roles/${uid}`, (v) => setLevel(v || 'member')),
-      watchChannelAccess(setChannelAccess),
-      watchCategoryAccess(setCategoryAccess),
-      watchCategoryRoles(setCategoryRoles),
-      watchChannelRoles(setChannelRoles),
+      watchAccessRev(setAccessRev),
     ];
     return () => unsubs.forEach((u) => u());
   }, [uid]);
 
   useEffect(() => {
     if (level === undefined) return;
+    const index = <K extends keyof Indexes>(key: K) =>
+      watchIndex(key, (value) => setIndexes((old) => ({ ...old, [key]: value })));
     const unsubs = owner
       ? [
           watchProfiles(setProfiles),
@@ -155,6 +216,16 @@ export function useCommunity(uid: string): CommunityData {
           watchNicks(setAllNicks),
           watchPresenceList(setAllPresence),
           watchApprovedMembers(setApprovedAll, () => setApprovedAll({})),
+          watchAllCategories(setAllCategories),
+          watchAllChannels(setAllChannels),
+          watchCategoryAccess(setAllCategoryAccess),
+          watchChannelAccess(setAllChannelAccess),
+          watchCategoryRoles(setAllCategoryRoles),
+          watchChannelRoles(setAllChannelRoles),
+          index('categoryIds'),
+          index('roleCategories'),
+          index('categoryChannels'),
+          index('roleChannels'),
         ]
       : [
           watchOne<Profile>(`community/profiles/${uid}`, (v) => setProfiles(v ? { [uid]: v } : {})),
@@ -171,6 +242,24 @@ export function useCommunity(uid: string): CommunityData {
     if (owner && allMemberRoles && roleMembers)
       void repairRoleMembers(allMemberRoles, roleMembers).catch(() => {});
   }, [owner, allMemberRoles, roleMembers]);
+  // E os índices de categorias e canais iguais ao que existe. Só com tudo lido, e um instante depois da
+  // última mudança: no meio de uma gravação em duas etapas os dados ainda não fecham.
+  useEffect(() => {
+    if (!owner || !allCategories || !allChannels || !allCategoryRoles || !allChannelRoles) return;
+    const { categoryIds, roleCategories, categoryChannels, roleChannels } = indexes;
+    if (!categoryIds || !roleCategories || !categoryChannels || !roleChannels) return;
+    const timer = setTimeout(
+      () =>
+        void repairIndexes(allCategories, allChannels, allCategoryRoles, allChannelRoles, {
+          categoryIds,
+          roleCategories,
+          categoryChannels,
+          roleChannels,
+        }).catch(() => {}),
+      1500,
+    );
+    return () => clearTimeout(timer);
+  }, [owner, allCategories, allChannels, allCategoryRoles, allChannelRoles, indexes]);
 
   const roles = useMemo(
     () => (owner ? allRoles : level ? { [uid]: level } : {}),
@@ -219,35 +308,107 @@ export function useCommunity(uid: string): CommunityData {
     return [...ids];
   }, [owner, approvedAll, readableRoleMembers, uid]);
 
-  // O servidor só entrega as categorias e canais que a pessoa pode ver, e um pedido recusado não é
-  // refeito sozinho. Quando cargos ou permissões mudam, as leituras são refeitas para refletir o
-  // novo acesso na hora (ganhar um cargo mostra a categoria sem recarregar a página).
-  const permissions = JSON.stringify([
-    level,
-    memberRoles[uid],
-    channelAccess,
-    categoryAccess,
-    channelRoles,
-    categoryRoles,
-  ]);
-  const indexed = useRef<IndexedWatch[]>([]);
+  // Quem não é o proprietário descobre categorias e canais pelos índices que consegue ler: a lista
+  // aberta a todos, os índices dos cargos que tem (ou de que cuida) e, de cada categoria que enxerga, a
+  // lista de canais dela. A categoria padrão e os canais do sistema não ficam em índice: o app pergunta
+  // por eles direto. Só existe para a pessoa o que o servidor entregou.
+  const others = level !== undefined && !owner && ownRolesRead !== null && ownManagersRead !== null && accessRev !== null;
+  const again = JSON.stringify([level, Object.keys(ownRoles).sort(), [...managedIds].sort(), accessRev]);
+  const openIndex = useServed<Record<string, number>>(others ? OPEN : NONE, () => 'community/categoryIds', again);
+  const roleCategories = useServed<Flags>(others ? circleIds : NONE, (id) => `community/roleCategories/${id}`, again);
+  const roleChannels = useServed<Flags>(others ? circleIds : NONE, (id) => `community/roleChannels/${id}`, again);
+  const categoryKeys = useMemo(() => {
+    if (!others) return NONE;
+    const ids = new Set([DEFAULT_CATEGORY_ID, ...Object.keys(valueOf(openIndex.open) || {})]);
+    for (const roleId of circleIds) for (const id of Object.keys(valueOf(roleCategories[roleId]) || {})) ids.add(id);
+    return [...ids];
+  }, [others, openIndex, roleCategories, circleIds]);
+  const categoryItems = useServed<Category>(categoryKeys, (id) => `community/categories/${id}`, again);
+  const servedCategories = useMemo(() => {
+    const seen: Record<string, Category> = {};
+    for (const id of categoryKeys) {
+      const item = categoryItems[id];
+      if (!item?.ok) continue;
+      if (id === DEFAULT_CATEGORY_ID) seen[id] = DEFAULT_CATEGORIES[id];
+      else if (item.value) seen[id] = item.value;
+    }
+    return seen;
+  }, [categoryKeys, categoryItems]);
+  const seenCategoryIds = useMemo(() => Object.keys(servedCategories), [servedCategories]);
+  const categoryChannels = useServed<Flags>(seenCategoryIds, (id) => `community/categoryChannels/${id}`, again);
+  const channelKeys = useMemo(() => {
+    if (!others) return NONE;
+    const ids = new Set(Object.keys(SYSTEM_CHANNELS));
+    for (const id of seenCategoryIds) for (const channel of Object.keys(valueOf(categoryChannels[id]) || {})) ids.add(channel);
+    for (const roleId of circleIds) for (const channel of Object.keys(valueOf(roleChannels[roleId]) || {})) ids.add(channel);
+    return [...ids];
+  }, [others, seenCategoryIds, categoryChannels, circleIds, roleChannels]);
+  const channelItems = useServed<Channel>(channelKeys, (id) => `community/channels/${id}`, again);
+  const servedChannels = useMemo(() => {
+    const seen: Record<string, Channel> = {};
+    for (const id of channelKeys) {
+      const item = channelItems[id];
+      if (!item?.ok) continue;
+      if (id in SYSTEM_CHANNELS) seen[id] = SYSTEM_CHANNELS[id];
+      else if (item.value) seen[id] = item.value;
+    }
+    return seen;
+  }, [channelKeys, channelItems]);
+  const seenChannelIds = useMemo(() => Object.keys(servedChannels), [servedChannels]);
+  // Nível de cada lugar: só a equipe precisa (é o que aparece nas configurações do canal).
+  const staffOnly = others && level === 'admin';
+  const categoryLevels = useServed<AccessLevel>(staffOnly ? seenCategoryIds : NONE, (id) => `community/categoryAccess/${id}`, again);
+  const channelLevels = useServed<AccessLevel>(staffOnly ? seenChannelIds : NONE, (id) => `community/channelAccess/${id}`, again);
+
+  const categories = useMemo(
+    () => (owner ? { ...DEFAULT_CATEGORIES, ...allCategories } : servedCategories),
+    [owner, allCategories, servedCategories],
+  );
+  const channels = useMemo(
+    () => (owner ? { ...SYSTEM_CHANNELS, ...allChannels } : servedChannels),
+    [owner, allChannels, servedChannels],
+  );
+  const categoryAccess = useMemo(
+    () => (owner ? allCategoryAccess : levelsOf(seenCategoryIds, categoryLevels)),
+    [owner, allCategoryAccess, seenCategoryIds, categoryLevels],
+  );
+  const channelAccess = useMemo(
+    () => (owner ? allChannelAccess : levelsOf(seenChannelIds, channelLevels)),
+    [owner, allChannelAccess, seenChannelIds, channelLevels],
+  );
+  // Quais cargos veem cada lugar: só o proprietário lê as listas. Os demais sabem, pelos índices dos
+  // próprios cargos, quais lugares são de cada um deles, e nada dos cargos que não têm.
+  const categoryRoles = useMemo(
+    () => (owner ? allCategoryRoles || {} : listsOf(circleIds, roleCategories)),
+    [owner, allCategoryRoles, circleIds, roleCategories],
+  );
+  const channelRoles = useMemo(
+    () => (owner ? allChannelRoles || {} : listsOf(circleIds, roleChannels)),
+    [owner, allChannelRoles, circleIds, roleChannels],
+  );
+
+  // Pronto quando a primeira descoberta fechou: cada pedido teve resposta. Dali em diante fica pronto,
+  // mesmo enquanto um canal novo ainda está sendo buscado.
+  const settled =
+    level !== undefined &&
+    profiles !== null &&
+    (owner
+      ? allCategories !== null && allChannels !== null
+      : others &&
+        answered(OPEN, openIndex) &&
+        answered(circleIds, roleCategories) &&
+        answered(circleIds, roleChannels) &&
+        answered(categoryKeys, categoryItems) &&
+        answered(seenCategoryIds, categoryChannels) &&
+        answered(channelKeys, channelItems));
+  const [loaded, setLoaded] = useState(false);
   useEffect(() => {
-    if (level === undefined) return;
-    const watches = [watchChannels(setChannels), watchCategories(setCategories)];
-    indexed.current = watches;
-    return () => {
-      indexed.current = [];
-      watches.forEach((w) => w.off());
-    };
-  }, [uid, level]);
-  // Mudou alguma permissão: pede de novo só o que tinha sido recusado, sem derrubar o resto.
-  useEffect(() => {
-    indexed.current.forEach((w) => w.retry());
-  }, [permissions]);
+    if (settled) setLoaded(true);
+  }, [settled]);
 
   return useMemo(
     () => ({
-      loaded: level !== undefined && profiles !== null,
+      loaded,
       owner,
       channels,
       categories,
@@ -269,7 +430,7 @@ export function useCommunity(uid: string): CommunityData {
       presenceOf: allPresence,
     }),
     [
-      level,
+      loaded,
       owner,
       channels,
       categories,
@@ -290,6 +451,23 @@ export function useCommunity(uid: string): CommunityData {
       allPresence,
     ],
   );
+}
+
+const OPEN = ['open'];
+// Níveis entregues pelo servidor, só dos lugares pedidos.
+function levelsOf(ids: string[], served: Record<string, Served<AccessLevel>>) {
+  const levels: Record<string, AccessLevel> = {};
+  for (const id of ids) {
+    const level = valueOf(served[id]);
+    if (level) levels[id] = level;
+  }
+  return levels;
+}
+// Índices cargo → lugares, virados para lugar → cargos.
+function listsOf(roleIds: string[], served: Record<string, Served<Flags>>) {
+  const lists: RoleLists = {};
+  for (const roleId of roleIds) for (const id of Object.keys(valueOf(served[roleId]) || {})) (lists[id] ??= []).push(roleId);
+  return lists;
 }
 
 // Perfis e fotos de quem aparece nos canais visíveis, um pedido por pessoa. Fora o proprietário,
