@@ -78,6 +78,8 @@ const own = (uidVar) => and(approved, `auth.uid === ${uidVar}`);
 const manages = (roleId, perm) =>
   `root.child('community/managers').child(auth.uid).child(${roleId}).child('${perm}').val() === true`;
 const managesAny = (roleId) => `root.child('community/managers').child(auth.uid).child(${roleId}).exists()`;
+// Quem faz parte do círculo de um cargo: tem o cargo ou cuida dele.
+const inCircle = (roleId) => or(hasRole(roleId), managesAny(roleId));
 const notOwner = (uidVar) => `root.child('community/roles').child(${uidVar}).val() !== 'owner'`;
 const isBanned = (uidExpr) => `root.child('community/banned').child(${uidExpr}).exists()`;
 // O pedido de entrada de alguém aponta para um cargo (veio por convite) e quem está agindo aceita por ele.
@@ -319,6 +321,8 @@ const rules = {
         '.read': approvedOwner,
         $roleId: {
           '.read': and(approved, or(isOwner, manages('$roleId', 'accept'))),
+          // A fila inteira só é apagada, pelo proprietário: é o que acontece ao excluir o cargo.
+          '.write': and(approvedOwner, '!newData.exists()'),
           $uid: {
             '.write': or(
               and(
@@ -418,6 +422,8 @@ const rules = {
         '.read': approvedOwner,
         $roleId: {
           '.read': and(approved, or(isOwner, manages('$roleId', 'members'))),
+          // A lista inteira só é apagada, pelo proprietário: é o que acontece ao excluir o cargo.
+          '.write': and(approvedOwner, '!newData.exists()'),
           $uid: {
             '.write': and(approved, or(isOwner, manages('$roleId', 'members')), notOwner('$uid')),
             '.validate': 'newData.isNumber()',
@@ -566,17 +572,109 @@ const rules = {
           ),
         },
       },
-      // Índices só com ids (sem nomes): o app descobre o que existe e lê cada item individualmente.
-      // Categorias e canais sem acesso são recusados pelo servidor e nem aparecem.
+      // Índices só com ids, para o app descobrir o que existe. Cada índice é lido só por quem enxerga o
+      // que ele lista: assim quem não tem um cargo não descobre nem que existem categorias e canais dele.
+      //   categoryIds/{categoria}: ordem        categorias abertas (sem cargo): todo aprovado lê;
+      //   roleCategories/{cargo}/{categoria}    categorias de um cargo: só quem tem ou cuida do cargo;
+      //   categoryChannels/{categoria}/{canal}  canais sem cargo próprio: só quem enxerga a categoria;
+      //   roleChannels/{cargo}/{canal}          canais com cargo próprio: só quem tem ou cuida do cargo.
+      // A categoria padrão e os canais do sistema não ficam em categoryIds nem em categoryChannels: o app
+      // pede cada um direto, e o servidor recusa quando a pessoa não tem acesso.
       categoryIds: {
         '.read': approved,
-        $id: { '.write': adminOver(or('!data.exists()', categoryVisible('$id'))), '.validate': 'newData.isNumber()' },
+        $id: {
+          '.write': adminOver(or('!data.exists()', categoryVisible('$id'))),
+          // Só categoria que existe e não tem cargo: a de um cargo apareceria aqui para todo mundo.
+          '.validate': and(
+            'newData.isNumber()',
+            "newData.parent().parent().child('categories').child($id).exists()",
+            "!newData.parent().parent().child('categoryRoles').child($id).exists()",
+          ),
+        },
       },
-      channelIds: {
-        '.read': approved,
-        $id: { '.write': adminOver(or('!data.exists()', channelVisible('$id'))), '.validate': 'newData.val() === true' },
+      roleCategories: {
+        '.read': approvedOwner,
+        $roleId: {
+          '.read': and(approved, inCircle('$roleId')),
+          '.write': approvedOwner,
+          $id: {
+            '.write': and(
+              approvedAdmin,
+              or(
+                // Criando uma categoria já presa a um cargo de que cuida (ver categories e categoryRoles).
+                and(
+                  'newData.exists()',
+                  managesAny('$roleId'),
+                  "!root.child('community/categories').child($id).exists()",
+                  or(
+                    ...slots.map(
+                      (i) =>
+                        `newData.parent().parent().parent().child('categoryRoles').child($id).child('${i}').val() === $roleId`,
+                    ),
+                  ),
+                ),
+                // Apagando uma categoria que enxerga: a entrada do índice sai junto com ela.
+                and(
+                  '!newData.exists()',
+                  inCircle('$roleId'),
+                  categoryVisible('$id'),
+                  "!newData.parent().parent().parent().child('categories').child($id).exists()",
+                ),
+              ),
+            ),
+            '.validate': 'newData.val() === true',
+          },
+        },
       },
+      categoryChannels: {
+        '.read': approvedOwner,
+        $category: {
+          '.read': and(approved, categoryVisible('$category')),
+          // A lista inteira só é apagada: é o que acontece ao excluir a categoria.
+          '.write': and(adminOver(categoryVisible('$category')), '!newData.exists()'),
+          $channel: {
+            '.write': adminOver(categoryVisible('$category')),
+            // O canal tem de existir, ser desta categoria e não ter cargo próprio (esse fica em
+            // roleChannels: aqui o código dele apareceria para quem não tem o cargo).
+            '.validate': and(
+              'newData.val() === true',
+              "!newData.parent().parent().parent().child('channelRoles').child($channel).exists()",
+              or(
+                "newData.parent().parent().parent().child('channels').child($channel).child('categoryId').val() === $category",
+                and(
+                  `$category === '${DEFAULT_CATEGORY}'`,
+                  "newData.parent().parent().parent().child('channels').child($channel).exists()",
+                  "!newData.parent().parent().parent().child('channels').child($channel).child('categoryId').exists()",
+                ),
+              ),
+            ),
+          },
+        },
+      },
+      roleChannels: {
+        '.read': approvedOwner,
+        $roleId: {
+          '.read': and(approved, inCircle('$roleId')),
+          '.write': approvedOwner,
+          $channel: {
+            // Administrador só tira daqui o canal que está apagando (e que enxerga).
+            '.write': and(
+              approvedAdmin,
+              '!newData.exists()',
+              inCircle('$roleId'),
+              channelVisible('$channel'),
+              "!newData.parent().parent().parent().child('channels').child($channel).exists()",
+            ),
+            '.validate': 'newData.val() === true',
+          },
+        },
+      },
+      // Carimbo de "alguma permissão mudou": os apps abertos conferem de novo o que podem ver. É só um
+      // número: não diz o que mudou nem onde.
+      accessRev: { '.read': approved, '.write': approvedAdmin, '.validate': 'newData.isNumber()' },
       categories: {
+        // A lista inteira é só do proprietário; os demais leem uma categoria por vez, se a enxergam.
+        '.read': approvedOwner,
         $id: {
           '.read': and(approved, categoryVisible('$id')),
           // Administrador que não é o proprietário só cria categoria já presa a um cargo de que ele cuida
@@ -601,6 +699,7 @@ const rules = {
         },
       },
       channels: {
+        '.read': approvedOwner,
         $channel: {
           '.read': and(approved, channelVisible('$channel')),
           // Canal novo de quem não é o proprietário: só dentro de uma categoria que a pessoa enxerga.
@@ -626,13 +725,23 @@ const rules = {
           ),
         },
       },
+      // Nível exigido (member | admin | owner). Só a equipe lê, e só do que enxerga: o nível de um lugar
+      // escondido diria que ele existe.
       categoryAccess: {
-        '.read': approved,
-        $id: { '.write': accessWrite(categoryVisible('$id')), '.validate': accessLevel },
+        '.read': approvedOwner,
+        $id: {
+          '.read': adminOver(categoryVisible('$id')),
+          '.write': accessWrite(categoryVisible('$id')),
+          '.validate': accessLevel,
+        },
       },
       channelAccess: {
-        '.read': approved,
-        $id: { '.write': accessWrite(channelVisible('$id')), '.validate': accessLevel },
+        '.read': approvedOwner,
+        $id: {
+          '.read': adminOver(channelVisible('$id')),
+          '.write': accessWrite(channelVisible('$id')),
+          '.validate': accessLevel,
+        },
       },
       // Nome e cor de um cargo: só quem tem o cargo (e o proprietário) lê. Quem é de um grupo não
       // descobre o nome dos outros grupos.
@@ -682,17 +791,23 @@ const rules = {
         ['categoryRoles', 'channelRoles'].map((key) => [
           key,
           {
-            '.read': approved,
+            // Quais cargos veem cada lugar: só o proprietário lê. Quem tem um cargo descobre os lugares
+            // dele pelos índices roleCategories e roleChannels, nunca por aqui.
+            '.read': approvedOwner,
             $id: {
-              // Além do proprietário: o administrador que está criando a categoria, e só com cargos de
-              // que ele cuida (ver categories).
+              // Além do proprietário: o administrador que está criando a categoria nesta mesma gravação,
+              // e só com cargos de que ele cuida (ver categories). Nunca a categoria padrão, nem uma lista
+              // que já existe.
               '.write':
                 key === 'categoryRoles'
                   ? or(
                       approvedOwner,
                       and(
                         approvedAdmin,
+                        `$id !== '${DEFAULT_CATEGORY}'`,
+                        '!data.exists()',
                         "!root.child('community/categories').child($id).exists()",
+                        "newData.parent().parent().child('categories').child($id).exists()",
                         "newData.child('0').exists()",
                         ...slots.map((i) =>
                           or(`!newData.child('${i}').exists()`, managesAny(`newData.child('${i}').val()`)),

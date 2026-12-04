@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Hash, LoaderCircle, Plus, Search, Trash2, X } from 'lucide-react';
+import { Check, Hash, LoaderCircle, Lock, Plus, Search, Trash2, X } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { BlockedList, InviteBox, ManagersEditor, RoleRequestList } from './GroupAdmin';
 import {
@@ -86,8 +86,7 @@ export function RoleEditor({
         </button>
         {roles.length === 0 && (
           <p className="muted role-empty">
-            Cargos separam grupos de amigos: quem é de um não vê os canais, as pessoas nem o nome do outro. Só
-            você vê os cargos.
+            Cargos separam grupos de amigos: quem é de um não vê os canais, as pessoas nem o nome do outro.
           </p>
         )}
         {roles.map(([roleId, role]) => (
@@ -102,6 +101,11 @@ export function RoleEditor({
             <small className="muted">{holders(roleId).length}</small>
           </button>
         ))}
+        {/* O que o banco garante (regras + testes), dito na tela: é o que o dono quer saber ao olhar aqui. */}
+        <p className="muted role-empty role-privacy">
+          <Lock size={13} aria-hidden /> Só você vê esta aba. Quem não tem um cargo não vê o nome dele, quem está
+          nele nem os canais dele, mesmo sendo administrador.
+        </p>
       </aside>
       {def ? (
         <section className="role-pane" key={current}>
@@ -151,7 +155,16 @@ export function RoleEditor({
                 if (ok)
                   await run(
                     'delete',
-                    () => deleteRole(current, data.memberRoles, data.categoryRoles, data.channelRoles, data.managers),
+                    () =>
+                      deleteRole(
+                        current,
+                        data.memberRoles,
+                        data.categoryRoles,
+                        data.channelRoles,
+                        data.managers,
+                        data.categories,
+                        data.channels,
+                      ),
                     'Cargo excluído',
                   );
               }}
@@ -256,7 +269,10 @@ function AccessTab({
     const next = on ? list.filter((r) => r !== roleId) : [...list, roleId];
     void run(
       kind + id,
-      () => (kind === 'category' ? setCategoryRoles(id, next) : setChannelRoles(id, next)),
+      () =>
+        kind === 'category'
+          ? setCategoryRoles(id, next, list, data.categories[id]?.order ?? 0)
+          : setChannelRoles(id, next, list, data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID),
       on ? 'Acesso removido' : 'Acesso liberado',
     );
   };

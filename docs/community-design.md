@@ -39,10 +39,30 @@ Vale o que está em `scripts/build-rules.mjs` (gera `database.rules.json`); a in
 - **Interface** (estilo Discord): botão direito na pessoa (cargos, nível, revogar), no canal e na categoria
   (editar, permissões, excluir); engrenagem abre a janela de configurações (`ChannelSettings.tsx`, com rascunho e
   barra de salvar); Gerenciar comunidade → Cargos é o editor (`RoleEditor.tsx`: Exibição, Acesso, Membros).
-- **Mudar permissão não derruba ninguém**: a leitura dos canais não é refeita do zero quando cargos mudam (só o
-  que tinha sido recusado é pedido de novo), e o app só tira alguém do canal depois de 3 s sem acesso.
-- Continuam legíveis por qualquer membro aprovado, por conterem só ids: `categoryIds`, `channelIds`,
-  `categoryRoles`, `channelRoles`, `categoryAccess`, `channelAccess`.
+- **Mudar permissão não derruba ninguém**: quando cargos ou níveis mudam, os pedidos são refeitos, mas o que
+  estava na tela fica até chegar a resposta nova; os índices mudam em duas gravações (primeiro o que entra, depois
+  o que sai, `enterThenLeave`); e o app só tira alguém do canal depois de 3 s sem acesso.
+- **Nem os códigos aparecem para quem está de fora** (pedido do dono em 04/12/2026: "o resto, mesmo sendo admin,
+  não enxerga ele nem nada do tipo"). Não existe mais índice com todos os canais (`channelIds` acabou). Cada índice
+  só é lido por quem enxerga o que ele lista:
+  - `categoryIds/{categoria}: ordem`: só categorias **sem cargo**; todo aprovado lê.
+  - `roleCategories/{cargo}/{categoria}`: categorias de um cargo; só quem tem ou cuida do cargo.
+  - `categoryChannels/{categoria}/{canal}`: canais sem cargo próprio; só quem enxerga a categoria.
+  - `roleChannels/{cargo}/{canal}`: canais com cargo próprio; só quem tem ou cuida do cargo.
+
+  A categoria padrão (`lives`) e os canais do sistema não ficam em `categoryIds` nem em `categoryChannels`: o app
+  pergunta por eles direto e o servidor recusa para quem não tem acesso. As listas `categoryRoles` e
+  `channelRoles` e as listas inteiras de `categories`, `channels`, `categoryAccess` e `channelAccess` são só do
+  proprietário; o nível de um lugar (`categoryAccess/{id}`, `channelAccess/{id}`) só a equipe lê, e só do que
+  enxerga. Quem não é o proprietário monta a barra lateral só com o que o servidor entrega (`useServed` em
+  `useCommunity.ts`). As regras recusam entrada falsa nos índices (categoria com cargo em `categoryIds`, canal de
+  outra categoria ou com cargo próprio em `categoryChannels`).
+- **Quem mantém os índices**: toda função que cria, move, apaga ou muda os cargos de um lugar grava o índice junto
+  (`src/community.ts`). O app do proprietário confere e acerta o que sair do lugar (`repairIndexes`, como já fazia
+  o `repairRoleMembers`): só mexe nos quatro índices, nunca em `categoryRoles`, `channelRoles` ou nos níveis.
+- **Carimbo de permissões** (`community/accessRev`, um número): mudança de nível, ou de cargo da categoria padrão
+  e dos canais do sistema, não mexe em índice nenhum; quem grava carimba, e os apps abertos conferem de novo o que
+  podem ver. Todo aprovado lê o número; ele não diz o que mudou.
 
 ## Grupos: pessoas, quem cuida e convites (03/12/2026)
 Um cargo funciona como um **ambiente**: pessoas, canais e quem cuida dele. Serve para abrir o Nimbo a gente que o
@@ -76,9 +96,12 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   igual a estar offline. Não perturbe também silencia os sons do Nimbo (`useRoomSounds`).
   Quem entra num canal aparece nele para quem vê o canal, mesmo invisível (a lista do canal é outro dado).
 
-Limites conhecidos: os ids de categorias e canais e as listas `categoryRoles`/`channelRoles` seguem legíveis por
-qualquer aprovado (só ids, sem nome nem conteúdo); quem cuida de grupo não renomeia pessoas nem revoga aprovação; o
-app nativo (`feat/full-rust`) ainda não tem a barra de pessoas nem estas telas.
+Limites conhecidos: categoria ou canal restrito só por **nível** (ex.: só administradores) e sem cargo continua
+com o código visível em `categoryIds` / `categoryChannels` para quem enxerga o lugar em volta (só o código, sem
+nome nem conteúdo); o carimbo `accessRev` mostra a todos **quando** alguma permissão mudou, não o quê; categoria
+apagada por um administrador deixa a lista `categoryRoles/{id}` dela para trás (só o proprietário a apaga, e ela
+não dá acesso a nada); quem cuida de grupo não renomeia pessoas nem revoga aprovação; o app nativo
+(`feat/full-rust`) ainda lê o índice antigo (`channelIds`) e precisa passar para os índices novos.
 
 ## Segurança e rollout
 Esta branch prepara UI e serviços. **Não publique regras permissivas nem ofereça administração em produção sem testes de regras**. A autenticação anônima atual não é um sistema de identidade seguro para administrar usuários, pois IDs podem mudar quando o usuário limpa dados locais. Antes de liberar controles administrativos, implementar login durável (Google/email), provisionamento seguro de owner e regras testadas no emulator. O acesso de pessoas e canais restritos deve ser validado no banco, nunca só pela interface.
