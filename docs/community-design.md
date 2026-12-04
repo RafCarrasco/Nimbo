@@ -67,6 +67,14 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
 - **Administrador que não é o dono** só cria categoria já presa a um cargo de que cuida, e canal só dentro de
   categoria que enxerga.
 - **Baixar o app**: `DownloadApp.tsx` aponta para o instalador do Release mais recente; só aparece no navegador.
+- **Status** (04/12/2026; cartão de perfil em `ProfileCard.tsx`, abre ao clicar na própria foto no rodapé): online,
+  ausente, não perturbe ou invisível. A escolha fica em `community/prefs/{uid}/status`, que só a própria conta lê.
+  Ausente e não perturbe viram também a marca pública `community/presence/{uid}/status` (as duas gravadas juntas,
+  `setStatus`). **Invisível não tem marca pública**: quem escolhe não grava sessão em `presence`, a marca de
+  ausente / não perturbe fica como estava (como quando se fecha o Nimbo) e o que estava combinado para a queda da
+  conexão é desfeito, para o "visto há…" não entregar quando a pessoa fechou o Nimbo de verdade. Para os outros é
+  igual a estar offline. Não perturbe também silencia os sons do Nimbo (`useRoomSounds`).
+  Quem entra num canal aparece nele para quem vê o canal, mesmo invisível (a lista do canal é outro dado).
 
 Limites conhecidos: os ids de categorias e canais e as listas `categoryRoles`/`channelRoles` seguem legíveis por
 qualquer aprovado (só ids, sem nome nem conteúdo); quem cuida de grupo não renomeia pessoas nem revoga aprovação; o

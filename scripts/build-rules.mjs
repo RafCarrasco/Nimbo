@@ -439,6 +439,25 @@ const rules = {
             },
           },
           seen: { '.write': and(approved, 'auth.uid === $uid'), '.validate': 'newData.isNumber()' },
+          // Marca ao lado do nome enquanto a pessoa está online: ausente ou não perturbe. Online simples
+          // é a ausência da marca. "Invisível" nunca chega aqui: quem está invisível não grava sessão.
+          status: {
+            '.write': and(approved, 'auth.uid === $uid'),
+            '.validate': "newData.val() === 'idle' || newData.val() === 'dnd'",
+          },
+          ...noOtherFields,
+        },
+      },
+      // O status que a pessoa escolheu (online, ausente, não perturbe, invisível), para valer em todos
+      // os aparelhos dela. Só a própria conta lê: se os outros lessem, "invisível" não esconderia nada.
+      prefs: {
+        $uid: {
+          '.read': and(google, 'auth.uid === $uid'),
+          '.write': and(approved, 'auth.uid === $uid'),
+          status: {
+            '.validate':
+              "newData.val() === 'idle' || newData.val() === 'dnd' || newData.val() === 'invisible'",
+          },
           ...noOtherFields,
         },
       },

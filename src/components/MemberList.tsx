@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Radio, X } from 'lucide-react';
 import { Avatar } from './Avatar';
+import { StatusDot } from './StatusDot';
 
 // Uma pessoa na barra da direita.
 export type Person = {
@@ -8,6 +9,10 @@ export type Person = {
   name: string;
   photo?: string;
   online: boolean;
+  // Ausente ou não perturbe (só vale para quem está online).
+  status?: 'idle' | 'dnd';
+  // Só na própria linha: a conta está invisível (os outros a veem offline).
+  invisible?: boolean;
   // Última vez online (0 = nunca visto), para quem está offline.
   seen: number;
   // Canal em que a pessoa está agora (só canais que quem olha enxerga) e se ela está ao vivo nele.
@@ -67,7 +72,7 @@ export function MemberList({
       >
         <span className="person-avatar">
           <Avatar photo={person.photo} name={person.name} small />
-          <span className={'status-dot' + (person.online ? ' on' : '')} aria-hidden />
+          <StatusDot online={person.online} status={person.status} />
         </span>
         <span className="person-text">
           <strong style={{ color: person.color }}>
@@ -80,8 +85,12 @@ export function MemberList({
               {person.live ? 'ao vivo em ' : 'em '}
               {person.channel}
             </small>
+          ) : person.invisible ? (
+            <small className="muted">invisível para os outros</small>
+          ) : person.online ? (
+            person.status && <small className="muted">{person.status === 'idle' ? 'ausente' : 'não perturbe'}</small>
           ) : (
-            !person.online && person.seen > 0 && <small className="muted">visto {ago(person.seen, now)}</small>
+            person.seen > 0 && <small className="muted">visto {ago(person.seen, now)}</small>
           )}
         </span>
       </button>

@@ -337,6 +337,22 @@ describe('salas', () => {
     await assertFails(get(ref(member(), 'rooms/geral/members')));
     await assertSucceeds(get(ref(admin(), 'rooms/geral/members')));
   });
+  test('categoria padrão presa a um cargo: Geral e Competitivo só para quem tem o cargo', async () => {
+    // É o que "Fechar neste cargo" grava. Quem entra depois, por convite de outro grupo, não vê nem
+    // entra nas lives de quem já estava. "outro" tem o cargo trampo; "member" só faculdade; "admin" nenhum.
+    await env.withSecurityRulesDisabled((ctx) =>
+      set(ref(ctx.database(), 'community/categoryRoles/lives'), ['trampo']),
+    );
+    await assertSucceeds(get(ref(as('outro'), 'rooms/geral/members')));
+    await assertSucceeds(get(ref(as('outro'), 'rooms/competitivo/streams')));
+    await assertFails(get(ref(member(), 'rooms/geral/members')));
+    await assertFails(get(ref(member(), 'rooms/geral/streams')));
+    await assertFails(get(ref(member(), 'rooms/competitivo/members')));
+    await assertFails(set(ref(member(), 'rooms/geral/members/member'), { joinedAt: 1 }));
+    // Administrador sem o cargo também fica de fora; só o proprietário passa por cima de cargos.
+    await assertFails(get(ref(admin(), 'rooms/geral/members')));
+    await assertSucceeds(get(ref(owner(), 'rooms/geral/members')));
+  });
   test('canal desativado ou inexistente não abre', async () => {
     await assertFails(get(ref(owner(), 'rooms/off/members')));
     await assertFails(get(ref(owner(), 'rooms/fantasma/members')));
@@ -921,6 +937,28 @@ describe('presença e apelidos', () => {
       set(ref(ctx.database(), 'community/presence/pending/sessions/velha'), true),
     );
     await assertSucceeds(remove(ref(pending(), 'community/presence/pending/sessions/velha')));
+  });
+  test('status: a marca pública é só ausente ou não perturbe; a escolha fica onde só a própria conta lê', async () => {
+    // Marca ao lado do nome (os outros leem junto com a presença).
+    await assertSucceeds(set(ref(member(), 'community/presence/member/status'), 'idle'));
+    await assertSucceeds(set(ref(member(), 'community/presence/member/status'), 'dnd'));
+    await assertFails(set(ref(member(), 'community/presence/member/status'), 'invisible'));
+    await assertFails(set(ref(member(), 'community/presence/member/status'), 'online'));
+    await assertFails(set(ref(member(), 'community/presence/outro/status'), 'idle'));
+    await assertFails(set(ref(pending(), 'community/presence/pending/status'), 'idle'));
+    await assertSucceeds(remove(ref(member(), 'community/presence/member/status')));
+    // A escolha, com o "invisível": ninguém mais lê, nem o proprietário.
+    await assertSucceeds(set(ref(member(), 'community/prefs/member/status'), 'invisible'));
+    await assertSucceeds(get(ref(member(), 'community/prefs/member/status')));
+    await assertFails(get(ref(as('outro'), 'community/prefs/member')));
+    await assertFails(get(ref(as('outro'), 'community/prefs/member/status')));
+    await assertFails(get(ref(owner(), 'community/prefs/member')));
+    await assertFails(get(ref(owner(), 'community/prefs')));
+    await assertFails(set(ref(as('outro'), 'community/prefs/member/status'), 'idle'));
+    await assertFails(set(ref(member(), 'community/prefs/member/status'), 'sumido'));
+    await assertFails(set(ref(member(), 'community/prefs/member/outra'), 1));
+    await assertFails(set(ref(pending(), 'community/prefs/pending/status'), 'invisible'));
+    await assertSucceeds(remove(ref(member(), 'community/prefs/member/status')));
   });
   test('apelido: só o proprietário dá; aprovados leem um por vez', async () => {
     await assertFails(set(ref(member(), 'community/nicks/member'), 'Eu Mesmo'));

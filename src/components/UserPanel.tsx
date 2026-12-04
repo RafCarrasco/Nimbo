@@ -13,12 +13,16 @@ import {
   VideoOff,
   WifiOff,
 } from 'lucide-react';
+import { useCallback, useRef, useState } from 'react';
+import { STATUS_LABEL, type Status } from '../community';
 import type { StreamKind } from '../live/capture';
 import { APP_VERSION, SITE_VERSION } from '../lib/version';
 
 // Navegadores de celular não têm captura de tela: lá só a webcam.
 const canShareScreen = typeof navigator.mediaDevices?.getDisplayMedia === 'function';
 import { Avatar } from './Avatar';
+import { ProfileCard } from './ProfileCard';
+import { StatusDot } from './StatusDot';
 
 // Rodapé da barra lateral: conexão com o canal, controles de transmissão e conta.
 export function UserPanel({
@@ -31,6 +35,8 @@ export function UserPanel({
   nickname,
   photo,
   roleLabel,
+  status,
+  onStatus,
   onLeave,
   onToggle,
   onStreamSettings,
@@ -47,6 +53,9 @@ export function UserPanel({
   nickname: string;
   photo?: string;
   roleLabel: string;
+  // Status escolhido pela conta (null enquanto carrega).
+  status: Status | null;
+  onStatus: (status: Status) => void;
   onLeave: () => void;
   onToggle: (kind: StreamKind) => void;
   onStreamSettings: () => void;
@@ -54,6 +63,10 @@ export function UserPanel({
   onProfile: () => void;
   onSignOut: () => void;
 }) {
+  // Cartão de perfil (status, editar, sair): abre ao clicar na foto ou no nome.
+  const [card, setCard] = useState(false);
+  const opener = useRef<HTMLButtonElement>(null);
+  const closeCard = useCallback(() => setCard(false), []);
   const ScreenIcon = liveKinds.screen ? ScreenShareOff : ScreenShare;
   const CameraIcon = liveKinds.camera ? VideoOff : Video;
   const live = liveKinds.screen || liveKinds.camera;
@@ -131,12 +144,37 @@ export function UserPanel({
           </div>
         </div>
       )}
+      {card && status && (
+        <ProfileCard
+          anchor={opener}
+          nickname={nickname}
+          photo={photo}
+          roleLabel={roleLabel}
+          status={status}
+          onStatus={onStatus}
+          onProfile={onProfile}
+          onSignOut={onSignOut}
+          onClose={closeCard}
+        />
+      )}
       <div className="account-row">
-        <Avatar photo={photo} name={nickname} />
-        <div className="account-text">
-          <strong>{nickname}</strong>
-          <small>{roleLabel}</small>
-        </div>
+        <button
+          ref={opener}
+          className="account-button"
+          title="Seu perfil e status"
+          aria-haspopup="dialog"
+          aria-expanded={card}
+          onClick={() => setCard((open) => !open)}
+        >
+          <span className="person-avatar">
+            <Avatar photo={photo} name={nickname} />
+            {status && <StatusDot online={status !== 'invisible'} status={status} />}
+          </span>
+          <span className="account-text">
+            <strong>{nickname}</strong>
+            <small>{status ? STATUS_LABEL[status] : roleLabel}</small>
+          </span>
+        </button>
         <button className="icon-button" title="Editar perfil" aria-label="Editar perfil" onClick={onProfile}>
           <Settings size={16} />
         </button>

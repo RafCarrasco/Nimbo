@@ -219,6 +219,22 @@
             ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('community/approved').child(auth.uid).val() === true) && auth.uid === $uid)",
             ".validate": "newData.isNumber()"
           },
+          "status": {
+            ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('community/approved').child(auth.uid).val() === true) && auth.uid === $uid)",
+            ".validate": "newData.val() === 'idle' || newData.val() === 'dnd'"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      },
+      "prefs": {
+        "$uid": {
+          ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
+          ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('community/approved').child(auth.uid).val() === true) && auth.uid === $uid)",
+          "status": {
+            ".validate": "newData.val() === 'idle' || newData.val() === 'dnd' || newData.val() === 'invisible'"
+          },
           "$other": {
             ".validate": false
           }
