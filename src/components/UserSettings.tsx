@@ -1,22 +1,36 @@
-import { useEffect, useState } from 'react';
-import { Bell, LoaderCircle, LogOut, MonitorPlay, Palette, Smile, User, X } from 'lucide-react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { Bell, Keyboard, LoaderCircle, LogOut, MonitorPlay, Palette, Smile, User, X } from 'lucide-react';
 import { nicknameError, saveProfile, type CustomStatus, type Profile } from '../community';
-import { autoIdleEnabled, IDLE_MINUTES, setAutoIdleEnabled } from '../hooks/useAutoIdle';
+import { desktop } from '../desktop';
+import { autoIdleEnabled, IDLE_MINUTES, IDLE_WHERE, setAutoIdleEnabled } from '../hooks/useAutoIdle';
 import { loadAppearance, saveAppearance, ZOOMS, type Appearance } from '../lib/appearance';
+import {
+  pauseShortcuts,
+  readKeys,
+  setShortcut,
+  shortcutLabel,
+  shortcutName,
+  SHORTCUTS,
+  shortcutsAvailable,
+  shortcutsStore,
+  type ShortcutAction,
+} from '../lib/shortcuts';
 import { playSound, setSoundsEnabled, soundsEnabled } from '../lib/sounds';
 import { APP_VERSION, SITE_VERSION } from '../lib/version';
 import type { CaptureSettings } from '../live/capture';
 import { useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
+import { DownloadApp } from './DownloadApp';
 import { StreamSettingsFields } from './Modals';
 import { ProfileFields, profileDraft } from './ProfileEditor';
 
-export type SettingsTab = 'profile' | 'appearance' | 'alerts' | 'stream';
+export type SettingsTab = 'profile' | 'appearance' | 'alerts' | 'stream' | 'shortcuts';
 const TABS: Array<[SettingsTab, string, typeof User]> = [
   ['profile', 'Meu perfil', User],
   ['appearance', 'Aparência', Palette],
   ['alerts', 'Avisos e status', Bell],
   ['stream', 'Transmissão', MonitorPlay],
+  ['shortcuts', 'Atalhos', Keyboard],
 ];
 
 function Switch({
@@ -40,6 +54,118 @@ function Switch({
         <input type="checkbox" className="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
       </label>
     </div>
+  );
+}
+
+// Atalhos globais: cada ação com a sua combinação. Clicar no botão começa a gravar; a próxima combinação
+// apertada vira o atalho (Esc ou clicar fora desiste). Vale na hora e fica guardado neste aparelho.
+function Shortcuts() {
+  const toast = useToast();
+  const { bindings, problems } = useSyncExternalStore(shortcutsStore.subscribe, shortcutsStore.get);
+  const [recording, setRecording] = useState<ShortcutAction | null>(null);
+  // Ctrl, Alt e Shift já apertados, e o motivo de a última combinação não servir.
+  const [held, setHeld] = useState('');
+  const [refused, setRefused] = useState('');
+
+  useEffect(() => {
+    if (!recording) return;
+    // Em pausa, o atalho que já existe chega aqui como tecla em vez de disparar a ação.
+    pauseShortcuts(true);
+    const stop = () => setRecording(null);
+    const down = (e: KeyboardEvent) => {
+      // A tecla é do atalho: não fecha a janela (Esc), não recarrega (F5), não abre menu (Alt).
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.repeat) return;
+      if (e.key === 'Escape') return stop();
+      const keys = readKeys(e);
+      if ('held' in keys) return setHeld(keys.held);
+      if ('error' in keys) return setRefused(keys.error);
+      const taken = setShortcut(recording, keys.accelerator);
+      if (taken) toast.info(`${shortcutName(taken)} ficou sem atalho: a combinação agora é de ${shortcutName(recording)}.`);
+      stop();
+    };
+    const up = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const keys = readKeys(e);
+      if ('held' in keys) setHeld(keys.held);
+    };
+    window.addEventListener('keydown', down, true);
+    window.addEventListener('keyup', up, true);
+    window.addEventListener('blur', stop);
+    return () => {
+      pauseShortcuts(false);
+      window.removeEventListener('keydown', down, true);
+      window.removeEventListener('keyup', up, true);
+      window.removeEventListener('blur', stop);
+      setHeld('');
+      setRefused('');
+    };
+  }, [recording, toast]);
+
+  if (!shortcutsAvailable)
+    return (
+      <div className="settings-card">
+        <span className="switch-text">
+          <strong>Atalhos só no app para Windows</strong>
+          <small className="muted">
+            {desktop
+              ? 'Esta versão do app ainda não tem atalhos. Feche o Nimbo e abra de novo para atualizar.'
+              : 'No app, uma combinação de teclas começa ou encerra a sua live, liga a webcam ou sai do canal mesmo com um jogo em tela cheia na frente. Uma página no navegador não enxerga o teclado fora dela.'}
+          </small>
+        </span>
+        <DownloadApp />
+      </div>
+    );
+  return (
+    <>
+      <small className="muted">
+        Valem com o Nimbo atrás de outro programa, até de um jogo em tela cheia. Clique no botão de uma ação e
+        aperte a combinação: Ctrl ou Alt (com Shift, se quiser) e uma tecla, ou uma tecla de função sozinha.
+      </small>
+      {SHORTCUTS.map(([action, title, hint]) => {
+        const accelerator = bindings[action];
+        const on = recording === action;
+        const problem = on ? refused : problems[action];
+        return (
+          <div key={action} className="settings-card">
+            <div className="switch-row plain">
+              <span className="switch-text">
+                <strong>{title}</strong>
+                <small className="muted">{hint}</small>
+                {problem && (
+                  <small className="field-error" role="alert">
+                    {problem}
+                  </small>
+                )}
+              </span>
+              <button
+                className={'shortcut-key' + (on ? ' recording' : '') + (!on && problem ? ' bad' : '')}
+                aria-label={on ? `Gravando o atalho de ${title}` : `Atalho de ${title}`}
+                onClick={() => setRecording(on ? null : action)}
+                onBlur={() => on && setRecording(null)}
+              >
+                {on ? (held ? held + ' + …' : 'Aperte as teclas…') : accelerator ? shortcutLabel(accelerator) : 'Definir atalho'}
+              </button>
+              <button
+                className="icon-button"
+                title="Tirar o atalho"
+                aria-label={`Tirar o atalho de ${title}`}
+                disabled={!accelerator || on}
+                onClick={() => setShortcut(action, '')}
+              >
+                <X size={15} />
+              </button>
+            </div>
+          </div>
+        );
+      })}
+      <small className="muted">
+        A combinação escolhida deixa de chegar aos outros programas enquanto o Nimbo estiver aberto: escolha uma
+        que você não use no jogo. Os atalhos ficam guardados neste aparelho.
+      </small>
+    </>
   );
 }
 
@@ -215,7 +341,7 @@ export function UserSettings({
                 />
                 <Switch
                   title="Ausente automático"
-                  hint={`Depois de ${IDLE_MINUTES} min sem mexer no Nimbo você aparece como ausente, e volta ao mexer. Transmitindo, não.`}
+                  hint={`Depois de ${IDLE_MINUTES} min sem mexer ${IDLE_WHERE} você aparece como ausente, e volta ao mexer. Transmitindo, não.`}
                   checked={autoIdle}
                   onChange={(on) => {
                     setAutoIdleEnabled(on);
@@ -227,6 +353,8 @@ export function UserSettings({
             )}
 
             {tab === 'stream' && <StreamSettingsFields settings={capture} live={live} onChange={onCapture} />}
+
+            {tab === 'shortcuts' && <Shortcuts />}
           </div>
           {tab === 'profile' && changed && (
             <div className="save-bar" role="status">

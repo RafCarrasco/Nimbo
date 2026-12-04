@@ -316,6 +316,9 @@ mod tests {
         assert!(expected.insert("appVersion"));
         // Conferir atualização na hora (update.rs): o app em Electron não recebe mais versão nova.
         assert!(expected.insert("checkUpdate"));
+        // Atalhos globais e tempo sem tocar no computador (shortcuts.rs).
+        assert!(expected.insert("shortcuts"));
+        assert!(expected.insert("idleSeconds"));
         assert_eq!(keys(object, "    "), expected);
 
         // Mesma versão de contrato que o Electron expõe.

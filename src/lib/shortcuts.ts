@@ -1,0 +1,194 @@
+// Atalhos globais do app para Windows: teclas que valem com o Nimbo atrás de outro programa (um jogo em
+// tela cheia). Quem registra as teclas no Windows é o app (desktop/rust-app/src/shortcuts.rs); aqui
+// ficam as ações, a escolha da pessoa (guardada neste aparelho) e a leitura das teclas. No navegador
+// não existem: uma página não enxerga o teclado fora dela.
+import { desktop } from '../desktop';
+
+// [ação, nome, o que faz]. O nome da ação vai para o app: só letras minúsculas.
+export const SHORTCUTS = [
+  ['screen', 'Transmitir a tela', 'Começa ou encerra a sua transmissão. Para começar, o Nimbo vem para a frente para você escolher o que mostrar.'],
+  ['camera', 'Webcam', 'Liga ou desliga a sua webcam no canal.'],
+  ['leave', 'Sair do canal', 'Desconecta você do canal em que está.'],
+  ['show', 'Mostrar o Nimbo', 'Traz a janela do Nimbo para a frente.'],
+] as const;
+export type ShortcutAction = (typeof SHORTCUTS)[number][0];
+// Ação → "Ctrl+Shift+F9": Ctrl, Alt e Shift nesta ordem, e a tecla pelo nome do `KeyboardEvent.code`.
+export type Bindings = Partial<Record<ShortcutAction, string>>;
+
+const isAction = (value: string): value is ShortcutAction => SHORTCUTS.some(([id]) => id === value);
+export const shortcutName = (action: ShortcutAction) => SHORTCUTS.find(([id]) => id === action)![1];
+
+// Teclas com o mesmo nome em qualquer teclado. Acento, cedilha e pontuação mudam de lugar entre o
+// ABNT2 e o americano, e o atalho apareceria com um nome diferente da tecla que a pessoa apertou.
+const NAMED: Record<string, string> = {
+  Space: 'Espaço',
+  Insert: 'Insert',
+  Delete: 'Delete',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'Page Up',
+  PageDown: 'Page Down',
+  Pause: 'Pause',
+  ArrowUp: '↑',
+  ArrowDown: '↓',
+  ArrowLeft: '←',
+  ArrowRight: '→',
+  NumpadAdd: 'Num +',
+  NumpadSubtract: 'Num -',
+  NumpadMultiply: 'Num *',
+  NumpadDivide: 'Num /',
+};
+const isFunctionKey = (code: string) => /^F([1-9]|1\d|2[0-4])$/.test(code);
+function keyName(code: string) {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit\d$/.test(code)) return code.slice(5);
+  if (/^Numpad\d$/.test(code)) return 'Num ' + code.slice(6);
+  if (isFunctionKey(code)) return code;
+  return NAMED[code] ?? '';
+}
+
+const NEEDS_MODIFIER = 'Use Ctrl ou Alt junto com a tecla, ou uma tecla de função (F1 a F24).';
+// Combinações que quase todo programa já usa. O Windows aceitaria registrar, e aí copiar, colar ou
+// fechar janela deixariam de funcionar no computador inteiro enquanto o Nimbo estivesse aberto.
+const COMMON = new Set([
+  ...'ACFNOPRSTVWXYZ'.split('').map((letter) => 'Ctrl+Key' + letter),
+  ...['Ctrl+Shift+KeyZ', 'Ctrl+Shift+KeyT', 'Ctrl+Shift+KeyN', 'Alt+F4', 'Alt+Space', 'Ctrl+Alt+Delete'],
+  ...['Alt+ArrowLeft', 'Alt+ArrowRight', 'Ctrl+Home', 'Ctrl+End', 'Ctrl+Delete', 'Ctrl+Insert', 'Shift+Insert'],
+  ...['Ctrl+ArrowLeft', 'Ctrl+ArrowRight', 'Ctrl+ArrowUp', 'Ctrl+ArrowDown', 'F1', 'F5', 'F11'],
+]);
+
+/** "" quando a combinação serve de atalho; senão, o motivo. O app confere de novo ao registrar. */
+function problemWith(accelerator: string) {
+  const parts = accelerator.split('+');
+  const code = parts.pop() ?? '';
+  const order = parts.map((mod) => ['Ctrl', 'Alt', 'Shift'].indexOf(mod));
+  if (!keyName(code) || order.some((at, i) => at < 0 || (i > 0 && at <= order[i - 1]))) return 'Atalho inválido.';
+  if (!isFunctionKey(code) && !parts.includes('Ctrl') && !parts.includes('Alt')) return NEEDS_MODIFIER;
+  if (COMMON.has(accelerator)) return 'Essa combinação já tem uso em quase todo programa (copiar, colar, fechar…). Escolha outra.';
+  return '';
+}
+
+/** "Ctrl+Shift+KeyL" → "Ctrl + Shift + L". */
+export function shortcutLabel(accelerator: string) {
+  const parts = accelerator.split('+');
+  const code = parts.pop() ?? '';
+  return [...parts, keyName(code) || code].join(' + ');
+}
+
+export type Keys =
+  // Só Ctrl, Alt ou Shift por enquanto: falta a tecla.
+  | { held: string }
+  | { accelerator: string }
+  | { error: string };
+/** Lê uma tecla apertada enquanto a pessoa grava um atalho. */
+export function readKeys(event: KeyboardEvent): Keys {
+  const mods = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift'].filter(Boolean) as string[];
+  if (['Control', 'Alt', 'Shift', 'AltGraph'].includes(event.key)) return { held: mods.join(' + ') };
+  if (event.metaKey || event.key === 'Meta') return { error: 'A tecla Windows não pode fazer parte do atalho.' };
+  if (!keyName(event.code)) return { error: 'Essa tecla não serve para atalho. Use letras, números, F1 a F24, setas ou o teclado numérico.' };
+  const accelerator = [...mods, event.code].join('+');
+  const error = problemWith(accelerator);
+  return error ? { error } : { accelerator };
+}
+
+const KEY = 'nimbo.shortcuts';
+function stored(): Bindings {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(KEY) || '{}');
+    if (!raw || typeof raw !== 'object') return {};
+    const bindings: Bindings = {};
+    for (const [action, accelerator] of Object.entries(raw))
+      if (isAction(action) && typeof accelerator === 'string' && !problemWith(accelerator)) bindings[action] = accelerator;
+    return bindings;
+  } catch {
+    return {};
+  }
+}
+
+export type ShortcutsState = {
+  bindings: Bindings;
+  // Atalhos que o Windows não registrou (outro programa já usa a combinação), com o motivo.
+  problems: Partial<Record<ShortcutAction, string>>;
+};
+let state: ShortcutsState = { bindings: stored(), problems: {} };
+const listeners = new Set<() => void>();
+function change(next: Partial<ShortcutsState>) {
+  state = { ...state, ...next };
+  listeners.forEach((tell) => tell());
+}
+/** Para `useSyncExternalStore`: a tela de configurações acompanha a escolha e o que o app respondeu. */
+export const shortcutsStore = {
+  subscribe: (tell: () => void) => {
+    listeners.add(tell);
+    return () => void listeners.delete(tell);
+  },
+  get: () => state,
+};
+
+/** O app desta pessoa sabe registrar atalhos globais? (app em Rust 0.6.0 em diante) */
+export const shortcutsAvailable = Boolean(desktop?.shortcuts);
+
+// Quem recebe os toques (o App, enquanto há conta dentro) e se os atalhos estão em pausa (gravando um
+// atalho nas configurações: sem a pausa, o atalho antigo dispararia a ação em vez de ser lido).
+let handler: ((action: ShortcutAction) => void) | null = null;
+let paused = false;
+let queue: Promise<void> = Promise.resolve();
+function apply() {
+  const bridge = desktop?.shortcuts;
+  if (!bridge) return;
+  const active = Boolean(handler) && !paused;
+  const wanted = active ? { ...state.bindings } : {};
+  // Em fila: duas trocas seguidas chegam ao app na ordem em que foram pedidas.
+  queue = queue.then(async () => {
+    const result = await bridge.set(wanted, (action) => isAction(action) && handler?.(action)).catch(() => null);
+    if (!active) return;
+    const problems: ShortcutsState['problems'] = {};
+    for (const action of Object.keys(wanted) as ShortcutAction[]) {
+      const problem = result?.ok ? result.value[action] : (result?.error ?? 'O app não respondeu.');
+      if (problem) problems[action] = problem;
+    }
+    change({ problems });
+  });
+}
+
+/** Liga os atalhos e entrega cada toque a `run`. Devolve o "desligar" (ao sair da conta). */
+export function startShortcuts(run: (action: ShortcutAction) => void) {
+  handler = run;
+  apply();
+  return () => {
+    if (handler !== run) return;
+    handler = null;
+    apply();
+  };
+}
+
+/** Pausa os atalhos enquanto a pessoa grava um novo. */
+export function pauseShortcuts(on: boolean) {
+  if (paused === on) return;
+  paused = on;
+  apply();
+}
+
+/**
+ * Dá (ou tira, com "") o atalho de uma ação. Uma combinação vale para uma ação só: se já era de outra,
+ * a outra fica sem atalho, e o nome dela volta para quem chamou avisar.
+ */
+export function setShortcut(action: ShortcutAction, accelerator: string) {
+  const bindings: Bindings = { ...state.bindings };
+  let taken: ShortcutAction | undefined;
+  for (const other of Object.keys(bindings) as ShortcutAction[])
+    if (other !== action && accelerator && bindings[other] === accelerator) {
+      delete bindings[other];
+      taken = other;
+    }
+  if (accelerator) bindings[action] = accelerator;
+  else delete bindings[action];
+  try {
+    localStorage.setItem(KEY, JSON.stringify(bindings));
+  } catch {
+    // Sem armazenamento: vale só até recarregar.
+  }
+  change({ bindings });
+  apply();
+  return taken;
+}

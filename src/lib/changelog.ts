@@ -4,6 +4,19 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.0',
+    date: '04/12/2026',
+    items: [
+      'Atalhos globais no app: em Configurações > Atalhos, escolha as teclas para começar ou encerrar a live, ligar a webcam, sair do canal e trazer o Nimbo para a frente. Valem com o jogo em tela cheia na frente.',
+      'Configurações num lugar só, na engrenagem ao lado do seu nome: perfil, aparência, avisos, transmissão e atalhos.',
+      'Tamanho da interface (de 80% a 150%) e modo compacto, em Configurações > Aparência.',
+      'Clique em alguém para ver o cartão da pessoa, com a cor e o "sobre mim" que ela escolheu. E dá para pôr um status com frase, emoji e hora para sair.',
+      'Ausente automático: depois de 10 min parado você aparece como ausente. No app conta o computador inteiro, então jogar com o Nimbo atrás do jogo não deixa você ausente.',
+      'Canais e categorias com emoji e na ordem que a equipe quiser (é só arrastar). A equipe também pode mover alguém de canal ou desconectar, pelo botão direito na pessoa.',
+      'Boas-vindas para quem acabou de entrar no grupo.',
+    ],
+  },
+  {
     version: '0.5.9',
     date: '29/11/2026',
     items: [

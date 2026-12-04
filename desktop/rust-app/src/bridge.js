@@ -23,6 +23,13 @@
     if (event.kind === 'progress') for (const tell of updates.progress) tell(Number(event.percent) || 0);
   };
 
+  // Atalhos globais (shortcuts.rs): um canal só, que entrega cada toque a quem pediu por último.
+  const shortcuts = { channel: '', pressed: null };
+  const onShortcut = (packet) => {
+    const event = packet && (packet.message || packet);
+    if (event && typeof event.action === 'string' && shortcuts.pressed) shortcuts.pressed(event.action);
+  };
+
   const bridge = {
     version: 1,
     engine: 'rust',
@@ -49,6 +56,21 @@
     onGameState: neverFires,
     onGameEnded: neverFires,
     onAudio: neverFires,
+    // Atalhos que valem com o Nimbo atrás de outro programa. `set` troca todos de uma vez e
+    // devolve, por ação, null (registrado) ou o motivo; `show` traz a janela para a frente.
+    shortcuts: Object.freeze({
+      set: (bindings, onPressed) => {
+        shortcuts.channel ||= '__CHANNEL__:' + window.__TAURI_INTERNALS__.transformCallback(onShortcut);
+        return invoke('shortcuts_set', { bindings, events: shortcuts.channel }).then((reply) => {
+          // Pedido recusado: os atalhos de antes continuam valendo, com quem já os recebia.
+          if (reply && reply.ok) shortcuts.pressed = onPressed;
+          return reply;
+        });
+      },
+      show: () => invoke('focus_window'),
+    }),
+    // Segundos sem tocar no teclado ou no mouse, em qualquer programa (ausente automático).
+    idleSeconds: () => invoke('idle_seconds'),
     // Motor de mídia do app: captura, codifica uma vez e envia para todos (src/live/native.ts).
     media: Object.freeze({
       start: (source, quality, options) => invoke('media_start', { source, quality, options: options ?? null }),

@@ -21,7 +21,7 @@ remove (`installer-hooks.nsh`); o login e as preferências do antigo ficam em ou
 
 | Pasta | O que faz |
 |---|---|
-| `desktop/rust-app` | Janela, ponte com o site (`window.nimboDesktop`), login, atualização, instalador |
+| `desktop/rust-app` | Janela, ponte com o site (`window.nimboDesktop`), login, atualização, atalhos globais, instalador |
 | `desktop/rust-media` | Motor de mídia: captura, codificador da placa, envio WebRTC, som em Opus |
 | `desktop/rust-audio` | Captura do som do jogo (ou de tudo menos o Nimbo) |
 | `desktop/rust-native` | Telas, janelas, miniaturas, ícones, vigia do jogo |

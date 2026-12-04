@@ -46,6 +46,19 @@ type DesktopBridge = {
   engine?: 'rust';
   // Versão do app em Rust (o user agent dele não informa).
   appVersion?: string;
+  // App em Rust 0.6.0+: atalhos que valem com o Nimbo atrás de outro programa (lib/shortcuts.ts).
+  shortcuts?: {
+    // Troca todos os atalhos de uma vez: ação → "Ctrl+Shift+F9" (teclas pelo `KeyboardEvent.code`).
+    // Devolve, por ação, null (registrado) ou o motivo de não ter dado. `onPressed` recebe cada toque.
+    set(
+      bindings: Record<string, string>,
+      onPressed: (action: string) => void,
+    ): Promise<Result<Record<string, string | null>>>;
+    // Traz a janela do Nimbo para a frente.
+    show(): Promise<Result<null>>;
+  };
+  // App em Rust 0.6.0+: segundos sem tocar no teclado ou no mouse, em qualquer programa.
+  idleSeconds?(): Promise<Result<number>>;
   media?: {
     // source nulo = tela principal. Chamar de novo troca a fonte sem derrubar quem assiste.
     start(
