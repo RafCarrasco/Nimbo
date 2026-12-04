@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefO
 import { Check, Crown, Eye, LogOut, Moon, MoreHorizontal, Pencil, Radio, Shield, Smile, UserPen, X } from 'lucide-react';
 import { STATUS_LABEL, roleLabel, type CommunityRole, type CustomStatus, type Status } from '../community';
 import { autoIdleEnabled, IDLE_MINUTES, setAutoIdleEnabled } from '../hooks/useAutoIdle';
+import { px } from '../lib/appearance';
 import { Avatar } from './Avatar';
 import { ago, type Person } from './MemberList';
 import { StatusDot } from './StatusDot';
@@ -345,7 +346,7 @@ export function PersonCard({
       role="dialog"
       aria-label={'Perfil de ' + person.name}
       tabIndex={-1}
-      style={{ left: place.left, top: place.top, visibility: place.ready ? 'visible' : 'hidden' }}
+      style={{ left: px(place.left), top: px(place.top), visibility: place.ready ? 'visible' : 'hidden' }}
     >
       <ProfileHead
         name={person.name}

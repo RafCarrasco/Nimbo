@@ -6,7 +6,6 @@ import {
   CUSTOM_MAX,
   NICKNAME_MAX,
   nicknameError,
-  saveProfile,
   setCustomStatus,
   type CustomStatus,
   type Profile,
@@ -16,119 +15,88 @@ import { Modal } from '../ui/Modal';
 import { AvatarPicker } from './Avatar';
 import { EmojiGrid, STATUS_EMOJIS } from './EmojiGrid';
 
-// "Seu perfil": foto, nome, cor do topo do cartão e "sobre mim". É o que os outros veem ao clicar em você.
-export function ProfileEditor({
+export type ProfileDraft = { name: string; accent: string; about: string };
+export const profileDraft = (profile: Profile): ProfileDraft => ({
+  name: profile.displayName,
+  accent: profile.accent || '',
+  about: profile.about || '',
+});
+
+// Campos de "Meu perfil": foto, nome, cor do topo do cartão e "sobre mim". É o que os outros veem ao
+// clicar em você. A foto é gravada na hora; o resto fica no rascunho de quem usa (Configurações).
+export function ProfileFields({
   uid,
-  profile,
   photo,
-  onSaved,
-  onClose,
+  draft,
+  onChange,
 }: {
   uid: string;
-  // O perfil como a pessoa gravou (sem o apelido dado pelo proprietário).
-  profile: Profile;
   photo?: string;
-  onSaved: () => void;
-  onClose: () => void;
+  draft: ProfileDraft;
+  onChange: (draft: ProfileDraft) => void;
 }) {
-  const [name, setName] = useState(profile.displayName);
-  const [accent, setAccent] = useState(profile.accent || '');
-  const [about, setAbout] = useState(profile.about || '');
-  const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
+  const { name, accent, about } = draft;
+  const set = (fields: Partial<ProfileDraft>) => onChange({ ...draft, ...fields });
   // Cor escolhida fora da paleta (pelo seletor do sistema).
   const other = Boolean(accent) && !ACCENTS.includes(accent);
-  const save = () => {
-    const invalid = nicknameError(name);
-    if (invalid) return setError(invalid);
-    setSaving(true);
-    void saveProfile(uid, name, { accent, about })
-      .then(onSaved)
-      .catch((e) => setError(errorMessage(e)))
-      .finally(() => setSaving(false));
-  };
+  const invalid = nicknameError(name);
   return (
-    <Modal
-      title="Seu perfil"
-      kicker="CONTA"
-      size="sm"
-      onClose={onClose}
-      footer={
-        <>
-          <button className="button ghost" onClick={onClose}>
-            Cancelar
-          </button>
-          <button className="button primary" disabled={saving} onClick={save}>
-            {saving && <LoaderCircle size={16} className="spin" />}
-            Salvar
-          </button>
-        </>
-      }
-    >
-      <div className="profile-editor">
-        <div className="profile-banner" style={accent ? { background: accent } : undefined} />
-        <AvatarPicker uid={uid} name={name || profile.displayName} photo={photo} />
-        <label className="field">
-          <span>NOME</span>
-          <input
-            maxLength={NICKNAME_MAX}
-            value={name}
-            onChange={(e) => {
-              setName(e.target.value);
-              setError('');
-            }}
-          />
-        </label>
-        <div className="option-group">
-          <span className="option-label">COR DO SEU CARTÃO</span>
-          <div className="palette">
-            {ACCENTS.map((swatch, i) => {
-              // A primeira é a cor do Nimbo: vale para quem não escolheu nenhuma.
-              const on = accent ? accent === swatch : i === 0;
-              return (
-                <button
-                  key={swatch}
-                  className={'palette-swatch' + (on ? ' on' : '')}
-                  style={{ background: swatch }}
-                  aria-label={'Cor ' + swatch}
-                  aria-pressed={on}
-                  onClick={() => setAccent(i === 0 ? '' : swatch)}
-                >
-                  {on && <Check size={14} />}
-                </button>
-              );
-            })}
-            <label
-              className={'palette-swatch palette-custom' + (other ? ' on' : '')}
-              style={other ? { background: accent } : undefined}
-              title="Outra cor"
-            >
-              {other ? <Check size={14} /> : <Plus size={15} />}
-              <input
-                type="color"
-                aria-label="Outra cor"
-                value={accent || ACCENTS[0]}
-                onChange={(e) => setAccent(e.target.value.toLowerCase())}
-              />
-            </label>
-          </div>
+    <div className="profile-editor">
+      <div className="profile-banner" style={accent ? { background: accent } : undefined} />
+      <AvatarPicker uid={uid} name={name} photo={photo} />
+      <label className="field">
+        <span>NOME</span>
+        <input maxLength={NICKNAME_MAX} value={name} onChange={(e) => set({ name: e.target.value })} />
+        {invalid && <small className="field-error">{invalid}</small>}
+      </label>
+      <div className="option-group">
+        <span className="option-label">COR DO SEU CARTÃO</span>
+        <div className="palette">
+          {ACCENTS.map((swatch, i) => {
+            // A primeira é a cor do Nimbo: vale para quem não escolheu nenhuma.
+            const on = accent ? accent === swatch : i === 0;
+            return (
+              <button
+                key={swatch}
+                className={'palette-swatch' + (on ? ' on' : '')}
+                style={{ background: swatch }}
+                aria-label={'Cor ' + swatch}
+                aria-pressed={on}
+                onClick={() => set({ accent: i === 0 ? '' : swatch })}
+              >
+                {on && <Check size={14} />}
+              </button>
+            );
+          })}
+          <label
+            className={'palette-swatch palette-custom' + (other ? ' on' : '')}
+            style={other ? { background: accent } : undefined}
+            title="Outra cor"
+          >
+            {other ? <Check size={14} /> : <Plus size={15} />}
+            <input
+              type="color"
+              aria-label="Outra cor"
+              value={accent || ACCENTS[0]}
+              onChange={(e) => set({ accent: e.target.value.toLowerCase() })}
+            />
+          </label>
         </div>
-        <label className="field">
-          <span>SOBRE MIM</span>
-          <textarea
-            rows={3}
-            maxLength={ABOUT_MAX}
-            placeholder="Uma frase sobre você, o que joga, quando costuma aparecer…"
-            value={about}
-            onChange={(e) => setAbout(e.target.value)}
-          />
-          <small className="muted field-count">
-            {about.length}/{ABOUT_MAX}
-          </small>
-        </label>
-        {error && <p className="field-error">{error}</p>}
       </div>
-    </Modal>
+      <label className="field">
+        <span>SOBRE MIM</span>
+        <textarea
+          rows={3}
+          maxLength={ABOUT_MAX}
+          placeholder="Uma frase sobre você, o que joga, quando costuma aparecer…"
+          value={about}
+          onChange={(e) => set({ about: e.target.value })}
+        />
+        <small className="muted field-count">
+          {about.length}/{ABOUT_MAX}
+        </small>
+      </label>
+    </div>
   );
 }
 

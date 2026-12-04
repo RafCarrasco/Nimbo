@@ -127,6 +127,20 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   assim o que a conta não enxerga fica onde estava. Os canais do Nimbo e a categoria padrão ficam sempre em cima
   (`sortChannels`, `sortCategories`). O arrasto usa eventos de ponteiro (só mouse), não o arrastar e soltar do
   navegador, que a janela do app no Windows pode tomar para si.
+- **Configurações da pessoa** (`UserSettings.tsx`): um lugar só, aberto pela engrenagem do rodapé, por "Editar
+  perfil" e pelo botão de configurações da transmissão. Abas: Meu perfil (vai para o banco, com rascunho e barra
+  de salvar), Aparência, Avisos e status (sons e ausente automático) e Transmissão. Fora o perfil, tudo fica
+  guardado no aparelho (`localStorage`) e vale na hora.
+- **Tamanho da interface e modo compacto** (`lib/appearance.ts`): o tamanho é o `zoom` do CSS na raiz (80% a
+  150%). Ele multiplica também `vh`/`vw` e as posições em px: a folha de estilos divide essas medidas por
+  `--zoom`, e quem posiciona algo pela posição do mouse (menu do botão direito, cartão de pessoa, prévia da live,
+  linha e rótulo do arrasto, recorte da foto) passa por `px()`. Regra para código novo: medida de janela no CSS
+  leva `/ var(--zoom, 1)`; `left`/`top` calculados de `clientX` ou `getBoundingClientRect` levam `px()`. As
+  consultas de mídia não enxergam o zoom (a janela continua "larga" com tudo maior). O modo compacto é a classe
+  `compact` na raiz: linhas mais baixas nas listas de canais e de pessoas.
+- **Boas-vindas** (`Welcome.tsx`): aparece uma vez, logo depois de a pessoa aprovada escolher o nome (é o
+  primeiro perfil dela), com o mínimo para se achar e um atalho para o perfil. Não guarda nada: quem já tem
+  perfil nunca vê.
 
 Limites conhecidos: categoria ou canal restrito só por **nível** (ex.: só administradores) e sem cargo continua
 com o código visível em `categoryIds` / `categoryChannels` para quem enxerga o lugar em volta (só o código, sem

@@ -24,6 +24,7 @@ import {
   type AccessLevel,
   type Slot,
 } from '../community';
+import { px, uiZoom } from '../lib/appearance';
 import { validPreview } from '../live/preview';
 import type { CommunityData, RoomPresence } from '../hooks/useCommunity';
 import type { SettingsTarget } from './ChannelSettings';
@@ -53,7 +54,13 @@ function LivePeek({ channelId, memberId, name, anchor }: { channelId: string; me
   }, [channelId, memberId]);
   if (!images?.length) return null;
   return (
-    <div className="live-peek" style={{ left: anchor.right + 10, top: Math.max(8, Math.min(anchor.top - 8, innerHeight - 190 * images.length)) }}>
+    <div
+      className="live-peek"
+      style={{
+        left: px(anchor.right + 10),
+        top: px(Math.max(8, Math.min(anchor.top - 8, innerHeight - 190 * uiZoom() * images.length))),
+      }}
+    >
       {images.map((src) => (
         <img key={src.slice(-24)} src={src} alt="" />
       ))}
@@ -137,7 +144,8 @@ export function Sidebar({
   const ghost = useRef<HTMLDivElement | null>(null);
   const pointer = useRef({ x: 0, y: 0 });
   const follow = () => {
-    if (ghost.current) ghost.current.style.transform = `translate(${pointer.current.x + 14}px, ${pointer.current.y + 12}px)`;
+    if (ghost.current)
+      ghost.current.style.transform = `translate(${px(pointer.current.x + 14)}px, ${px(pointer.current.y + 12)}px)`;
   };
   // O que está na barra neste desenho: categorias e, de cada uma, os canais que dá para arrastar.
   const layout = useRef<{ categories: Slot[]; channels: Record<string, Slot[]> }>({ categories: [], channels: {} });
@@ -153,7 +161,9 @@ export function Sidebar({
     if (!root) return null;
     const frame = root.getBoundingClientRect();
     const line = (top: number) =>
-      top < frame.top || top > frame.bottom ? null : { top, left: frame.left + 8, width: frame.width - 16 };
+      top < frame.top || top > frame.bottom
+        ? null
+        : { top, left: frame.left + 8 * uiZoom(), width: frame.width - 16 * uiZoom() };
     // O meio da linha do nome: quem está no canal (a lista embaixo dele) não conta.
     const middle = (el: Element) => {
       const box = (el.querySelector('.channel-row, .category-row') || el).getBoundingClientRect();
@@ -501,7 +511,7 @@ export function Sidebar({
       </div>
       {footer}
       {peek && !drag && <LivePeek {...peek} />}
-      {drop && <div className="drop-line" style={{ top: drop.top, left: drop.left, width: drop.width }} />}
+      {drop && <div className="drop-line" style={{ top: px(drop.top), left: px(drop.left), width: px(drop.width) }} />}
       {drag && (
         <div
           className="drag-ghost"
