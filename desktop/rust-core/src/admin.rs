@@ -11,6 +11,7 @@
 //! Todas bloqueiam até o servidor responder: chame fora da thread que desenha.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use serde_json::{Map, json};
 
@@ -549,6 +550,43 @@ pub fn delete_category(db: &Db, id: &str, role_ids: &[String]) -> Result<(), DbE
     let _ = db.remove(&format!("community/categoryAccess/{id}"));
     let _ = db.remove(&format!("community/categoryRoles/{id}"));
     Ok(())
+}
+
+/// Ordem para quem está num canal: sair dele (sem `to`) ou ir para outro (`orderMember` do site).
+/// Quem cumpre é o app da própria pessoa, que só entra no destino se ela mesma tiver acesso. As
+/// regras só deixam ordenar a equipe que enxerga o canal, a quem está nele, e nunca ao proprietário.
+pub fn order_member(
+    db: &Db,
+    room: &str,
+    uid: &str,
+    by: &str,
+    to: Option<&str>,
+) -> Result<(), DbError> {
+    let mut order = json!({ "by": by, "at": { ".sv": "timestamp" } });
+    if let Some(to) = to {
+        order["to"] = json!(to);
+    }
+    db.set(&format!("rooms/{room}/orders/{uid}"), order)
+}
+
+/// Quanto o app da pessoa tem para obedecer antes de a sessão dela ser removida.
+const DISCONNECT_WAIT: Duration = Duration::from_secs(3);
+
+/// Desconecta alguém do canal. Se o app da pessoa não sair em 3 s (sessão travada, ou app que ainda
+/// não conhece as ordens), a sessão é removida. Bloqueia esse tempo: chame fora da thread que desenha.
+pub fn disconnect_member(db: &Db, room: &str, uid: &str, by: &str) -> Result<(), DbError> {
+    order_member(db, room, uid, by, None)?;
+    std::thread::sleep(DISCONNECT_WAIT);
+    let still = db
+        .get(&format!("rooms/{room}/members/{uid}"))
+        .is_ok_and(|entry| !entry.is_null());
+    let done = if still {
+        remove_room_session(db, room, uid)
+    } else {
+        Ok(())
+    };
+    let _ = db.remove(&format!("rooms/{room}/orders/{uid}"));
+    done
 }
 
 /// Limpa uma sessão abandonada num canal (navegador fechado antes do "ao desconectar" ser gravado).

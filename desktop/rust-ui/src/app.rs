@@ -1218,6 +1218,32 @@ impl Nimbo {
             actions.push(Action::Leave);
         }
         let room = room.filter(|_| kicked.is_none());
+        // A equipe mandou sair do canal ou ir para outro: quem obedece é este app. Só entra no destino
+        // quem tem acesso a ele (as regras não conferem isso; quem decide é o acesso de quem é movido).
+        if room.is_some()
+            && let Some(order) = account.room.as_ref().and_then(|room| room.take_order())
+        {
+            let who = data
+                .profiles
+                .get(&order.by)
+                .cloned()
+                .unwrap_or_else(|| "A equipe".to_owned());
+            match order.to {
+                None => {
+                    toasts.show_text(format!("{who} desconectou você do canal."), Tone::Info);
+                    actions.push(Action::Leave);
+                }
+                Some(to) if data.channel_allowed(&to, &data.uid) => {
+                    let name = data
+                        .channels
+                        .get(&to)
+                        .map_or("outro canal", |channel| channel.name.as_str());
+                    toasts.show_text(format!("{who} moveu você para {name}."), Tone::Info);
+                    actions.push(Action::Join(to));
+                }
+                Some(_) => {}
+            }
+        }
         if let (Some(snapshot), Some(handle), Some(lives)) =
             (&room, &account.room, account.lives.as_mut())
         {
@@ -1499,6 +1525,45 @@ impl Nimbo {
                     items.push((
                         Item::Action(Entry::new("Assistir live", Icon::MonitorPlay)),
                         Some(Action::Watch(live, uid.clone())),
+                    ));
+                }
+                // A pessoa está num canal que a equipe enxerga: mover para outro canal ou desconectar.
+                // O proprietário não recebe ordem (o banco recusa); o nível dele só ele mesmo conhece.
+                if data.level.is_staff()
+                    && uid != me
+                    && profile.is_some()
+                    && data.level_of(uid) != Level::Owner
+                    && let Some(room) = channel
+                {
+                    let others: Vec<_> = data
+                        .ordered_channels()
+                        .into_iter()
+                        .filter(|(id, _)| *id != room && data.channel_allowed(id, me))
+                        .collect();
+                    items.push((Item::Separator, None));
+                    if !others.is_empty() {
+                        items.push((Item::Label("Mover para".into()), None));
+                    }
+                    for (id, other) in others {
+                        let op = Op::Move {
+                            room: room.clone(),
+                            uid: uid.clone(),
+                            to: id.clone(),
+                            message: format!("Movendo {name} para {}", other.name),
+                        };
+                        items.push((
+                            Item::Action(Entry::new(other.name.clone(), Icon::ArrowRightLeft)),
+                            Some(Action::Run(op)),
+                        ));
+                    }
+                    let op = Op::Disconnect {
+                        room: room.clone(),
+                        uid: uid.clone(),
+                        message: format!("Você desconectou {name} do canal"),
+                    };
+                    items.push((
+                        Item::Action(Entry::new("Desconectar do canal", Icon::PhoneOff).danger()),
+                        Some(Action::Run(op)),
                     ));
                 }
                 // Só o proprietário mexe em cargos, nível e acesso, e nunca nele mesmo.

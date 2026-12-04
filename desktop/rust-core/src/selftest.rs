@@ -7,6 +7,9 @@
 //! Os índices de categorias e canais também: cada conta descobre só o que enxerga, os códigos não
 //! aparecem para quem está de fora, e trocar cargos ou níveis não derruba quem continua com acesso.
 //!
+//! As ordens da equipe (mover e desconectar quem está num canal): quem pode dar, quem lê, que a ordem
+//! é cumprida uma vez só e apagada, e que a sessão que não obedece é removida.
+//!
 //! Usa contas de teste novas a cada rodada e apaga o que criou.
 
 use std::sync::mpsc::{Receiver, channel};
@@ -15,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nimbo_core::Json;
 use nimbo_core::auth::{self, Session};
 use nimbo_core::config::Project;
-use nimbo_core::room::{Room, Signal};
+use nimbo_core::room::{Room, RoomOrder, Signal};
 use nimbo_core::rtdb::{Db, DbError, Event, Status};
 use serde_json::json;
 
@@ -358,6 +361,138 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         }
         step(
             "canais e categorias: o administrador cria, edita, move e exclui o que vê, com o índice junto; categoria nova só num grupo de que cuida; cargo e 'só o proprietário' só o dono",
+        );
+
+        // Ordens: a equipe move e desconecta quem está no canal; quem obedece é o app da pessoa.
+        let order_of = |uid: &str| format!("rooms/geral/orders/{uid}");
+        let seat_of = |uid: &str| format!("rooms/geral/members/{uid}");
+        denied(
+            admin::order_member(&db_m, "geral", &member.uid, &moderator.uid, None),
+            "ordenar a quem não está no canal",
+        )?;
+        // Ordem que sobrou de uma sessão que caiu não vale para a entrada nova.
+        admin(
+            "PUT",
+            &order_of(&member.uid),
+            &json!({ "by": moderator.uid, "at": 1 }),
+        )?;
+        let enter = |db: &Db, uid: &str| {
+            Room::join(db, uid, "geral", "selftest", || {})
+                .map_err(|e| format!("entrar no canal: {e}"))
+        };
+        let seat = enter(&db_x, &member.uid)?;
+        let owner_seat = enter(&db_o, &owner.uid)?;
+        let moderator_seat = enter(&db_m, &moderator.uid)?;
+        if !admin_get(&order_of(&member.uid))?.is_null() || seat.take_order().is_some() {
+            return Err("a ordem antiga valeu para a entrada nova".into());
+        }
+        denied(
+            admin::order_member(&db_x, "geral", &moderator.uid, &member.uid, None),
+            "membro dar ordem",
+        )?;
+        denied(
+            admin::order_member(&db_m, "geral", &owner.uid, &moderator.uid, None),
+            "administrador dar ordem ao proprietário",
+        )?;
+        denied(
+            admin::order_member(&db_m, "geral", &moderator.uid, &moderator.uid, None),
+            "dar ordem a si mesmo",
+        )?;
+        denied(
+            admin::order_member(&db_m, "geral", &member.uid, &owner.uid, None),
+            "ordem em nome de outra conta",
+        )?;
+        denied(
+            admin::order_member(&db_m, "geral", &member.uid, &moderator.uid, Some("geral")),
+            "mover para o canal em que a pessoa já está",
+        )?;
+        denied(
+            admin::order_member(
+                &db_m,
+                "geral",
+                &member.uid,
+                &moderator.uid,
+                Some("canal-que-nao-existe"),
+            ),
+            "mover para um canal que não existe",
+        )?;
+        // Mover: a ordem chega só a quem foi movido, uma vez, e some do banco.
+        admin::order_member(
+            &db_m,
+            "geral",
+            &member.uid,
+            &moderator.uid,
+            Some("competitivo"),
+        )
+        .map_err(|e| format!("order_member: {e}"))?;
+        let mut got = None;
+        wait_until("a ordem de mover chega a quem foi movido", || {
+            got = got.take().or_else(|| seat.take_order());
+            got.is_some()
+        })?;
+        let wanted = RoomOrder {
+            by: moderator.uid.clone(),
+            to: Some("competitivo".to_owned()),
+        };
+        if got.as_ref() != Some(&wanted) {
+            return Err(format!("a ordem de mover chegou errada: {got:?}").into());
+        }
+        wait_until("a ordem cumprida some do banco", || {
+            admin_get(&order_of(&member.uid)).is_ok_and(|order| order.is_null())
+        })?;
+        if seat.take_order().is_some()
+            || owner_seat.take_order().is_some()
+            || moderator_seat.take_order().is_some()
+        {
+            return Err("a ordem chegou duas vezes, ou a quem não era o destino".into());
+        }
+        // Só a própria conta lê a ordem dela: nem a equipe que a deu.
+        for (db, who) in [(&db_m, "o administrador"), (&db_o, "o proprietário")] {
+            if !matches!(db.get(&order_of(&member.uid)), Err(DbError::Denied)) {
+                return Err(format!("{who} leu a ordem de outra pessoa").into());
+            }
+        }
+        db_x.get(&order_of(&member.uid))
+            .map_err(|e| format!("ler a própria ordem: {e}"))?;
+        // Desconectar: o app que obedece sai sozinho e a sessão dele não é mexida.
+        let (db, target, by) = (db_m.clone(), member.uid.clone(), moderator.uid.clone());
+        let asked =
+            std::thread::spawn(move || admin::disconnect_member(&db, "geral", &target, &by));
+        let mut got = None;
+        wait_until("a ordem de sair chega", || {
+            got = got.take().or_else(|| seat.take_order());
+            got.is_some()
+        })?;
+        if got.is_some_and(|order| order.to.is_some() || order.by != moderator.uid) {
+            return Err("a ordem de sair chegou com destino, ou de outra pessoa".into());
+        }
+        seat.leave();
+        asked
+            .join()
+            .map_err(|_| "desconectar: a thread caiu")?
+            .map_err(|e| format!("disconnect_member: {e}"))?;
+        if !admin_get(&seat_of(&member.uid))?.is_null()
+            || !admin_get(&order_of(&member.uid))?.is_null()
+        {
+            return Err("desconectar deixou a sessão ou a ordem para trás".into());
+        }
+        // Sessão que não obedece (travada, ou app que ainda não conhece as ordens): é removida.
+        admin(
+            "PUT",
+            &seat_of(&member.uid),
+            &json!({ "joinedAt": 1, "app": "antigo" }),
+        )?;
+        admin::disconnect_member(&db_m, "geral", &member.uid, &moderator.uid)
+            .map_err(|e| format!("disconnect_member (sessão travada): {e}"))?;
+        if !admin_get(&seat_of(&member.uid))?.is_null()
+            || !admin_get(&order_of(&member.uid))?.is_null()
+        {
+            return Err("a sessão que não obedeceu continuou no canal, ou a ordem ficou".into());
+        }
+        owner_seat.leave();
+        moderator_seat.leave();
+        step(
+            "ordens: a equipe move e desconecta quem está no canal, nunca o proprietário; só a própria conta lê e cumpre a ordem dela, uma vez; sessão que não obedece é removida",
         );
 
         // Aprovação já num cargo, revogação, sessão abandonada e exclusão do cargo.

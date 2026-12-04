@@ -117,6 +117,20 @@ pub enum Op {
         room: String,
         uid: String,
     },
+    /// Ordem da equipe para quem está num canal ir para outro. Quem obedece é o app da pessoa, e ela
+    /// só entra no destino se tiver acesso a ele.
+    Move {
+        room: String,
+        uid: String,
+        to: String,
+        message: String,
+    },
+    /// Ordem para sair do canal; se o app da pessoa não sair em 3 s, a sessão dela é removida.
+    Disconnect {
+        room: String,
+        uid: String,
+        message: String,
+    },
     /// Apelido dado pelo proprietário (vazio tira o apelido).
     SetNick {
         uid: String,
@@ -363,6 +377,19 @@ impl Op {
                     .map(|()| "Categoria excluída".to_owned()),
                 Op::RemoveSession { room, uid } => admin::remove_room_session(db, &room, &uid)
                     .map(|()| "Sessão removida".to_owned()),
+                Op::Move {
+                    room,
+                    uid,
+                    to,
+                    message,
+                } => {
+                    // Só um recado: a ordem foi dada, quem troca de canal é o app da pessoa.
+                    info = true;
+                    admin::order_member(db, &room, &uid, me, Some(&to)).map(|()| message)
+                }
+                Op::Disconnect { room, uid, message } => {
+                    admin::disconnect_member(db, &room, &uid, me).map(|()| message)
+                }
                 Op::SetNick { uid, name } => {
                     let name = name.trim();
                     group::set_nick(db, &uid, Some(name)).map(|()| {

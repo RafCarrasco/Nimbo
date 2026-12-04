@@ -16,6 +16,11 @@
 //! sessão avisa o que tem aberto no palco (`watching/{eu}/{quem transmite}/{tipo}: true`, que some
 //! sozinho se a conexão cair), e quem transmite grava de tempos em tempos uma foto pequena da live
 //! (`previews/{eu}/{tipo}`), lida só enquanto a interface vai mostrá-la.
+//!
+//! Ordens da equipe (`orders/{eu}`, como `onOrder` de `room.ts`): sair do canal ou ir para outro. Só a
+//! própria conta lê e apaga a ordem dela, e é o app dela que obedece: a sala apaga a ordem assim que
+//! a recebe e a entrega a quem troca de canal (`take_order`). Quem pode ordenar é decidido pelas
+//! regras do banco.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -94,6 +99,13 @@ pub enum Signal {
     },
 }
 
+/// Ordem da equipe para esta conta, no canal em que ela está: sair (sem `to`) ou ir para outro canal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomOrder {
+    pub by: String,
+    pub to: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoomSnapshot {
     pub room: String,
@@ -140,6 +152,8 @@ struct State {
     watching: Vec<String>,
     /// Escuta das prévias, ligada só enquanto a interface pede.
     previews: Option<ListenId>,
+    /// Ordem da equipe que chegou e ainda não foi cumprida por quem troca de canal.
+    order: Option<RoomOrder>,
 }
 
 struct Inner {
@@ -193,6 +207,7 @@ impl Room {
                 signals: Vec::new(),
                 watching: Vec::new(),
                 previews: None,
+                order: None,
             }),
             notify: Box::new(notify),
         });
@@ -202,6 +217,8 @@ impl Room {
             return Err(DbError::Server("Canal cheio".into()));
         }
         inner.clear_inbox()?;
+        // Ordem antiga (de uma sessão que caiu antes de cumprir) não vale para esta entrada.
+        let _ = db.remove(&inner.orders());
         inner.register_presence()?;
         inner.state.lock().expect("estado da sala").snapshot.joined = true;
 
@@ -298,6 +315,21 @@ impl Room {
             .expect("estado da sala")
             .listens
             .extend([listen, streams, watching, inbox]);
+        let weak: Weak<Inner> = Arc::downgrade(&inner);
+        let orders = db.listen(&inner.orders(), move |event| {
+            let (Some(inner), Event::Value(data)) = (weak.upgrade(), event) else {
+                return;
+            };
+            if inner.on_order(data) {
+                (inner.notify)();
+            }
+        });
+        inner
+            .state
+            .lock()
+            .expect("estado da sala")
+            .listens
+            .push(orders);
         Ok(Room { inner })
     }
 
@@ -317,6 +349,17 @@ impl Room {
     /// O que chegou na caixa de entrada desde a última chamada.
     pub fn take_signals(&self) -> Vec<Signal> {
         std::mem::take(&mut self.inner.state.lock().expect("estado da sala").signals)
+    }
+
+    /// A ordem da equipe que chegou desde a última chamada (sair do canal ou ir para outro). Quem
+    /// chama é quem troca de canal; a ordem já foi apagada do banco.
+    pub fn take_order(&self) -> Option<RoomOrder> {
+        self.inner
+            .state
+            .lock()
+            .expect("estado da sala")
+            .order
+            .take()
     }
 
     /// Manda a quem transmite a oferta para assistir à live nativa dele. `nonce` liga a resposta a
@@ -548,6 +591,27 @@ impl Inner {
         self.path(&format!("watching/{}", self.uid))
     }
 
+    fn orders(&self) -> String {
+        self.path(&format!("orders/{}", self.uid))
+    }
+
+    /// A equipe mandou esta conta sair do canal ou ir para outro. Cumpre uma vez só: a ordem é
+    /// apagada na hora e fica guardada para quem troca de canal. Devolve se havia ordem.
+    fn on_order(&self, data: &Json) -> bool {
+        let Some(order) = room_order(data) else {
+            return false;
+        };
+        let mut state = self.state.lock().expect("estado da sala");
+        // Chegou com a sessão já saindo (ou trocada por outra): não é mais com esta.
+        if !state.snapshot.joined || state.replaced {
+            return false;
+        }
+        state.order = Some(order);
+        drop(state);
+        self.db.set_then(&self.orders(), Json::Null, |_| {});
+        true
+    }
+
     /// Grava a plateia desta sessão com o valor mais recente (uma gravação por vez).
     fn publish_watching(&self) -> Result<(), DbError> {
         let _one = self.watching_lock.lock().expect("plateia");
@@ -725,6 +789,14 @@ impl Inner {
     }
 }
 
+/// Uma ordem só vale com quem a deu; o destino é opcional (sem ele, é para sair do canal).
+fn room_order(value: &Json) -> Option<RoomOrder> {
+    Some(RoomOrder {
+        by: value["by"].as_str()?.to_owned(),
+        to: value["to"].as_str().map(str::to_owned),
+    })
+}
+
 fn broadcasts(value: &Json) -> Broadcasts {
     let mut all = Broadcasts::new();
     for (uid, kinds) in value.as_object().into_iter().flatten() {
@@ -793,4 +865,36 @@ fn session_id() -> String {
         bytes.copy_from_slice(&nanos.to_le_bytes()[..6]);
     }
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sem quem deu a ordem, não é ordem; sem destino, é para sair do canal.
+    #[test]
+    fn orders_need_who_gave_them() {
+        assert_eq!(room_order(&Json::Null), None);
+        assert_eq!(room_order(&json!({ "at": 5, "to": "geral" })), None);
+        assert_eq!(room_order(&json!({ "by": 7, "at": 5 })), None);
+        assert_eq!(
+            room_order(&json!({ "by": "adm", "at": 5 })),
+            Some(RoomOrder {
+                by: "adm".into(),
+                to: None
+            })
+        );
+        assert_eq!(
+            room_order(&json!({ "by": "adm", "at": 5, "to": "competitivo" })),
+            Some(RoomOrder {
+                by: "adm".into(),
+                to: Some("competitivo".into())
+            })
+        );
+        // Destino que não é texto vale como ordem de sair, como no site.
+        assert_eq!(
+            room_order(&json!({ "by": "adm", "to": 3 })).map(|order| order.to),
+            Some(None)
+        );
+    }
 }
