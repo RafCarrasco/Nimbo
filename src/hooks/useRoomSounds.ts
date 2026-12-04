@@ -1,16 +1,22 @@
 import { useEffect, useRef } from 'react';
 import { liveKey, STREAM_KINDS, type LiveSnapshot } from '../live/room';
-import { playSound } from '../lib/sounds';
+import { playSound as play, type RoomSound } from '../lib/sounds';
 
 // Som quando alguém entra ou sai do canal em que você está e quando uma live começa.
 // Logo depois de entrar, a lista de quem já estava chega aos poucos: esse início não toca nada.
 const SETTLE_MS = 2000;
 
-export function useRoomSounds(snapshot: LiveSnapshot) {
+export function useRoomSounds(snapshot: LiveSnapshot, muted = false) {
   const previous = useRef<{ room: string; members: Set<string>; lives: Set<string>; since: number } | null>(
     null,
   );
+  // "Não perturbe": o canal continua sendo acompanhado, só não toca nada.
+  const quiet = useRef(muted);
+  quiet.current = muted;
   useEffect(() => {
+    const playSound = (sound: RoomSound) => {
+      if (!quiet.current) play(sound);
+    };
     const before = previous.current;
     if (!snapshot.joined) {
       if (before) playSound('leave');
