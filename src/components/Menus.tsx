@@ -1,11 +1,27 @@
-import { Ban, Eye, FolderPlus, Pencil, Shield, Tag, Trash2, UserMinus, UserPen, UserRound, UserX } from 'lucide-react';
+import {
+  ArrowRightLeft,
+  Ban,
+  Eye,
+  FolderPlus,
+  Pencil,
+  PhoneOff,
+  Shield,
+  Tag,
+  Trash2,
+  UserMinus,
+  UserPen,
+  UserRound,
+  UserX,
+} from 'lucide-react';
 import { Avatar } from './Avatar';
 import {
   assignRole,
+  channelAllowed,
   isStaff,
   isSystemChannel,
   roleLabel,
   setMemberRole,
+  sortChannels,
   DEFAULT_CATEGORY_ID,
   type CommunityRole,
 } from '../community';
@@ -24,6 +40,9 @@ export type MenuActions = {
   settings: (target: SettingsTarget) => void;
   createChannel: (categoryId: string) => void;
   removeSession: (channelId: string, memberId: string) => void;
+  // A equipe tira alguém do canal em que a pessoa está, ou a leva para outro.
+  disconnect: (channelId: string, memberId: string) => void;
+  move: (channelId: string, memberId: string, to: string) => void;
   revoke: (memberId: string) => void;
   manageRoles: () => void;
   // Apelido dado pelo proprietário e banimento da comunidade.
@@ -134,6 +153,28 @@ function memberItems(
     items.push({ label: 'Ver perfil', icon: <UserRound size={15} />, onSelect: () => profile(memberId) });
   if (live && channelId && !self)
     items.push({ label: 'Assistir live', icon: <Eye size={15} />, onSelect: () => act.watch(channelId, memberId) });
+
+  // A pessoa está num canal que a equipe enxerga: mover para outro canal ou desconectar. O proprietário
+  // não recebe ordem (o banco recusa); o nível dele só o próprio proprietário conhece.
+  if (staff && channelId && !self && name && level !== 'owner') {
+    const others = sortChannels(Object.entries(data.channels)).filter(
+      ([id, channel]) => id !== channelId && channel.enabled && channelAllowed(id, uid, data),
+    );
+    items.push({ kind: 'separator' });
+    if (others.length) items.push({ kind: 'label', label: 'MOVER PARA' });
+    for (const [id, channel] of others)
+      items.push({
+        label: channel.name,
+        icon: <ArrowRightLeft size={15} />,
+        onSelect: () => act.move(channelId, memberId, id),
+      });
+    items.push({
+      label: 'Desconectar do canal',
+      icon: <PhoneOff size={15} />,
+      danger: true,
+      onSelect: () => act.disconnect(channelId, memberId),
+    });
+  }
 
   const manageable = owner && !self && level !== 'owner' && Boolean(name);
   if (manageable) {

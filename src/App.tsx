@@ -3,6 +3,8 @@ import { desktop } from './desktop';
 import {
   activeCustom,
   banMember,
+  disconnectMember,
+  orderMember,
   blockFromRole,
   forgetInvite,
   hasRoleNow,
@@ -13,6 +15,8 @@ import {
   createChannel,
   isStaff,
   nicknameError,
+  placeCategory,
+  placeChannel,
   removeRoomSession,
   revokeMember,
   roleLabel,
@@ -23,6 +27,7 @@ import {
   setStatus,
   startPresence,
   watchStatus,
+  DEFAULT_CATEGORY_ID,
   type Status,
 } from './community';
 import { useAuth } from './hooks/useAuth';
@@ -32,7 +37,7 @@ import { useAutoIdle } from './hooks/useAutoIdle';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
 import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './live/capture';
-import { liveKey, parseLiveKey } from './live/room';
+import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
 import { LoadingScreen, LoginScreen, NicknameScreen, PendingScreen } from './components/AuthScreens';
@@ -134,9 +139,12 @@ function Community({ uid, email }: { uid: string; email: string }) {
       .catch(() => {});
   }, [community.loaded, uid, email, nickname, toast]);
 
+  // O que fazer quando a equipe desconecta ou move esta conta (definido mais abaixo, depois de `join`).
+  const obey = useRef<(order: RoomOrder) => void>(() => {});
   const live = useLiveRoom(uid, {
     onIssue: (message) => toast.info(message),
     onKicked: (message) => toast.error(message),
+    onOrder: (order) => obey.current(order),
   });
   const { snapshot } = live;
   useRoomSounds(snapshot, status === 'dnd');
@@ -373,6 +381,19 @@ function Community({ uid, email }: { uid: string; email: string }) {
     [live, room, keysOf, toast],
   );
 
+  // Desconectado ou movido pela equipe. Só entra em canal a que esta conta tem acesso: uma ordem para
+  // outro lugar é ignorada (o banco também não deixaria entrar).
+  obey.current = (order) => {
+    const who = data.profiles[order.by]?.displayName || 'A equipe';
+    if (!order.to) {
+      void live.leave();
+      toast.info(`${who} desconectou você do canal.`);
+    } else if (allowedChannels.includes(order.to)) {
+      toast.info(`${who} moveu você para ${data.channels[order.to]?.name || 'outro canal'}.`);
+      void join(order.to);
+    }
+  };
+
   // Link de convite (?room=) e reabertura da página.
   const [autoJoined, setAutoJoined] = useState(false);
   useEffect(() => {
@@ -483,6 +504,22 @@ function Community({ uid, email }: { uid: string; email: string }) {
         (e) => toast.error(e),
       );
     },
+    disconnect: (channelId, memberId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'A pessoa';
+      void disconnectMember(channelId, memberId, uid).then(
+        () => toast.success(`Você desconectou ${name} do canal`),
+        (e) => toast.error(e),
+      );
+    },
+    move: (channelId, memberId, to) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'A pessoa';
+      void orderMember(channelId, memberId, uid, to).then(
+        () => toast.info(`Movendo ${name} para ${data.channels[to]?.name || 'o outro canal'}`),
+        (e) => toast.error(e),
+      );
+    },
     revoke: async (memberId) => {
       setMenu(null);
       const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
@@ -580,7 +617,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
   const cardMore =
     cardTarget !== null &&
     menuItems(cardTarget, uid, data, actions).some(
-      (item) => !item.kind && item.label !== 'Assistir live' && item.label !== 'Apelido…',
+      (item) => item.kind !== 'separator' && item.kind !== 'label' && item.kind !== 'custom' && item.label !== 'Assistir live' && item.label !== 'Apelido…',
     );
   return (
     <div
@@ -622,6 +659,17 @@ function Community({ uid, email }: { uid: string; email: string }) {
             (e) => toast.error(e),
           )
         }
+        onPlace={(placement) => {
+          const { id, others, index } = placement;
+          const from = {
+            categoryId: data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID,
+            ownRoles: Boolean(data.channelRoles[id]?.length),
+          };
+          void (placement.kind === 'channel'
+            ? placeChannel(id, placement.categoryId, others, index, from)
+            : placeCategory(id, others, index, data.categoryRoles)
+          ).catch((e) => toast.error(e));
+        }}
         footer={
           <UserPanel
             channelName={channelName}

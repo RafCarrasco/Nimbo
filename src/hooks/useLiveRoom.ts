@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { gameWatchOf } from '../desktop';
 import { db, useEmulators } from '../firebase';
-import { LiveRoom, testTurn, type LiveSnapshot } from '../live/room';
+import { LiveRoom, testTurn, type LiveSnapshot, type RoomOrder } from '../live/room';
 import { isNativeLive, stopNative } from '../live/native';
 import {
   captureCamera,
@@ -27,6 +27,8 @@ const EMPTY: LiveSnapshot = {
 type Handlers = {
   onIssue: (message: string) => void;
   onKicked: (message: string) => void;
+  // A equipe desconectou esta conta do canal ou a moveu para outro.
+  onOrder: (order: RoomOrder) => void;
 };
 
 // Liga o LiveRoom ao React e garante uma única sala ativa por vez (e por usuário entre abas).
@@ -53,7 +55,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
       setBusy('joining');
       try {
         await leave();
-        const room = new LiveRoom(
+        const room: LiveRoom = new LiveRoom(
           db,
           uid,
           roomId,
@@ -64,6 +66,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
               handlersRef.current.onKicked(message);
             } else handlersRef.current.onIssue(message);
           },
+          (order) => current.current === room && handlersRef.current.onOrder(order),
         );
         current.current = room;
         try {
