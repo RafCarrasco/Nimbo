@@ -477,9 +477,10 @@ function Community({ uid, email }: { uid: string; email: string }) {
       return;
     }
     if (action === 'leave') return void live.leave();
-    // Apertado de novo enquanto o seletor está aberto ou a câmera liga: uma vez só.
-    if (shortcutBusy.current) return show();
+    // Começar a transmitir a tela pede uma escolha na janela (o que mostrar).
     if (action === 'screen' && !snapshot.local.screen) show();
+    // Apertado de novo enquanto o seletor está aberto ou a câmera liga: uma vez só.
+    if (shortcutBusy.current) return;
     shortcutBusy.current = true;
     void toggleBroadcast(action).finally(() => (shortcutBusy.current = false));
   };
