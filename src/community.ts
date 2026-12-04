@@ -108,7 +108,17 @@ export type Channel = {
   visibility: 'public' | 'restricted';
   enabled: boolean;
 };
-export type Profile = { displayName: string; createdAt: number; updatedAt: number };
+// Status personalizado: frase curta e/ou emoji, com prazo opcional (instante em que deixa de valer).
+export type CustomStatus = { text?: string; emoji?: string; until?: number };
+export type Profile = {
+  displayName: string;
+  createdAt: number;
+  updatedAt: number;
+  // Escolhidos pela própria pessoa: cor do topo do cartão, "sobre mim" e o status personalizado.
+  accent?: string;
+  about?: string;
+  custom?: CustomStatus;
+};
 export type CommunityRole = 'owner' | 'admin' | 'member';
 export const SYSTEM_CHANNELS: Record<string, Channel> = {
   geral: {
@@ -204,14 +214,46 @@ export function nicknameError(name: string) {
     ? `Use de ${NICKNAME_MIN} a ${NICKNAME_MAX} caracteres.`
     : '';
 }
-export async function saveProfile(uid: string, name: string) {
+export const ABOUT_MAX = 190;
+export const CUSTOM_MAX = 60;
+// Cores do topo do cartão de perfil (a primeira é a do Nimbo, usada por quem não escolheu).
+export const ACCENTS = ['#6857f2', '#3aa0ff', '#2bb673', '#e0a21b', '#f0475a', '#e0489c', '#64748b'];
+/**
+ * Grava o nome e, quando `extra` vem, a cor e o "sobre mim" (vazio apaga). Só os campos citados mudam:
+ * o status personalizado e o que mais houver no perfil ficam como estão.
+ */
+export async function saveProfile(uid: string, name: string, extra?: { accent?: string; about?: string }) {
   const displayName = name.trim();
   const invalid = nicknameError(displayName);
   if (invalid) throw Error(invalid);
   const p = ref(db, 'community/profiles/' + uid);
   const old = await get(p);
-  await set(p, { displayName, createdAt: old.val()?.createdAt || Date.now(), updatedAt: Date.now() });
+  await update(p, {
+    displayName,
+    createdAt: old.val()?.createdAt || Date.now(),
+    updatedAt: Date.now(),
+    ...(extra
+      ? {
+          accent: /^#[0-9a-f]{6}$/.test(extra.accent || '') ? extra.accent : null,
+          about: extra.about?.trim().slice(0, ABOUT_MAX) || null,
+        }
+      : {}),
+  });
 }
+/** Status personalizado que ainda vale. O prazo é conferido por quem mostra: ninguém precisa apagar. */
+export const activeCustom = (custom?: CustomStatus | null, now = Date.now()): CustomStatus | undefined =>
+  custom && (custom.text || custom.emoji) && (!custom.until || custom.until > now) ? custom : undefined;
+/** Define ou limpa (null) o status personalizado da própria conta. */
+export const setCustomStatus = (uid: string, custom: CustomStatus | null) => {
+  const text = custom?.text?.trim().slice(0, CUSTOM_MAX);
+  const node = ref(db, `community/profiles/${uid}/custom`);
+  if (!custom || (!text && !custom.emoji)) return remove(node);
+  return set(node, {
+    ...(text ? { text } : {}),
+    ...(custom.emoji ? { emoji: custom.emoji } : {}),
+    ...(custom.until ? { until: custom.until } : {}),
+  });
+};
 export async function createChannel(
   uid: string,
   name: string,

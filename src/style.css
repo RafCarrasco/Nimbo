@@ -710,6 +710,172 @@ h2 {
 .profile-box:last-child {
   margin-bottom: 0;
 }
+.profile-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+}
+/* Selo de nível (proprietário, administrador): só para quem recebe o nível da pessoa. */
+.level-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  margin-bottom: 10px;
+  padding: 0 9px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.level-badge.level-owner svg,
+.person-badge.level-owner {
+  color: #f5b14c;
+}
+.level-badge.level-admin svg,
+.person-badge.level-admin {
+  color: #4cc3f5;
+}
+/* Status personalizado: emoji e frase, embaixo do nome. */
+.profile-custom {
+  display: flex;
+  gap: 6px;
+  margin: 7px 0 0;
+  font-size: 13px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.profile-emoji {
+  flex: none;
+}
+.custom-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.custom-row .menu-item {
+  flex: 1;
+  min-width: 0;
+}
+/* Cartão de outra pessoa (PersonCard): solto na janela, ao lado de onde foi clicado. */
+.person-card {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  width: 300px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  outline: none;
+}
+.profile-info h3 {
+  margin: 9px 8px 3px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+.profile-info h3:first-child {
+  margin-top: 5px;
+}
+.profile-info p {
+  margin: 0 8px 4px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.profile-about {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.profile-info .role-chips {
+  margin: 3px 8px 6px;
+}
+/* "Seu perfil" e "Status personalizado" (src/components/ProfileEditor.tsx). */
+.profile-editor,
+.custom-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.profile-editor .profile-banner {
+  height: 44px;
+  border-radius: 10px;
+}
+.profile-editor .avatar-picker {
+  margin-bottom: 0;
+}
+.profile-editor textarea {
+  resize: vertical;
+  min-height: 70px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.profile-editor textarea:focus {
+  border-color: var(--primary);
+}
+.field .field-count {
+  align-self: flex-end;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+/* "Outra cor": um quadrado com o arco-íris; o seletor de cor do sistema fica por cima, invisível. */
+.palette-custom {
+  position: relative;
+  overflow: hidden;
+  background: conic-gradient(#f0475a, #e0a21b, #2bb673, #3aa0ff, #6857f2, #e0489c, #f0475a);
+  cursor: pointer;
+}
+.palette-custom input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.custom-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.custom-input input {
+  flex: 1;
+}
+.custom-emoji {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 20px;
+}
+.emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 2px;
+}
+.emoji-grid button {
+  aspect-ratio: 1;
+  border-radius: 6px;
+  font-size: 17px;
+  line-height: 1;
+}
+.emoji-grid button:hover {
+  background: var(--surface-2);
+}
+.emoji-grid button.on {
+  background: var(--primary-soft);
+  box-shadow: inset 0 0 0 1px var(--primary);
+}
 .menu-item.status-choice {
   min-height: 34px;
   padding-top: 6px;
@@ -2853,11 +3019,25 @@ button.member-row:hover:not(:disabled),
   line-height: 1.25;
 }
 .person-text strong {
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: 14px;
   font-weight: 600;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.person-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.person-text strong .muted,
+.person-badge {
+  flex: none;
+  display: inline-flex;
+}
+.person-custom span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .person-text small {
   display: flex;

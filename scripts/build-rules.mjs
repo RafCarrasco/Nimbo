@@ -502,6 +502,18 @@ const rules = {
           displayName: { '.validate': 'newData.isString()' },
           createdAt: { '.validate': 'newData.isNumber()' },
           updatedAt: { '.validate': 'newData.isNumber()' },
+          // Opcionais, escolhidos pela própria pessoa: cor do topo do cartão e "sobre mim".
+          accent: { '.validate': and('newData.isString()', 'newData.val().matches(/^#[0-9a-f]{6}$/)') },
+          about: { '.validate': and('newData.isString()', 'newData.val().length >= 1', 'newData.val().length <= 190') },
+          // Status personalizado: frase curta e/ou emoji, e até quando vale. Passado o prazo os apps
+          // deixam de mostrar (e o da própria pessoa apaga): nada no servidor precisa rodar.
+          custom: {
+            '.validate': or("newData.child('text').exists()", "newData.child('emoji').exists()"),
+            text: { '.validate': and('newData.isString()', 'newData.val().length >= 1', 'newData.val().length <= 60') },
+            emoji: { '.validate': and('newData.isString()', 'newData.val().length >= 1', 'newData.val().length <= 16') },
+            until: { '.validate': 'newData.isNumber()' },
+            ...noOtherFields,
+          },
           ...noOtherFields,
         },
       },

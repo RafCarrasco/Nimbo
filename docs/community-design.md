@@ -5,7 +5,7 @@ Um Discord particular focado em lives, com experiência consistente Windows e We
 O mesmo React deve renderizar os canais e perfis no Electron e no navegador.
 
 ## Modelo
-- `community/profiles/{uid}`: nome e metadados de perfil. Futuramente login durável e avatares.
+- `community/profiles/{uid}`: nome e metadados de perfil, mais os opcionais cor do cartão, "sobre mim" e status personalizado.
 - `community/channels/{channelId}`: metadados dos canais gerenciáveis.
 - `community/roles/{uid}`: owner/admin/member. Apenas owner concede admin.
 - `rooms/{channelId}`: presença de sessão, ofertas, ICE e lives WebRTC.
@@ -95,6 +95,17 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   conexão é desfeito, para o "visto há…" não entregar quando a pessoa fechou o Nimbo de verdade. Para os outros é
   igual a estar offline. Não perturbe também silencia os sons do Nimbo (`useRoomSounds`).
   Quem entra num canal aparece nele para quem vê o canal, mesmo invisível (a lista do canal é outro dado).
+- **Cartão das pessoas** (04/12/2026; `PersonCard` em `ProfileCard.tsx`): clicar em alguém na barra de pessoas, ou
+  "Ver perfil" no menu do botão direito, abre o cartão dela: foto, status, status personalizado, "sobre mim" e
+  "membro desde". Cargos só aparecem para o proprietário (todos os da pessoa) e para quem cuida de um cargo (só os
+  que cuida); o selo de nível (proprietário, administrador) só para quem recebe o nível: o proprietário vê o de
+  todos, cada um vê o seu. Nada disso é escondido só na tela: são dados que as regras já não entregam aos demais.
+- **Cor, "sobre mim" e status personalizado**: campos opcionais de `community/profiles/{uid}` (`accent`, `about`,
+  `custom: { text, emoji, until }`), que só a própria conta grava (`saveProfile`, `setCustomStatus`) e que lê quem
+  já lia o perfil. O prazo do status é um instante (`until`): quem mostra confere (`activeCustom`) e o app da
+  própria pessoa apaga quando vence; nada roda no servidor. A frase só é mostrada enquanto a pessoa está online.
+  Limite conhecido: ela fica gravada no perfil, então quem lê o banco direto vê a troca mesmo com a pessoa
+  invisível (como já acontecia ao trocar o nome).
 
 Limites conhecidos: categoria ou canal restrito só por **nível** (ex.: só administradores) e sem cargo continua
 com o código visível em `categoryIds` / `categoryChannels` para quem enxerga o lugar em volta (só o código, sem
