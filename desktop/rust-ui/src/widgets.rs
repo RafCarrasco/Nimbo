@@ -4,6 +4,7 @@ use egui::{
     Align2, Color32, CursorIcon, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Ui, pos2, vec2,
 };
 use lucide_icons::Icon;
+use nimbo_core::presence::PersonStatus;
 
 use crate::theme;
 
@@ -357,6 +358,62 @@ pub fn switch(painter: &Painter, rect: Rect, on: bool, enabled: bool) {
 /// Bolinha com a cor do cargo.
 pub fn role_dot(painter: &Painter, center: Pos2, color: Color32) {
     painter.circle_filled(center, 6.0, color);
+}
+
+/// Bolinha de status (`StatusDot.tsx` do site): verde (online), lua amarela (ausente), vermelha com
+/// um traço (não perturbe) ou cinza (offline, que é também como os outros veem quem está invisível).
+/// A forma muda junto com a cor, para não depender só dela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    Online,
+    Idle,
+    Dnd,
+    Offline,
+}
+
+impl Dot {
+    /// A marca de ausente / não perturbe só vale para quem está online.
+    pub fn of(online: bool, status: Option<PersonStatus>) -> Dot {
+        match (online, status) {
+            (false, _) => Dot::Offline,
+            (true, Some(PersonStatus::Idle)) => Dot::Idle,
+            (true, Some(PersonStatus::Dnd)) => Dot::Dnd,
+            (true, _) => Dot::Online,
+        }
+    }
+
+    /// A bolinha de cada opção do menu de status.
+    pub fn choice(status: PersonStatus) -> Dot {
+        Dot::of(status.shows_presence(), Some(status))
+    }
+}
+
+/// `ring` é a cor do fundo em volta: contorna a bolinha e recorta a lua e o traço.
+pub fn status_dot(painter: &Painter, center: Pos2, radius: f32, ring: Color32, dot: Dot) {
+    let color = match dot {
+        Dot::Online => Color32::from_rgb(0x3e, 0xcf, 0x8e),
+        Dot::Idle => Color32::from_rgb(0xf0, 0xb2, 0x32),
+        Dot::Dnd => Color32::from_rgb(0xf2, 0x3f, 0x43),
+        Dot::Offline => Color32::from_rgb(0x5b, 0x64, 0x78),
+    };
+    painter.circle_filled(center, radius + 2.0, ring);
+    painter.circle_filled(center, radius, color);
+    let (side, corner) = (radius * 2.0, center - vec2(radius, radius));
+    match dot {
+        Dot::Idle => {
+            let cut = side * 0.31;
+            let middle = corner + vec2(side * -0.08 + cut, side * -0.08 + cut);
+            painter.circle_filled(middle, cut, ring);
+        }
+        Dot::Dnd => {
+            let dash = Rect::from_min_max(
+                corner + vec2(side * 0.16, side * 0.36),
+                corner + vec2(side * 0.84, side * 0.64),
+            );
+            painter.rect_filled(dash, 1.0, ring);
+        }
+        Dot::Online | Dot::Offline => {}
+    }
 }
 
 /// Olho com o número de pessoas assistindo (`.live-viewers` no site). Devolve o retângulo usado.

@@ -5,6 +5,12 @@
 //!
 //! As regras do banco só deixam conta aprovada marcar presença: quem usa este módulo só deve
 //! começá-lo depois da aprovação.
+//!
+//! Também o status que a pessoa escolhe (`PersonStatus`): online, ausente, não perturbe ou invisível.
+//! A escolha fica em `community/prefs/{uid}/status`, que só a própria conta lê; ausente e não perturbe
+//! viram a marca pública `community/presence/{uid}/status`. Quem está invisível não marca presença
+//! nenhuma: o app lê a escolha ANTES de começar `Presence` e chama `stop` quando a pessoa fica
+//! invisível com ele aberto.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +37,82 @@ pub struct Presence {
 
 fn server_time() -> Json {
     json!({ ".sv": "timestamp" })
+}
+
+/// Status que a pessoa escolhe para si (`Status` de `src/community.ts`). Online é não ter nada
+/// gravado.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PersonStatus {
+    #[default]
+    Online,
+    Idle,
+    Dnd,
+    Invisible,
+}
+
+impl PersonStatus {
+    pub const ALL: [PersonStatus; 4] = [
+        PersonStatus::Online,
+        PersonStatus::Idle,
+        PersonStatus::Dnd,
+        PersonStatus::Invisible,
+    ];
+
+    /// A escolha em `community/prefs/{uid}/status`. Nada gravado, ou um valor que este app não
+    /// conhece, é online.
+    pub fn parse(value: &Json) -> PersonStatus {
+        match value.as_str() {
+            Some("idle") => PersonStatus::Idle,
+            Some("dnd") => PersonStatus::Dnd,
+            Some("invisible") => PersonStatus::Invisible,
+            _ => PersonStatus::Online,
+        }
+    }
+
+    /// A marca pública em `community/presence/{uid}/status`: só ausente ou não perturbe. "Invisível"
+    /// nunca chega ali, e online é a ausência da marca.
+    pub fn mark(value: &Json) -> Option<PersonStatus> {
+        match value.as_str() {
+            Some("idle") => Some(PersonStatus::Idle),
+            Some("dnd") => Some(PersonStatus::Dnd),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PersonStatus::Online => "Online",
+            PersonStatus::Idle => "Ausente",
+            PersonStatus::Dnd => "Não perturbe",
+            PersonStatus::Invisible => "Invisível",
+        }
+    }
+
+    /// Quem está invisível não grava sessão: para os outros é igual a estar com o Nimbo fechado.
+    pub fn shows_presence(self) -> bool {
+        self != PersonStatus::Invisible
+    }
+
+    fn stored(self) -> Json {
+        match self {
+            PersonStatus::Online => Json::Null,
+            PersonStatus::Idle => json!("idle"),
+            PersonStatus::Dnd => json!("dnd"),
+            PersonStatus::Invisible => json!("invisible"),
+        }
+    }
+}
+
+/// Grava a escolha e a marca pública de uma vez (`setStatus` do site). Ficar invisível não mexe na
+/// marca pública: ela fica como estava, igual a quando a pessoa fecha o Nimbo (apagá-la junto com a
+/// sessão denunciaria a troca). Tirar a sessão é com quem segura a `Presence`: `stop`.
+pub fn set_status(db: &Db, uid: &str, status: PersonStatus) -> Result<(), DbError> {
+    let mut changes = serde_json::Map::new();
+    changes.insert(format!("prefs/{uid}/status"), status.stored());
+    if status.shows_presence() {
+        changes.insert(format!("presence/{uid}/status"), status.stored());
+    }
+    db.update("community", Json::Object(changes))
 }
 
 impl Presence {
@@ -67,15 +149,21 @@ impl Presence {
 
     /// Para de marcar e apaga a marca desta sessão, com `seen` na hora do servidor. Bloqueia até o
     /// servidor responder: chame fora da thread que desenha. Fechar a conexão dá no mesmo (o servidor
-    /// cumpre o pedido feito ao conectar); isto é para quando a conta sai e a conexão continua.
+    /// cumpre o pedido feito ao conectar); isto é para quando a conta sai ou fica invisível e a
+    /// conexão continua.
     pub fn stop(&self) {
         if self.inner.stopped.swap(true, Ordering::Relaxed) {
             return;
         }
         let _turn = self.inner.turn.lock().expect("presença");
-        let _ = self.inner.db.remove(&self.inner.session_path());
+        let (session, seen) = (self.inner.session_path(), self.inner.seen_path());
+        // Desfaz o que estava combinado para a queda da conexão: sem isto, quem ficou invisível teria
+        // o "visto há…" regravado na hora em que fechasse o Nimbo, mostrando que esteve por aqui.
+        let _ = self.inner.db.on_disconnect_cancel(&seen);
+        let _ = self.inner.db.on_disconnect_cancel(&session);
+        let _ = self.inner.db.remove(&session);
         // Quem perdeu a aprovação não grava mais `seen` (as regras recusam): fica a última marca.
-        let _ = self.inner.db.set(&self.inner.seen_path(), server_time());
+        let _ = self.inner.db.set(&seen, server_time());
     }
 }
 
@@ -132,6 +220,28 @@ fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_reads_only_what_the_rules_accept() {
+        assert_eq!(PersonStatus::parse(&json!("idle")), PersonStatus::Idle);
+        assert_eq!(PersonStatus::parse(&json!("dnd")), PersonStatus::Dnd);
+        assert_eq!(
+            PersonStatus::parse(&json!("invisible")),
+            PersonStatus::Invisible
+        );
+        // Nada gravado, ou um valor de uma versão mais nova: online.
+        assert_eq!(PersonStatus::parse(&Json::Null), PersonStatus::Online);
+        assert_eq!(PersonStatus::parse(&json!("ocupado")), PersonStatus::Online);
+        // A marca pública nunca é "invisível".
+        assert_eq!(PersonStatus::mark(&json!("idle")), Some(PersonStatus::Idle));
+        assert_eq!(PersonStatus::mark(&json!("dnd")), Some(PersonStatus::Dnd));
+        assert_eq!(PersonStatus::mark(&json!("invisible")), None);
+        assert_eq!(PersonStatus::mark(&Json::Null), None);
+        for status in PersonStatus::ALL {
+            assert_eq!(PersonStatus::parse(&status.stored()), status);
+            assert_eq!(status.shows_presence(), status != PersonStatus::Invisible);
+        }
+    }
 
     #[test]
     fn session_ids_fit_the_rules() {

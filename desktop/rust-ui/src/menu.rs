@@ -8,9 +8,10 @@ use egui::{Color32, CursorIcon, Pos2, Rect, Sense, TextureHandle, Ui, pos2, vec2
 use lucide_icons::Icon;
 
 use crate::theme;
-use crate::widgets::{check_box, icon, photo, role_dot};
+use crate::widgets::{Dot, check_box, icon, photo, role_dot, status_dot};
 
 const WIDTH: f32 = 232.0;
+const BACKGROUND: Color32 = Color32::from_rgb(0x11, 0x17, 0x2a);
 
 pub enum Item {
     /// Cabeçalho da pessoa: foto, nome (na cor do cargo, para o proprietário), uma linha embaixo e
@@ -35,6 +36,8 @@ pub struct Entry {
     pub checked: Option<bool>,
     /// Bolinha com a cor do cargo à esquerda.
     pub color: Option<Color32>,
+    /// Opção de status: a bolinha à esquerda e se é a que está valendo (ganha um visto à direita).
+    pub status: Option<(Dot, bool)>,
     pub enabled: bool,
     pub hint: String,
 }
@@ -47,6 +50,20 @@ impl Entry {
             danger: false,
             checked: None,
             color: None,
+            status: None,
+            enabled: true,
+            hint: String::new(),
+        }
+    }
+
+    pub fn status(label: impl Into<String>, dot: Dot, current: bool) -> Self {
+        Self {
+            label: label.into(),
+            icon: None,
+            danger: false,
+            checked: None,
+            color: None,
+            status: Some((dot, current)),
             enabled: true,
             hint: String::new(),
         }
@@ -59,6 +76,7 @@ impl Entry {
             danger: false,
             checked: Some(on),
             color: None,
+            status: None,
             enabled: true,
             hint: String::new(),
         }
@@ -118,7 +136,7 @@ pub struct Shown {
 pub fn show(ctx: &egui::Context, id: &str, place: &mut Place, items: &[Item]) -> Shown {
     let mut clicked = None;
     let frame = egui::Frame::new()
-        .fill(Color32::from_rgb(0x11, 0x17, 0x2a))
+        .fill(BACKGROUND)
         .stroke((1.0, theme::BORDER))
         .corner_radius(10.0)
         .inner_margin(egui::Margin::same(6))
@@ -274,6 +292,15 @@ fn draw(ui: &mut Ui, index: usize, item: &Item) -> bool {
                 color = color.gamma_multiply(0.45);
             }
             let mut x = rect.left() + 10.0;
+            if let Some((dot, _)) = entry.status {
+                let ring = if hovered {
+                    accent.gamma_multiply(0.85)
+                } else {
+                    BACKGROUND
+                };
+                status_dot(painter, pos2(x + 6.0, rect.center().y), 5.0, ring, dot);
+                x += 12.0 + 8.0;
+            }
             if let Some(dot) = entry.color {
                 role_dot(painter, pos2(x + 6.0, rect.center().y), dot);
                 x += 12.0 + 8.0;
@@ -282,7 +309,13 @@ fn draw(ui: &mut Ui, index: usize, item: &Item) -> bool {
                 icon(painter, pos2(x + 8.0, rect.center().y), glyph, 16.0, color);
                 x += 16.0 + 10.0;
             }
-            let right = rect.right() - if entry.checked.is_some() { 36.0 } else { 10.0 };
+            let current = entry.status.is_some_and(|(_, current)| current);
+            let right = rect.right()
+                - if entry.checked.is_some() || current {
+                    36.0
+                } else {
+                    10.0
+                };
             let label = theme::line(
                 painter,
                 &entry.label,
@@ -301,6 +334,15 @@ fn draw(ui: &mut Ui, index: usize, item: &Item) -> bool {
                     pos2(rect.right() - 10.0 - 9.0, rect.center().y),
                     on,
                     entry.enabled,
+                );
+            }
+            if current {
+                icon(
+                    painter,
+                    pos2(rect.right() - 10.0 - 8.0, rect.center().y),
+                    Icon::Check,
+                    15.0,
+                    color,
                 );
             }
             let response = if entry.hint.is_empty() {

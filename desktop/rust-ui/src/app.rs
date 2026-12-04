@@ -22,7 +22,7 @@ use nimbo_core::auth::{self, Session};
 use nimbo_core::community::{Community, DEFAULT_CATEGORY, Level, Snapshot};
 use nimbo_core::config::Project;
 use nimbo_core::group;
-use nimbo_core::presence::Presence;
+use nimbo_core::presence::{PersonStatus, Presence};
 use nimbo_core::room::{self, Room, RoomSnapshot, Signal};
 use nimbo_core::rtdb::{Db, Event, Status};
 use nimbo_media::engine::{AudioSource, Source};
@@ -47,7 +47,7 @@ use crate::sidebar::{Action, Connection, Hover, Sidebar};
 use crate::stage::{Stage, notice_bar};
 use crate::theme;
 use crate::video::Videos;
-use crate::widgets::{Kind, button, icon, text_field};
+use crate::widgets::{Dot, Kind, button, icon, text_field};
 
 /// Como este app se apresenta aos outros no canal e no diagnóstico (o site mostra "0.5.5 (Rust)").
 const APP_LABEL: &str = concat!(env!("CARGO_PKG_VERSION"), " (nativo)");
@@ -463,6 +463,8 @@ pub struct Nimbo {
 /// Sobre o que é o menu do botão direito.
 #[derive(Clone, PartialEq)]
 enum MenuTarget {
+    /// O status da própria conta (clique na foto, no rodapé da barra lateral).
+    Status,
     Person {
         channel: Option<String>,
         uid: String,
@@ -814,11 +816,6 @@ impl Nimbo {
                                 move || repaint.request_repaint(),
                             ));
                         }
-                        // Só conta aprovada marca presença (as regras recusam as outras).
-                        if account.presence.is_none() {
-                            account.presence =
-                                Some(Presence::start(&account.db, &account.session.uid));
-                        }
                     } else {
                         account.community = None;
                         account.lives = None;
@@ -836,6 +833,21 @@ impl Nimbo {
                     }
                 }
             }
+        }
+    }
+
+    /// Marca de online na comunidade. Só conta aprovada marca (as regras recusam as outras), e só
+    /// depois de o banco dizer o status que ela escolheu: quem está invisível não grava sessão
+    /// nenhuma, nem por um instante ao abrir. Ficar invisível com o app aberto tira a marca e desfaz
+    /// o que estava combinado para a queda da conexão (igual a fechar o Nimbo).
+    fn sync_presence(account: &mut Account) {
+        let status = account.community.as_ref().and_then(Community::own_status);
+        let shown =
+            account.approved == Some(true) && status.is_some_and(PersonStatus::shows_presence);
+        if shown && account.presence.is_none() {
+            account.presence = Some(Presence::start(&account.db, &account.session.uid));
+        } else if !shown && let Some(presence) = account.presence.take() {
+            std::thread::spawn(move || presence.stop());
         }
     }
 
@@ -999,6 +1011,7 @@ impl Nimbo {
                 Action::PersonMenu { channel, uid, at } => {
                     self.menu = Some((MenuTarget::Person { channel, uid }, Place::new(at)))
                 }
+                Action::StatusMenu { at } => self.menu = Some((MenuTarget::Status, Place::new(at))),
                 Action::ChannelMenu { id, at } => {
                     self.menu = Some((MenuTarget::Channel(id), Place::new(at)))
                 }
@@ -1388,6 +1401,35 @@ impl Nimbo {
         let me = data.uid.as_str();
         let mut items: Vec<(Item, Option<Action>)> = Vec::new();
         match target {
+            MenuTarget::Status => {
+                let texture = data
+                    .avatars
+                    .get(me)
+                    .and_then(|source| self.images.get(ctx, source));
+                items.push((
+                    Item::Header {
+                        photo: texture,
+                        name: data.profiles.get(me).cloned().unwrap_or_default(),
+                        color: theme::TEXT,
+                        detail: data.level.label().to_owned(),
+                        tags: Vec::new(),
+                    },
+                    None,
+                ));
+                items.push((Item::Label("Status".to_owned()), None));
+                let current = data.own_status.unwrap_or_default();
+                for status in PersonStatus::ALL {
+                    let entry =
+                        Entry::status(status.label(), Dot::choice(status), status == current);
+                    let entry = match status {
+                        PersonStatus::Invisible => entry.hint("Você aparece offline para todos."),
+                        _ => entry,
+                    };
+                    // A escolha vale em todos os aparelhos da conta: quem decide é o banco.
+                    let action = (status != current).then_some(Action::Run(Op::SetStatus(status)));
+                    items.push((Item::Action(entry), action));
+                }
+            }
             MenuTarget::Person { channel, uid } => {
                 let profile = data.profiles.get(uid);
                 let name = profile
@@ -2087,6 +2129,10 @@ impl eframe::App for Nimbo {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
+        // A marca de online segue a aprovação e o status que a conta escolheu.
+        if let Some(account) = &mut self.account {
+            Self::sync_presence(account);
+        }
         let mut actions = Vec::new();
         let mut ready = false;
         match &self.account {

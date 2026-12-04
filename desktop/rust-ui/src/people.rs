@@ -14,7 +14,7 @@ use nimbo_core::community::{Person, Snapshot, seen_ago};
 use crate::images::Images;
 use crate::sidebar::Action;
 use crate::theme;
-use crate::widgets::{icon, icon_button_at, photo};
+use crate::widgets::{Dot, icon, icon_button_at, photo, status_dot};
 
 pub const WIDTH: f32 = 248.0;
 
@@ -25,11 +25,18 @@ pub struct People<'a> {
     pub now_ms: i64,
 }
 
-/// O que aparece embaixo do nome: onde a pessoa está, ou quando esteve por último.
+/// O que aparece embaixo do nome: onde a pessoa está, o status que ela mostra, ou quando esteve por
+/// último. Na própria linha de quem está invisível: "invisível para os outros".
 pub fn status_of(person: &Person, now_ms: i64) -> Option<(String, Color32)> {
     match (&person.channel, person.live, person.online) {
         (Some((_, channel)), true, _) => Some((format!("ao vivo em {channel}"), theme::LIVE)),
         (Some((_, channel)), false, _) => Some((format!("em {channel}"), theme::MUTED)),
+        (None, ..) if person.invisible => {
+            Some(("invisível para os outros".to_owned(), theme::MUTED))
+        }
+        (None, _, true) => person
+            .status
+            .map(|status| (status.label().to_lowercase(), theme::MUTED)),
         (None, _, false) if person.seen > 0.0 => Some((
             format!("visto {}", seen_ago(person.seen, now_ms)),
             theme::MUTED,
@@ -200,9 +207,12 @@ impl People<'_> {
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
         let painter = ui.painter().clone();
-        if response.hovered() {
+        let ring = if response.hovered() {
             painter.rect_filled(rect, 8.0, theme::SURFACE);
-        }
+            theme::SURFACE
+        } else {
+            theme::SIDEBAR
+        };
         let ctx = ui.ctx().clone();
         let texture = self
             .data
@@ -215,14 +225,14 @@ impl People<'_> {
             // Quem está offline fica apagado, como no site.
             painter.circle_filled(center, 16.5, theme::SIDEBAR.gamma_multiply(0.55));
         }
-        let dot = pos2(center.x + 11.0, center.y + 11.0);
-        let state = match (person.online, person.live) {
-            (true, true) => theme::LIVE,
-            (true, false) => theme::SUCCESS,
-            (false, _) => theme::MUTED.gamma_multiply(0.7),
-        };
-        painter.circle_filled(dot, 6.5, theme::SIDEBAR);
-        painter.circle_filled(dot, 4.5, state);
+        // Verde, lua amarela (ausente), vermelha com traço (não perturbe) ou cinza (offline).
+        status_dot(
+            &painter,
+            pos2(center.x + 11.0, center.y + 11.0),
+            4.5,
+            ring,
+            Dot::of(person.online, person.status),
+        );
         let left = rect.left() + 8.0 + 32.0 + 10.0;
         let room = rect.right() - 8.0 - left;
         let color = match person.color.as_deref().and_then(theme::hex) {
@@ -277,6 +287,8 @@ mod tests {
             id: "a".into(),
             name: "Ana".into(),
             online,
+            status: None,
+            invisible: false,
             seen,
             channel: channel.map(|name| ("id".to_owned(), name.to_owned())),
             live,
@@ -303,5 +315,32 @@ mod tests {
         );
         // Nunca vista: sem linha de baixo.
         assert_eq!(text(&person(false, None, false, 0.0)), None);
+    }
+
+    #[test]
+    fn status_shows_the_mark_only_while_online_and_tells_the_invisible_account() {
+        use nimbo_core::presence::PersonStatus;
+
+        let now = 10 * 60_000;
+        let text = |person: &Person| status_of(person, now).map(|(text, _)| text);
+        let mut ana = person(true, None, false, 0.0);
+        ana.status = Some(PersonStatus::Idle);
+        assert_eq!(text(&ana).as_deref(), Some("ausente"));
+        ana.status = Some(PersonStatus::Dnd);
+        assert_eq!(text(&ana).as_deref(), Some("não perturbe"));
+        assert_eq!(Dot::of(true, ana.status), Dot::Dnd);
+        // Num canal, o canal vem primeiro; a bolinha continua mostrando o status.
+        let mut busy = person(true, Some("Geral"), false, 0.0);
+        busy.status = Some(PersonStatus::Dnd);
+        assert_eq!(text(&busy).as_deref(), Some("em Geral"));
+        // A marca fica gravada depois que a pessoa fecha o Nimbo: offline, ela não aparece.
+        assert_eq!(Dot::of(false, Some(PersonStatus::Idle)), Dot::Offline);
+        // A própria conta invisível se vê offline, com o aviso no lugar do "visto há".
+        let mut me = person(false, None, false, 5.0 * 60_000.0);
+        me.invisible = true;
+        assert_eq!(text(&me).as_deref(), Some("invisível para os outros"));
+        assert_eq!(Dot::choice(PersonStatus::Invisible), Dot::Offline);
+        assert_eq!(Dot::choice(PersonStatus::Online), Dot::Online);
+        assert_eq!(Dot::choice(PersonStatus::Idle), Dot::Idle);
     }
 }

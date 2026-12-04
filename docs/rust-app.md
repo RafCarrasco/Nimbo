@@ -488,7 +488,8 @@ Peças novas:
     sinalização das lives nativas, igual à do site: caixa de entrada, oferta de quem assiste, resposta de
     quem transmite, anúncio da própria live (reanunciada quando a conexão volta).
   - `presence.rs`: marca `community/presence/{uid}/sessions/{sid}` enquanto a conta aprovada está conectada;
-    o servidor remove na queda e grava `seen`.
+    o servidor remove na queda e grava `seen`. Também o status que a pessoa escolhe (`PersonStatus`,
+    `set_status`): quem está invisível não marca nada.
   - `group.rs`: o que o site ganhou em pessoas e grupos (03/12/2026): quem cuida de cada grupo, apelido dado
     pelo proprietário, banir e desbanir, bloquear e desbloquear num grupo, convite do grupo (criar, trocar,
     desligar), pedido de entrada pelo convite e a fila de quem cuida.
@@ -519,7 +520,7 @@ Peças novas:
 | N11 | Apelido, perfil e foto; administração (no app ou só pelo site) | **Administração feita** (17/11/2026), igual ao site: menu do botão direito na pessoa (cargos, nível, revogar, remover sessão), no canal e na categoria; janela de configurações (Visão geral, Permissões, Excluir, barra de alterações não salvas); "Gerenciar comunidade" com Solicitações, Membros, Cargos (editor no estilo do Discord) e Canais. Fotos de perfil aparecem (data URL e Google). Clicado de verdade (roteiro `--clicks`) e conferido no banco: dar cargo pelo menu, salvar cargos e nível do canal, aprovar já num cargo, criar e renomear cargo, pôr pessoa no cargo, criar e excluir canal, remover sessão. Falta: apelido e foto (editar), aba Rede e quem pode configurar a rede |
 | N12 | Atualização automática, instalador, instância única | Falta |
 | N13 | Troca: o nativo vira o Nimbo | Falta (só com o OK do dono) |
-| N14 | Pessoas e grupos (o que o site ganhou em 03/12/2026) | **Feito no emulador** (04/12/2026): presença, barra de pessoas, menu da pessoa (apelido, expulsar, banir; tirar do grupo e bloquear no grupo), painel "Meu grupo", entrada por convite e tela de acesso bloqueado. Detalhes e o que ficou de fora logo abaixo |
+| N14 | Pessoas e grupos (o que o site ganhou em 03/12/2026) | **Feito no emulador** (04/12/2026): presença, barra de pessoas, menu da pessoa (apelido, expulsar, banir; tirar do grupo e bloquear no grupo), painel "Meu grupo", entrada por convite, tela de acesso bloqueado e o status da pessoa (PR 39: online, ausente, não perturbe, invisível). Detalhes e o que ficou de fora logo abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -571,6 +572,7 @@ conta.
 | Parte | O que faz |
 | --- | --- |
 | Presença | A conta aprovada marca `community/presence/{uid}/sessions/{sid}` ao conectar; o servidor remove na queda e grava `seen`. Conta sem aprovação ou banida não marca; ao ser banida com o app aberto, a marca some na hora |
+| Status (PR 39 do site) | O app lê `community/prefs/{uid}/status` **antes** de marcar presença (leitura recusada vale como online). Invisível não grava sessão nem `seen`; ficar invisível com o app aberto apaga a sessão, grava `seen` e desfaz o que estava combinado para a queda, para o "visto há…" não ser regravado ao fechar. Clicar na própria foto ou no nome, no rodapé, abre o menu de status (online, ausente, não perturbe, invisível): a escolha e a marca pública `presence/{uid}/status` vão numa gravação só; invisível grava só a escolha. A bolinha (verde, lua amarela, vermelha com traço, cinza) aparece na barra de pessoas, no rodapé e no menu; a própria conta invisível se vê offline, com "invisível para os outros" |
 | Barra de pessoas (à direita) | Online e offline com "visto há X", apelido do proprietário no lugar do nome, em que canal a pessoa está e se está ao vivo. Cada conta só recebe quem divide um grupo com ela; o proprietário recebe todos os aprovados. Some em janela estreita (menos de 1040 de largura) e pelo botão ao lado da engrenagem |
 | Menu da pessoa | Proprietário: "Apelido…", "Expulsar" e "Banir" (além de cargos e nível). Quem cuida das pessoas de um grupo: "Tirar de {grupo}" e "Bloquear em {grupo}", só para os grupos de que cuida |
 | "Meu grupo" (engrenagem, para quem cuida) | Fila de pedidos (aprovar e recusar), convite do grupo (copiar, gerar novo, desligar, criar), pessoas do grupo e bloqueados (desbloquear). Com mais de um grupo, uma fileira de botões troca de grupo |
@@ -581,10 +583,10 @@ conta.
 
 Como foi testado, só nos emuladores (9000 e 9099) com as regras do repositório:
 
-- `nimbo-core selftest`: 26 passos (9 novos), seis contas. O `selftest` pede um banco de teste em que a
+- `nimbo-core selftest`: 27 passos (10 novos), seis contas. O `selftest` pede um banco de teste em que a
   categoria padrão não esteja presa a um grupo: com dados de outro teste sobrando, ele para em "sala liberada".
 - Sete contas de teste (proprietário, quem cuida de "Amigos", um membro de cada grupo, a convidada, uma banida
-  e uma recusada), apps abertos fora da tela, cliques pelo roteiro `--clicks`, 30 fotos e o banco conferido
+  e uma recusada), apps abertos fora da tela, cliques pelo roteiro `--clicks`, 38 fotos e o banco conferido
   por leitura direta depois de cada passo.
 - A convidada (entrou pelo link, aprovada por quem cuida) viu só os canais do grupo dela e só as pessoas do
   grupo dela: nem o proprietário, nem o outro grupo. Lendo direto com o token dela, `roleMembers` do outro
@@ -592,10 +594,20 @@ Como foi testado, só nos emuladores (9000 e 9099) com as regras do repositório
   e a categoria e o canal do outro grupo voltaram recusados.
 - Bloqueada no grupo, ela tentou o convite de novo: "Este convite não está disponível para a sua conta." e
   nada foi gravado. Banida com o app aberto, a outra conta caiu na tela de acesso bloqueado.
+- Status, com as regras do PR 39: quem cuida de "Amigos" trocou de status pelo menu do rodapé enquanto o
+  proprietário olhava a barra de pessoas em outro app. Ausente e não perturbe: a escolha em `prefs` e a marca
+  em `presence` gravadas, sessão mantida, lua amarela e traço vermelho na barra do proprietário. Invisível
+  com o app aberto: sessão apagada, a marca pública como estava, e o proprietário a viu offline com "visto há
+  1 min"; ao fechar o app, `seen` não mudou; reaberto ainda invisível, nenhuma sessão foi gravada e `seen`
+  continuou igual. De volta a online: escolha e marca apagadas, sessão de novo. Lendo direto com o token,
+  só a própria conta leu a escolha dela; colega do grupo, outro grupo e o proprietário foram recusados.
 
 Ficou de fora: a edição de quem cuida de cada grupo e a caixa de convite dentro do editor de cargos do
 proprietário (o miolo tem `set_manager`, conferido no `selftest`; a tela não); lembrar entre aberturas se a
-barra de pessoas estava aberta; o conserto de `roleMembers` que o site faz (`repairRoleMembers`). Não
+barra de pessoas estava aberta; o conserto de `roleMembers` que o site faz (`repairRoleMembers`); o cartão
+de perfil do site (no nativo é um menu só com o status; "Editar perfil" e "Sair" continuam nos botões do
+rodapé). "Não perturbe" no site silencia os sons de entrar, sair e live nova: o nativo ainda não tem esses
+sons, então aqui ele só mostra a marca. Não
 testado: o botão "Copiar" (mexeria na área de transferência de quem usa a máquina), login real do Google e
 o banco de verdade, escala de tela diferente de 100%.
 

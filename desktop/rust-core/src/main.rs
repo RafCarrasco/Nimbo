@@ -203,6 +203,11 @@ fn people(name: &str, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
             let status = match (&person.channel, person.live, online) {
                 (Some((_, channel)), true, _) => format!(" · ao vivo em {channel}"),
                 (Some((_, channel)), false, _) => format!(" · em {channel}"),
+                (None, ..) if person.invisible => " · invisível para os outros".to_owned(),
+                (None, _, true) => person
+                    .status
+                    .map(|status| format!(" · {}", status.label().to_lowercase()))
+                    .unwrap_or_default(),
                 (None, _, false) if person.seen > 0.0 => format!(
                     " · visto {}",
                     nimbo_core::community::seen_ago(person.seen, now)

@@ -8,10 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use nimbo_core::admin;
 use nimbo_core::community::Level;
 use nimbo_core::group::{self, ManagerPerms};
+use nimbo_core::presence::{self, PersonStatus};
 use nimbo_core::rtdb::{Db, DbError};
 
 #[derive(Clone, Debug)]
 pub enum Op {
+    /// O status da própria conta (online, ausente, não perturbe, invisível).
+    SetStatus(PersonStatus),
     SetMemberRole {
         uid: String,
         role: String,
@@ -175,6 +178,10 @@ impl Op {
         let mut info = false;
         let result =
             match self {
+                // Sem aviso quando dá certo: a bolinha da própria conta já mostra a troca.
+                Op::SetStatus(status) => {
+                    presence::set_status(db, me, status).map(|()| String::new())
+                }
                 Op::SetMemberRole {
                     uid,
                     role,

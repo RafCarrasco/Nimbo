@@ -412,7 +412,7 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
     use nimbo_core::admin;
     use nimbo_core::community::Community;
     use nimbo_core::group::{self, GroupWatch, ManagerPerms};
-    use nimbo_core::presence::Presence;
+    use nimbo_core::presence::{self, PersonStatus, Presence};
 
     let member_name = format!("grp-x{stamp}");
     let (owner, db_o) = account(project, &format!("grp-o{stamp}"))?;
@@ -595,8 +595,139 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             "presença: só conta aprovada marca; some na queda e ao fechar, com a última vez; volta na reconexão",
         );
 
-        // Quem enxerga quem: cada conta só conhece as pessoas dos grupos dela.
+        // Status: a escolha fica em `prefs`, que só a própria conta lê e grava; ausente e não perturbe
+        // viram a marca pública na presença, gravada junto.
+        let prefs = format!("community/prefs/{}/status", member.uid);
+        let mark = format!("community/presence/{}/status", member.uid);
+        let seen = format!("community/presence/{}/seen", member.uid);
+        denied(
+            db_n.set(
+                &format!("community/prefs/{}/status", guest.uid),
+                json!("idle"),
+            ),
+            "conta não aprovada escolher status",
+        )?;
+        denied(
+            db_g.set(&prefs, json!("idle")),
+            "escolher o status de outra conta",
+        )?;
+        denied(
+            db_g.set(&mark, json!("idle")),
+            "pôr a marca de ausente em outra conta",
+        )?;
+        denied(
+            db_x.set(&mark, json!("invisible")),
+            "marca pública de invisível",
+        )?;
+        denied(db_x.set(&prefs, json!("ocupado")), "status que não existe")?;
+        unreadable(
+            &db_g,
+            prefs.clone(),
+            "ler o status que outra conta escolheu",
+        )?;
+        unreadable(
+            &db_o,
+            prefs.clone(),
+            "o proprietário ler o status que outra conta escolheu",
+        )?;
         let seen_by_member = Community::start(&db_x, &member.uid, || {});
+        let own_status = |status: PersonStatus| {
+            let view = &seen_by_member;
+            move || view.snapshot().own_status == Some(status)
+        };
+        let shown_to_keeper = |pass: &dyn Fn(&nimbo_core::community::Person) -> bool| {
+            seen_by_keeper
+                .snapshot()
+                .people()
+                .iter()
+                .any(|person| person.id == member.uid && pass(person))
+        };
+        wait_until(
+            "a escolha chega antes de marcar (nada gravado é online)",
+            own_status(PersonStatus::Online),
+        )?;
+        let presence = Presence::start(&db_x, &member.uid);
+        wait_until("o membro fica online, sem marca", || {
+            shown_to_keeper(&|p| p.online && p.status.is_none())
+        })?;
+        presence::set_status(&db_x, &member.uid, PersonStatus::Idle)
+            .map_err(|e| format!("set_status: {e}"))?;
+        if admin_get(&prefs)? != "idle" || admin_get(&mark)? != "idle" {
+            return Err("ausente não gravou a escolha e a marca pública juntas".into());
+        }
+        wait_until("quem divide o grupo vê a marca de ausente", || {
+            shown_to_keeper(&|p| p.online && p.status == Some(PersonStatus::Idle))
+        })?;
+        wait_until(
+            "a própria conta recebe a escolha",
+            own_status(PersonStatus::Idle),
+        )?;
+        presence::set_status(&db_x, &member.uid, PersonStatus::Dnd)
+            .map_err(|e| format!("set_status: {e}"))?;
+        wait_until("a marca troca para não perturbe", || {
+            shown_to_keeper(&|p| p.online && p.status == Some(PersonStatus::Dnd))
+        })?;
+
+        // Invisível: só a escolha muda (a marca pública fica como estava, igual a fechar o Nimbo) e
+        // quem segura a presença para de marcar, como o app faz ao receber a escolha.
+        presence::set_status(&db_x, &member.uid, PersonStatus::Invisible)
+            .map_err(|e| format!("set_status: {e}"))?;
+        if admin_get(&prefs)? != "invisible" || admin_get(&mark)? != "dnd" {
+            return Err("invisível mexeu na marca pública, ou não gravou a escolha".into());
+        }
+        wait_until(
+            "a própria conta recebe invisível",
+            own_status(PersonStatus::Invisible),
+        )?;
+        presence.stop();
+        wait_until(
+            "para os outros, invisível é offline com a última vez, sem marca",
+            || shown_to_keeper(&|p| !p.online && p.seen > 0.0 && p.status.is_none()),
+        )?;
+        let me_hidden = seen_by_member
+            .snapshot()
+            .people()
+            .iter()
+            .any(|p| p.id == member.uid && !p.online && p.invisible);
+        if !me_hidden {
+            return Err("a conta invisível não se viu offline".into());
+        }
+        // Fechar o Nimbo invisível não regrava a última vez: o combinado para a queda foi desfeito.
+        let seen_before = admin_get(&seen)?;
+        std::thread::sleep(Duration::from_millis(1200));
+        db_x.debug_drop_connection();
+        wait_until("a conexão do membro invisível volta", || {
+            db_x.get(&format!("community/approved/{}", member.uid))
+                .is_ok()
+        })?;
+        std::thread::sleep(Duration::from_millis(400));
+        if admin_get(&seen)? != seen_before {
+            return Err("a última vez foi regravada na queda de quem estava invisível".into());
+        }
+        if !admin_get(&format!("community/presence/{}/sessions", member.uid))?.is_null() {
+            return Err("quem está invisível ficou com sessão marcada".into());
+        }
+        // Voltar a online apaga a escolha e a marca, e a presença volta a ser marcada.
+        presence::set_status(&db_x, &member.uid, PersonStatus::Online)
+            .map_err(|e| format!("set_status: {e}"))?;
+        if !admin_get(&prefs)?.is_null() || !admin_get(&mark)?.is_null() {
+            return Err("voltar a online deixou a escolha ou a marca gravada".into());
+        }
+        wait_until(
+            "a própria conta volta a online",
+            own_status(PersonStatus::Online),
+        )?;
+        let presence = Presence::start(&db_x, &member.uid);
+        wait_until("o membro volta a aparecer online, sem marca", || {
+            shown_to_keeper(&|p| p.online && p.status.is_none())
+        })?;
+        presence.stop();
+        drop(presence);
+        step(
+            "status: só a própria conta escolhe e lê; ausente e não perturbe viram marca pública; invisível tira a sessão e não regrava a última vez",
+        );
+
+        // Quem enxerga quem: cada conta só conhece as pessoas dos grupos dela.
         let seen_by_other = Community::start(&db_z, &other.uid, || {});
         wait_until("o membro vê as pessoas do grupo dele", || {
             let data = seen_by_member.snapshot();
@@ -1089,6 +1220,7 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             "community/managers",
             "community/profiles",
             "community/presence",
+            "community/prefs",
             "community/nicks",
             "community/banned",
             "rooms/geral/members",

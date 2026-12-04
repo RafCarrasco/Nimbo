@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::Json;
 use crate::group::ManagerPerms;
+use crate::presence::PersonStatus;
 use crate::rtdb::{Db, Event, ListenId};
 
 pub const DEFAULT_CATEGORY: &str = "lives";
@@ -106,6 +107,9 @@ pub struct Request {
 pub struct PersonPresence {
     pub online: bool,
     pub seen: f64,
+    /// Marca pública de ausente ou não perturbe. Continua gravada depois que a pessoa fecha o Nimbo:
+    /// só vale com `online`.
+    pub status: Option<PersonStatus>,
 }
 
 /// Banido da comunidade (só o proprietário lê): quando, e o nome guardado na hora.
@@ -121,6 +125,10 @@ pub struct Person {
     pub id: String,
     pub name: String,
     pub online: bool,
+    /// Ausente ou não perturbe (só de quem está online).
+    pub status: Option<PersonStatus>,
+    /// Só na própria linha: a conta está invisível (os outros a veem offline).
+    pub invisible: bool,
     /// Última vez online, em ms (0 = nunca vista), para quem está offline.
     pub seen: f64,
     /// Canal em que a pessoa está agora (só canais que quem olha enxerga): id e nome.
@@ -220,6 +228,9 @@ pub struct Snapshot {
     pub presence_of: BTreeMap<String, PersonPresence>,
     /// Banidos da comunidade (só o proprietário recebe).
     pub banned: BTreeMap<String, Ban>,
+    /// O status que esta conta escolheu. `None` até a escolha chegar do banco: até lá ninguém marca
+    /// presença, para quem está invisível não aparecer por um instante ao abrir o Nimbo.
+    pub own_status: Option<PersonStatus>,
 }
 
 impl Snapshot {
@@ -425,11 +436,26 @@ impl Snapshot {
                 let name = self.profiles.get(id)?;
                 let at = place.get(id.as_str());
                 let presence = self.presence_of.get(id).copied().unwrap_or_default();
+                let own = *id == self.uid;
+                // A própria conta se vê como os outros a veem: invisível aparece entre os offline.
+                let hidden = own && self.own_status == Some(PersonStatus::Invisible);
                 Some(Person {
                     id: id.clone(),
                     name: name.clone(),
-                    // Quem está num canal está online, mesmo que a marca de presença ainda não tenha chegado.
-                    online: *id == self.uid || presence.online || at.is_some(),
+                    // Quem está num canal está online, mesmo que a marca de presença ainda não tenha
+                    // chegado (e mesmo invisível: quem enxerga o canal vê a pessoa nele).
+                    online: (own && !hidden) || presence.online || at.is_some(),
+                    // A marca de ausente / não perturbe só vale com o Nimbo aberto.
+                    status: if own {
+                        self.own_status.filter(|status| {
+                            matches!(status, PersonStatus::Idle | PersonStatus::Dnd)
+                        })
+                    } else if presence.online {
+                        presence.status
+                    } else {
+                        None
+                    },
+                    invisible: hidden,
                     seen: presence.seen,
                     channel: at.map(|(channel, _)| {
                         let name = self
@@ -590,6 +616,7 @@ fn person_presence(value: &Json) -> PersonPresence {
             .as_object()
             .is_some_and(|sessions| !sessions.is_empty()),
         seen: value["seen"].as_f64().unwrap_or(0.0),
+        status: PersonStatus::mark(&value["status"]),
     }
 }
 
@@ -630,6 +657,8 @@ fn streams(value: &Json) -> BTreeMap<String, Live> {
 #[derive(Default)]
 struct Raw {
     level: Option<Level>,
+    /// `None` até a primeira resposta. Leitura recusada vale como online, como no site.
+    own_status: Option<PersonStatus>,
     channel_access: BTreeMap<String, Level>,
     category_access: BTreeMap<String, Level>,
     channel_roles: BTreeMap<String, Vec<String>>,
@@ -735,9 +764,23 @@ impl Community {
             inner.hook("community/channelRoles".into(), |raw, v| {
                 raw.channel_roles = v.map(role_lists).unwrap_or_default()
             }),
+            inner.hook(format!("community/prefs/{uid}/status"), |raw, v| {
+                raw.own_status = Some(v.map(PersonStatus::parse).unwrap_or_default());
+            }),
         ];
         inner.state.lock().expect("estado da comunidade").subs.base = base;
         Community { inner }
+    }
+
+    /// O status que a conta escolheu, assim que chega do banco (`None` até lá). Quem marca a presença
+    /// espera por ele: quem está invisível não pode aparecer online nem por um instante.
+    pub fn own_status(&self) -> Option<PersonStatus> {
+        self.inner
+            .state
+            .lock()
+            .expect("estado da comunidade")
+            .raw
+            .own_status
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1211,6 +1254,7 @@ impl Inner {
             directory,
             presence_of: raw.all_presence.clone(),
             banned: raw.banned.clone(),
+            own_status: raw.own_status,
         };
         next.categories.insert(
             DEFAULT_CATEGORY.into(),
@@ -1443,6 +1487,7 @@ mod tests {
             PersonPresence {
                 online: true,
                 seen: 5.0,
+                status: Some(PersonStatus::Dnd),
             },
         );
         data.presence_of.insert(
@@ -1450,6 +1495,8 @@ mod tests {
             PersonPresence {
                 online: false,
                 seen: 7.0,
+                // A marca fica gravada depois que a pessoa fecha o Nimbo: offline, ela não vale.
+                status: Some(PersonStatus::Idle),
             },
         );
         let mut room = RoomPresence {
@@ -1478,5 +1525,21 @@ mod tests {
         assert!(by_id("eu").online && by_id("eu").channel.is_none());
         assert!(!by_id("dudu").online);
         assert_eq!(by_id("dudu").seen, 7.0);
+        // A marca de não perturbe vale para quem está online; a de quem fechou o Nimbo, não.
+        assert_eq!(by_id("ana").status, Some(PersonStatus::Dnd));
+        assert_eq!(by_id("dudu").status, None);
+        assert!(!by_id("eu").invisible && by_id("eu").status.is_none());
+
+        // A própria conta: ausente aparece com a marca; invisível, entre os offline.
+        data.own_status = Some(PersonStatus::Idle);
+        let people = data.people();
+        let me = people.iter().find(|p| p.id == "eu").expect("eu");
+        assert!(me.online && me.status == Some(PersonStatus::Idle) && !me.invisible);
+        data.own_status = Some(PersonStatus::Invisible);
+        let people = data.people();
+        let me = people.iter().find(|p| p.id == "eu").expect("eu");
+        assert!(!me.online && me.invisible && me.status.is_none());
+        let order: Vec<&str> = people.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(order, ["caio", "bia", "ana", "dudu", "eu"]);
     }
 }

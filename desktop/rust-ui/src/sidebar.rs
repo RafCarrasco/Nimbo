@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use egui::{Align2, CursorIcon, Pos2, Rect, Sense, TextureHandle, Ui, pos2, vec2};
 use lucide_icons::Icon;
 use nimbo_core::community::Snapshot;
+use nimbo_core::presence::PersonStatus;
 
 use crate::dialogs::Dialog;
 use crate::images::Images;
@@ -16,7 +17,9 @@ use crate::live::BroadcastState;
 use crate::ops::Op;
 use crate::settings::Tab as SettingsTab;
 use crate::theme;
-use crate::widgets::{avatar, icon, icon_button, icon_button_at, live_count, live_pill, photo};
+use crate::widgets::{
+    Dot, avatar, icon, icon_button, icon_button_at, live_count, live_pill, photo, status_dot,
+};
 
 /// O que a pessoa pediu ao clicar (na barra, no palco, nos menus e janelas).
 pub enum Action {
@@ -67,6 +70,10 @@ pub enum Action {
     Fullscreen(String),
     /// Mostra ou esconde a barra de pessoas.
     TogglePeople,
+    /// Menu do próprio status (clique na foto ou no nome, no rodapé).
+    StatusMenu {
+        at: Pos2,
+    },
     /// Abre a caixa para colar o convite de um grupo.
     UseInvite,
     /// Copia um texto (o link do convite) e avisa.
@@ -719,23 +726,50 @@ impl Sidebar<'_> {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
         let painter = ui.painter().clone();
         let ctx = ui.ctx().clone();
+        // Foto e nome abrem o menu de status, como o cartão de perfil do site.
+        let who = Rect::from_min_max(
+            rect.left_top() + vec2(4.0, 4.0),
+            pos2(rect.right() - 8.0 - 64.0 - 4.0, rect.bottom() - 4.0),
+        );
+        let response = ui
+            .interact(who, ui.scope_id().with("meu-status"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Seu status");
+        let ring = if response.hovered() {
+            painter.rect_filled(who, 8.0, theme::SURFACE);
+            theme::SURFACE
+        } else {
+            theme::SIDEBAR
+        };
+        if response.clicked() {
+            // O menu abre para cima: o rodapé fica no fim da janela.
+            actions.push(Action::StatusMenu {
+                at: pos2(who.left() + 4.0, who.top() - 232.0),
+            });
+        }
         let texture = data
             .avatars
             .get(&data.uid)
             .and_then(|source| self.images.get(&ctx, source));
-        photo(
-            &painter,
-            pos2(rect.left() + 10.0 + 16.0, rect.center().y),
-            32.0,
-            nickname,
-            texture.as_ref(),
-        );
+        let center = pos2(rect.left() + 10.0 + 16.0, rect.center().y);
+        photo(&painter, center, 32.0, nickname, texture.as_ref());
+        // A bolinha é a que os outros veem: invisível aparece cinza. Sem ela até a escolha chegar.
+        if let Some(status) = data.own_status {
+            status_dot(
+                &painter,
+                pos2(center.x + 11.0, center.y + 11.0),
+                4.5,
+                ring,
+                Dot::choice(status),
+            );
+        }
         let left = rect.left() + 10.0 + 32.0 + 8.0;
         let room = rect.right() - 8.0 - 64.0 - 8.0 - left;
         let name = theme::line(&painter, nickname, theme::bold(13.0), theme::TEXT, room);
         let level = theme::line(
             &painter,
-            data.level.label(),
+            data.own_status
+                .map_or(data.level.label(), PersonStatus::label),
             theme::regular(12.0),
             theme::MUTED,
             room,
