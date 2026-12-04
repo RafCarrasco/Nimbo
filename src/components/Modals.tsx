@@ -1,58 +1,24 @@
 import { useState } from 'react';
 import { desktop } from '../desktop';
-import { playSound, setSoundsEnabled, soundsEnabled } from '../lib/sounds';
 import { LoaderCircle } from 'lucide-react';
-import { Modal } from '../ui/Modal';
 import { nicknameError, NICKNAME_MAX } from '../community';
 import { supportsOwnAudioRestriction, type CaptureSettings } from '../live/capture';
 
-function SoundsOption() {
-  const [on, setOn] = useState(soundsEnabled);
-  const choose = (value: boolean) => {
-    setSoundsEnabled(value);
-    setOn(value);
-    if (value) playSound('join');
-  };
-  return (
-    <div className="option-group">
-      <span className="option-label">Avisos sonoros</span>
-      <div className="segmented wide">
-        <button className={on ? 'on' : ''} onClick={() => choose(true)}>
-          Ligados
-        </button>
-        <button className={on ? '' : 'on'} onClick={() => choose(false)}>
-          Desligados
-        </button>
-      </div>
-      <small className="muted">Quando alguém entra ou sai do canal e quando uma live começa.</small>
-    </div>
-  );
-}
-
-export function StreamSettingsModal({
+// O que a transmissão captura: tela ou janela, resolução, quadros e áudio (aba "Transmissão" das
+// Configurações). Fica guardado neste aparelho.
+export function StreamSettingsFields({
   settings,
   live,
   onChange,
-  onClose,
 }: {
   settings: CaptureSettings;
   live: boolean;
   onChange: (settings: CaptureSettings) => void;
-  onClose: () => void;
 }) {
   const set = <K extends keyof CaptureSettings>(key: K, value: CaptureSettings[K]) =>
     onChange({ ...settings, [key]: value });
   return (
-    <Modal
-      title="Configurações da transmissão"
-      kicker="LIVE"
-      onClose={onClose}
-      footer={
-        <button className="button primary" onClick={onClose}>
-          Concluído
-        </button>
-      }
-    >
+    <>
       {live && <p className="notice">As mudanças valem para a próxima transmissão.</p>}
       <div className="option-group">
         <span className="option-label">O que compartilhar</span>
@@ -131,12 +97,11 @@ export function StreamSettingsModal({
               : 'Somente vídeo.'}
         </small>
       </div>
-      <SoundsOption />
       <small className="muted">
         Cada pessoa assistindo usa parte do seu upload. Com muitos espectadores, 720p ou 30 FPS deixam a live
         mais estável.
       </small>
-    </Modal>
+    </>
   );
 }
 

@@ -194,7 +194,7 @@ export function UserPanel({
             </small>
           </span>
         </button>
-        <button className="icon-button" title="Editar perfil" aria-label="Editar perfil" onClick={onProfile}>
+        <button className="icon-button" title="Configurações" aria-label="Configurações" onClick={onProfile}>
           <Settings size={16} />
         </button>
         <button className="icon-button" title="Sair da conta" aria-label="Sair da conta" onClick={onSignOut}>

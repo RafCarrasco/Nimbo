@@ -46,14 +46,15 @@ import { DownloadApp } from './components/DownloadApp';
 import { MemberList, type Person } from './components/MemberList';
 import { UserPanel } from './components/UserPanel';
 import { PersonCard, type CardAnchor } from './components/ProfileCard';
-import { CustomStatusEditor, ProfileEditor } from './components/ProfileEditor';
+import { CustomStatusEditor } from './components/ProfileEditor';
+import { UserSettings, type SettingsTab } from './components/UserSettings';
+import { Welcome } from './components/Welcome';
 import { UpdateBanner } from './components/UpdateBanner';
 import { Stage } from './components/Stage';
 import { AdminPanel, type AdminTab } from './components/AdminPanel';
 import { ChannelSettings, type SettingsTarget } from './components/ChannelSettings';
 import { menuItems, type MenuActions, type MenuTarget } from './components/Menus';
 import { ContextMenu, menuAt, type MenuAt } from './ui/ContextMenu';
-import { StreamSettingsModal } from './components/Modals';
 import { useDialogs } from './ui/Modal';
 import { useToast } from './ui/Toast';
 
@@ -212,9 +213,11 @@ function Community({ uid, email }: { uid: string; email: string }) {
   const [settings, setSettings] = useState<SettingsTarget | null>(null);
   const [menu, setMenu] = useState<{ at: MenuAt; target: MenuTarget } | null>(null);
   const [adminTab, setAdminTab] = useState<AdminTab | undefined>(undefined);
-  const [showStreamSettings, setShowStreamSettings] = useState(false);
-  const [showProfile, setShowProfile] = useState(false);
+  // Configurações da pessoa abertas (e em qual aba), editor do status e as boas-vindas de quem acabou de
+  // escolher o nome.
+  const [userSettings, setUserSettings] = useState<SettingsTab | null>(null);
   const [showCustom, setShowCustom] = useState(false);
+  const [welcome, setWelcome] = useState(false);
   // Cartão de uma pessoa aberto (clique na barra de pessoas ou "Ver perfil" no menu) e onde ele abre.
   const [card, setCard] = useState<{ memberId: string; anchor: CardAnchor } | null>(null);
   const closeCard = useCallback(() => setCard(null), []);
@@ -478,11 +481,15 @@ function Community({ uid, email }: { uid: string; email: string }) {
       <NicknameScreen
         onSave={async (name) => {
           await saveProfile(uid, name);
-          toast.success('Perfil pronto!');
+          setWelcome(true);
         }}
       />
     );
 
+  const signOut = () => {
+    stopPresence.current();
+    void live.leave().then(() => signOutAccount());
+  };
   // O que os itens do menu de uma pessoa, canal ou categoria fazem.
   const actions: MenuActions = {
     watch: (channelId, memberId) => {
@@ -689,18 +696,15 @@ function Community({ uid, email }: { uid: string; email: string }) {
             onClearCustom={() => void setCustomStatus(uid, null).catch((e) => toast.error(e))}
             onLeave={() => void live.leave()}
             onToggle={(kind) => void toggleBroadcast(kind)}
-            onStreamSettings={() => setShowStreamSettings(true)}
+            onStreamSettings={() => setUserSettings('stream')}
             onInvite={() =>
               void navigator.clipboard.writeText(`${location.origin}/?room=${encodeURIComponent(room)}`).then(
                 () => toast.success('Convite copiado'),
                 (e) => toast.error(e),
               )
             }
-            onProfile={() => setShowProfile(true)}
-            onSignOut={() => {
-              stopPresence.current();
-              void live.leave().then(() => signOutAccount());
-            }}
+            onProfile={() => setUserSettings('profile')}
+            onSignOut={signOut}
           />
         }
       />
@@ -798,7 +802,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
             card.memberId === uid
               ? () => {
                   setCard(null);
-                  setShowProfile(true);
+                  setUserSettings('profile');
                 }
               : undefined
           }
@@ -846,27 +850,33 @@ function Community({ uid, email }: { uid: string; email: string }) {
           })}
         />
       )}
-      {showStreamSettings && (
-        <StreamSettingsModal
-          settings={capture}
-          live={Object.keys(snapshot.local).length > 0}
-          onChange={(next) => {
-            setCapture(next);
-            saveCaptureSettings(next);
-          }}
-          onClose={() => setShowStreamSettings(false)}
-        />
-      )}
-      {showProfile && community.profiles[uid] && (
-        <ProfileEditor
+      {userSettings && community.profiles[uid] && (
+        <UserSettings
           uid={uid}
           profile={community.profiles[uid]}
           photo={data.avatars[uid]}
-          onSaved={() => {
-            toast.success('Perfil atualizado');
-            setShowProfile(false);
+          custom={activeCustom(ownCustom)}
+          initial={userSettings}
+          covered={showCustom}
+          capture={capture}
+          live={Object.keys(snapshot.local).length > 0}
+          onCapture={(next) => {
+            setCapture(next);
+            saveCaptureSettings(next);
           }}
-          onClose={() => setShowProfile(false)}
+          onCustom={() => setShowCustom(true)}
+          onSignOut={signOut}
+          onClose={() => setUserSettings(null)}
+        />
+      )}
+      {welcome && (
+        <Welcome
+          name={nickname}
+          onProfile={() => {
+            setWelcome(false);
+            setUserSettings('profile');
+          }}
+          onClose={() => setWelcome(false)}
         />
       )}
       {showCustom && (

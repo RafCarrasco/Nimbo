@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Check } from 'lucide-react';
+import { px } from '../lib/appearance';
 
 // Menu do botão direito, no estilo do Discord: abre onde o mouse está, fecha com clique fora, Esc,
 // rolagem ou a janela perdendo o foco. Os itens são declarados por quem abre.
@@ -86,7 +87,7 @@ export function ContextMenu({ x, y, items: list, onClose }: MenuAt & { items: Me
       ref={box}
       className="context-menu"
       role="menu"
-      style={{ left: place.left, top: place.top, visibility: place.ready ? 'visible' : 'hidden' }}
+      style={{ left: px(place.left), top: px(place.top), visibility: place.ready ? 'visible' : 'hidden' }}
       onContextMenu={(e) => e.preventDefault()}
       onKeyDown={move}
     >
