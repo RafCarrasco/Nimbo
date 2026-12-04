@@ -836,7 +836,9 @@ impl Settings {
                     id: self.id.clone(),
                     name: new.name.trim().to_owned(),
                     description: new.description.trim().to_owned(),
+                    from: old.category_id.clone(),
                     category: new.category_id.clone(),
+                    own_roles: !old.roles.is_empty(),
                 }
             });
         }
@@ -847,10 +849,15 @@ impl Settings {
             Vec::new()
         };
         if data.owner && roles != old.roles {
+            // Depois de mudar de categoria: o índice de que o canal sai (ou para o qual volta) é o da
+            // categoria nova.
             ops.push(Op::SetRoles {
                 category: self.category,
                 id: self.id.clone(),
                 roles,
+                previous: old.roles.clone(),
+                order: data.categories.get(&self.id).map_or(0.0, |item| item.order),
+                parent: new.category_id.clone(),
                 message: String::new(),
             });
         }
@@ -867,15 +874,18 @@ impl Settings {
         }
     }
 
-    /// O que excluir, para a caixa de confirmação.
+    /// O que excluir, para a caixa de confirmação (o lugar nos índices é o que estava salvo).
     pub fn delete_op(&self) -> Op {
         if self.category {
             Op::DeleteCategory {
                 id: self.id.clone(),
+                roles: self.original.roles.clone(),
             }
         } else {
             Op::DeleteChannel {
                 id: self.id.clone(),
+                category: self.original.category_id.clone(),
+                roles: self.original.roles.clone(),
             }
         }
     }

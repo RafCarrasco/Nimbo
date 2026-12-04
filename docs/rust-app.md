@@ -611,6 +611,51 @@ sons, então aqui ele só mostra a marca. Não
 testado: o botão "Copiar" (mexeria na área de transferência de quem usa a máquina), login real do Google e
 o banco de verdade, escala de tela diferente de 100%.
 
+### Categorias e canais pelos índices escondidos (PR 41 do site, 04/12/2026)
+
+As regras do PR 41 fecharam o que o nativo lia: `community/channelIds` não existe mais, e as listas inteiras
+(`categories`, `channels`, `categoryRoles`, `channelRoles`, `categoryAccess`, `channelAccess`) só o
+proprietário lê. O nativo passou a descobrir categorias e canais como o site (`useServed` em
+`src/hooks/useCommunity.ts`), e a gravar os índices junto com cada mudança. Nenhuma regra mudou nesta parte.
+
+| Parte | O que faz |
+| --- | --- |
+| Leitura de quem não é o proprietário (`community.rs`) | `categoryIds` (as abertas) + `roleCategories/{cargo}` de cada cargo que a conta tem ou de que cuida → ids de categoria, mais a padrão `lives`, sempre sondada direto → `categories/{id}` item por item → `categoryChannels/{id}` de cada categoria vista + `roleChannels/{cargo}` → ids de canal, mais `geral` e `competitivo`, sempre sondados direto → `channels/{id}` item por item. O nível (`categoryAccess/{id}`, `channelAccess/{id}`) só o administrador pede, e só do que enxerga |
+| Recusa | Uma leitura negada é resposta ("não existe para mim"), não erro: conta como pedido respondido, nunca como valor. A tela só fica pronta quando todo pedido teve entrega ou recusa |
+| Carimbo `accessRev` | O servidor corta a escuta de quem perde a permissão, mas não refaz sozinho uma leitura que foi negada. Quando o nível, os cargos da conta, os cargos de que ela cuida ou o carimbo mudam, todos os pedidos são refeitos; o que estava na tela fica até a resposta nova chegar (sumir por um instante tiraria a pessoa da live) |
+| Proprietário | Continua lendo as listas inteiras, agora também `categoryRoles`, `channelRoles` e os dois níveis. Uma lista recusada não vira lista vazia |
+| Gravações (`admin.rs`) | Criar, mover e excluir canal ou categoria, trocar os cargos de um lugar e excluir cargo gravam os índices na mesma operação, em duas fases: primeiro o que entra, depois o que sai (`enter_then_leave`), para ninguém que continua com acesso perder o lugar no meio. O que muda quem enxerga a categoria padrão ou um canal do sistema, e toda troca de nível, grava também o carimbo |
+| Excluir cargo | Apaga os nós inteiros do cargo (`roleRequests/{id}`, `roleBans/{id}`, `roleCategories/{id}`, `roleChannels/{id}`), como o site, e devolve aos índices abertos a categoria ou o canal que só aquele cargo prendia |
+
+Como foi testado, só nos emuladores (9000 e 9099) com as regras do PR 41:
+
+- `nimbo-core selftest`: 30 passos (3 novos: índices, carimbo, troca de cargos), "tudo certo" duas vezes
+  seguidas. O passo dos índices lê direto com cada conta: quem é de fora do grupo recebe recusa até nos
+  códigos (`roleCategories/{cargo}`, `roleChannels/{cargo}`, `categoryChannels/{categoria}`).
+- Os dois passos novos pegam o defeito de verdade: com as fases de `enter_then_leave` invertidas, o
+  `selftest` parou em "trocar os cargos fez o lugar sumir por um instante para quem continua com acesso";
+  sem o carimbo na troca de nível, parou em "o canal reaberto volta para os membros". As duas mudanças
+  foram desfeitas depois.
+- Testes unitários novos em `community.rs` (recusa conta como resposta e nunca como valor; índice por cargo
+  virado para lugar → cargos; nível só do que a conta enxerga; leitura item por item): 20 no miolo, 28 na
+  janela.
+- Cinco contas no emulador (proprietário, quem cuida de "Amigos", um membro de cada grupo e uma conta sem
+  grupo), apps fora da tela, cliques pelo roteiro `--clicks`, 16 fotos e o banco lido depois de cada passo.
+  Cada conta viu só o dela; a conta sem grupo viu só a categoria aberta.
+- Pela janela do proprietário: mover um canal de categoria e trancá-lo num cargo, desfazer, excluir um canal
+  com cargo próprio, marcar um cargo na categoria padrão, num canal do sistema e numa categoria aberta, e
+  excluir o cargo. Com o app de outra conta aberto durante a mudança, ela ganhou a categoria padrão (pelo
+  carimbo) e, na exclusão do cargo, a conta sem grupo ganhou as categorias que voltaram a ficar abertas.
+- Pela janela de uma administradora que cuida de um grupo: criar categoria presa ao grupo, criar canal
+  nela, pôr o nível "Administradores" (um membro do grupo, com o app aberto, perdeu o canal), reabrir as
+  permissões (o nível veio lido item por item) e excluir canal e categoria. Os índices ficaram limpos.
+
+Ficou de fora: o conserto dos índices que o site do proprietário faz ao abrir (`repairIndexes`), como já
+acontecia com `repairRoleMembers`. Administrador que não é o proprietário e exclui uma categoria deixa a
+entrada em `categoryRoles/{id}` (as regras não deixam apagar; igual ao site). As escutas da sala (`room.rs`)
+não mudaram. Não testado: o banco de verdade, login real do Google, e o site e o nativo mexendo nos mesmos
+índices ao mesmo tempo.
+
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
 Dois `nimbo-native` no mesmo canal do emulador, na mesma máquina (i5-14600KF + RTX 5070), compilados em modo

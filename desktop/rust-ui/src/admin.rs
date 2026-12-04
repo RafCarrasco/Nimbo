@@ -921,13 +921,7 @@ impl Admin {
         )
         .clicked()
         {
-            let op = Op::DeleteRole {
-                id: id.clone(),
-                member_roles: data.member_roles.clone(),
-                category_roles: data.category_roles.clone(),
-                channel_roles: data.channel_roles.clone(),
-                managers: data.managers.clone(),
-            };
+            let op = Op::delete_role(data, &id);
             actions.push(Action::Ask(Box::new(Dialog::confirm(
                 "Excluir cargo?",
                 &format!("{} sai de todas as pessoas, categorias e canais. O que só esse cargo via passa a ser visível para todos.", def.name),
@@ -1317,12 +1311,9 @@ impl Admin {
             } else {
                 format!("{role_name} agora vê {name}")
             };
-            actions.push(Action::Run(Op::SetRoles {
-                category,
-                id: id.to_owned(),
-                roles,
-                message,
-            }));
+            actions.push(Action::Run(Op::set_roles(
+                data, category, id, roles, message,
+            )));
         }
     }
 
@@ -1612,9 +1603,7 @@ impl Admin {
                                 &category.name,
                                 "Excluir",
                                 true,
-                                Then::Run(Op::DeleteCategory {
-                                    id: category_id.clone(),
-                                }),
+                                Then::Run(Op::delete_category(data, category_id)),
                             ))));
                         }
                     }
@@ -1694,7 +1683,7 @@ impl Admin {
                                 ),
                                 "Excluir",
                                 true,
-                                Then::Run(Op::DeleteChannel { id: id.clone() }),
+                                Then::Run(Op::delete_channel(data, id)),
                             ))));
                         }
                         if channel_tool(ui, Icon::Settings, "Editar canal") {

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nimbo_core::admin;
-use nimbo_core::community::Level;
+use nimbo_core::community::{Category, Channel, DEFAULT_CATEGORY, Level, Snapshot};
 use nimbo_core::group::{self, ManagerPerms};
 use nimbo_core::presence::{self, PersonStatus};
 use nimbo_core::rtdb::{Db, DbError};
@@ -51,36 +51,53 @@ pub enum Op {
         name: String,
         color: String,
     },
+    /// O que o proprietário lê da comunidade vai junto (`Op::delete_role`): o que era só desse cargo
+    /// volta para os índices abertos.
     DeleteRole {
         id: String,
         member_roles: BTreeMap<String, BTreeSet<String>>,
         category_roles: BTreeMap<String, Vec<String>>,
         channel_roles: BTreeMap<String, Vec<String>>,
         managers: BTreeMap<String, BTreeMap<String, ManagerPerms>>,
+        categories: BTreeMap<String, Category>,
+        channels: BTreeMap<String, Channel>,
     },
     SetAccess {
         category: bool,
         id: String,
         level: Level,
     },
+    /// Cargos de uma categoria ou de um canal. `previous`: os de antes (saem do índice de cada
+    /// cargo). `order`: a ordem da categoria, para ela voltar à lista aberta. `parent`: a categoria do
+    /// canal, de cujo índice ele sai ao ganhar um cargo.
     SetRoles {
         category: bool,
         id: String,
         roles: Vec<String>,
+        previous: Vec<String>,
+        order: f64,
+        parent: String,
         message: String,
     },
     CreateChannel {
         name: String,
         category: String,
     },
+    /// `from`: a categoria de antes. `own_roles`: o canal tem cargo próprio (fica no índice do cargo,
+    /// não no da categoria).
     EditChannel {
         id: String,
         name: String,
         description: String,
+        from: String,
         category: String,
+        own_roles: bool,
     },
+    /// `category` e `roles`: onde o canal está nos índices, até onde esta conta sabe.
     DeleteChannel {
         id: String,
+        category: String,
+        roles: Vec<String>,
     },
     /// `roles`: os grupos que vão enxergar a categoria (vazio: aberta, só o proprietário consegue).
     CreateCategory {
@@ -91,8 +108,10 @@ pub enum Op {
         id: String,
         name: String,
     },
+    /// `roles`: os cargos em cujo índice a categoria está, até onde esta conta sabe.
     DeleteCategory {
         id: String,
+        roles: Vec<String>,
     },
     RemoveSession {
         room: String,
@@ -172,6 +191,67 @@ fn error(e: DbError) -> String {
 }
 
 impl Op {
+    /// Excluir um canal, com o lugar dele nos índices tirado do que esta conta enxerga agora.
+    pub fn delete_channel(data: &Snapshot, id: &str) -> Op {
+        Op::DeleteChannel {
+            id: id.to_owned(),
+            category: data
+                .channels
+                .get(id)
+                .map_or(DEFAULT_CATEGORY, |channel| channel.category_id.as_str())
+                .to_owned(),
+            roles: data.channel_roles.get(id).cloned().unwrap_or_default(),
+        }
+    }
+
+    pub fn delete_category(data: &Snapshot, id: &str) -> Op {
+        Op::DeleteCategory {
+            id: id.to_owned(),
+            roles: data.category_roles.get(id).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Trocar os cargos de uma categoria ou de um canal, com os de antes e o lugar nos índices
+    /// tirados do que o proprietário lê agora.
+    pub fn set_roles(
+        data: &Snapshot,
+        category: bool,
+        id: &str,
+        roles: Vec<String>,
+        message: String,
+    ) -> Op {
+        let lists = if category {
+            &data.category_roles
+        } else {
+            &data.channel_roles
+        };
+        Op::SetRoles {
+            category,
+            id: id.to_owned(),
+            roles,
+            previous: lists.get(id).cloned().unwrap_or_default(),
+            order: data.categories.get(id).map_or(0.0, |item| item.order),
+            parent: data
+                .channels
+                .get(id)
+                .map_or(DEFAULT_CATEGORY, |channel| channel.category_id.as_str())
+                .to_owned(),
+            message,
+        }
+    }
+
+    pub fn delete_role(data: &Snapshot, id: &str) -> Op {
+        Op::DeleteRole {
+            id: id.to_owned(),
+            member_roles: data.member_roles.clone(),
+            category_roles: data.category_roles.clone(),
+            channel_roles: data.channel_roles.clone(),
+            managers: data.managers.clone(),
+            categories: data.categories.clone(),
+            channels: data.channels.clone(),
+        }
+    }
+
     /// Faz a gravação (bloqueia até o servidor responder).
     pub fn run(self, db: &Db, me: &str) -> Done {
         let mut created_role = None;
@@ -220,13 +300,19 @@ impl Op {
                     category_roles,
                     channel_roles,
                     managers,
+                    categories,
+                    channels,
                 } => admin::delete_role(
                     db,
                     &id,
-                    &member_roles,
-                    &category_roles,
-                    &channel_roles,
-                    &managers,
+                    &admin::RoleUse {
+                        member_roles: &member_roles,
+                        category_roles: &category_roles,
+                        channel_roles: &channel_roles,
+                        managers: &managers,
+                        categories: &categories,
+                        channels: &channels,
+                    },
                 )
                 .map(|()| "Cargo excluído".to_owned()),
                 Op::SetAccess {
@@ -239,8 +325,16 @@ impl Op {
                     category,
                     id,
                     roles,
+                    previous,
+                    order,
+                    parent,
                     message,
-                } => admin::set_roles(db, category, &id, &roles).map(|()| message),
+                } => if category {
+                    admin::set_category_roles(db, &id, &roles, &previous, order)
+                } else {
+                    admin::set_channel_roles(db, &id, &roles, &previous, &parent)
+                }
+                .map(|()| message),
                 Op::CreateChannel { name, category } => {
                     admin::create_channel(db, me, &name, "", &category)
                         .map(|_| "Canal criado".to_owned())
@@ -249,19 +343,24 @@ impl Op {
                     id,
                     name,
                     description,
+                    from,
                     category,
-                } => admin::edit_channel(db, &id, &name, &description, &category)
+                    own_roles,
+                } => admin::edit_channel(db, &id, &name, &description)
+                    .and_then(|()| admin::move_channel(db, &id, &from, &category, own_roles))
                     .map(|()| "Canal atualizado".to_owned()),
-                Op::DeleteChannel { id } => {
-                    admin::delete_channel(db, &id).map(|()| "Canal excluído".to_owned())
-                }
+                Op::DeleteChannel {
+                    id,
+                    category,
+                    roles,
+                } => admin::delete_channel(db, &id, &category, &roles)
+                    .map(|()| "Canal excluído".to_owned()),
                 Op::CreateCategory { name, roles } => admin::create_category(db, me, &name, &roles)
                     .map(|_| "Categoria criada".to_owned()),
                 Op::RenameCategory { id, name } => admin::rename_category(db, &id, &name)
                     .map(|()| "Categoria atualizada".to_owned()),
-                Op::DeleteCategory { id } => {
-                    admin::delete_category(db, &id).map(|()| "Categoria excluída".to_owned())
-                }
+                Op::DeleteCategory { id, roles } => admin::delete_category(db, &id, &roles)
+                    .map(|()| "Categoria excluída".to_owned()),
                 Op::RemoveSession { room, uid } => admin::remove_room_session(db, &room, &uid)
                     .map(|()| "Sessão removida".to_owned()),
                 Op::SetNick { uid, name } => {

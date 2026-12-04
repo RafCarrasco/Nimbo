@@ -4,6 +4,9 @@
 //! administração e os grupos (presença na comunidade, quem enxerga quem, convite, fila do grupo, o que
 //! quem cuida pode e o que o banco recusa, apelido e banimento).
 //!
+//! Os índices de categorias e canais também: cada conta descobre só o que enxerga, os códigos não
+//! aparecem para quem está de fora, e trocar cargos ou níveis não derruba quem continua com acesso.
+//!
 //! Usa contas de teste novas a cada rodada e apaga o que criou.
 
 use std::sync::mpsc::{Receiver, channel};
@@ -216,7 +219,12 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         // Canais: o administrador cria, edita, muda o nível e exclui; "só o proprietário" e cargos, não.
         let channel = admin::create_channel(&db_m, &moderator.uid, "canal de teste", "", "lives")
             .map_err(|e| format!("create_channel: {e}"))?;
-        admin::edit_channel(&db_m, &channel, "canal editado", "descrição nova", "lives")
+        let in_category = format!("community/categoryChannels/lives/{channel}");
+        let in_role = format!("community/roleChannels/{role}/{channel}");
+        if admin_get(&in_category)? != true {
+            return Err("o canal novo não entrou no índice da categoria".into());
+        }
+        admin::edit_channel(&db_m, &channel, "canal editado", "descrição nova")
             .map_err(|e| format!("edit_channel: {e}"))?;
         admin::set_access(&db_m, false, &channel, Level::Admin)
             .map_err(|e| format!("set_access: {e}"))?;
@@ -225,14 +233,21 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             "administrador pôr 'só o proprietário'",
         )?;
         denied(
-            admin::set_roles(&db_m, false, &channel, std::slice::from_ref(&role)),
+            admin::set_channel_roles(&db_m, &channel, std::slice::from_ref(&role), &[], "lives"),
             "administrador marcar cargo",
         )?;
         admin::set_access(&db_m, false, &channel, Level::Member)
             .map_err(|e| format!("set_access: {e}"))?;
-        // Canal privado do cargo: quem tem vê; o administrador sem o cargo deixa de ver.
-        admin::set_roles(&db_o, false, &channel, std::slice::from_ref(&role))
-            .map_err(|e| format!("set_roles: {e}"))?;
+        if !admin_get("community/accessRev")?.is_number() {
+            return Err("mudar o nível de um canal não carimbou accessRev".into());
+        }
+        // Canal privado do cargo: quem tem vê; o administrador sem o cargo deixa de ver. No índice, o
+        // canal passa da categoria para o cargo.
+        admin::set_channel_roles(&db_o, &channel, std::slice::from_ref(&role), &[], "lives")
+            .map_err(|e| format!("set_channel_roles: {e}"))?;
+        if admin_get(&in_role)? != true || !admin_get(&in_category)?.is_null() {
+            return Err("o canal com cargo próprio não trocou de índice".into());
+        }
         if db_x.get(&format!("community/channels/{channel}"))?["name"] != "canal editado" {
             return Err("quem tem o cargo não leu o canal privado".into());
         }
@@ -240,19 +255,25 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             return Err("administrador sem o cargo leu o canal privado".into());
         }
         denied(
-            admin::edit_channel(&db_m, &channel, "às cegas", "", "lives"),
+            admin::edit_channel(&db_m, &channel, "às cegas", ""),
             "administrador editar canal que não vê",
         )?;
-        if admin::edit_channel(&db_o, "geral", "Outro nome", "", "lives").is_ok() {
+        if admin::edit_channel(&db_o, "geral", "Outro nome", "").is_ok() {
             return Err("canal padrão foi editado".into());
         }
-        admin::set_roles(&db_o, false, &channel, &[]).map_err(|e| format!("set_roles: {e}"))?;
-        admin::delete_channel(&db_m, &channel).map_err(|e| format!("delete_channel: {e}"))?;
+        admin::set_channel_roles(&db_o, &channel, &[], std::slice::from_ref(&role), "lives")
+            .map_err(|e| format!("set_channel_roles: {e}"))?;
+        if admin_get(&in_category)? != true || !admin_get(&in_role)?.is_null() {
+            return Err("o canal sem cargo próprio não voltou para o índice da categoria".into());
+        }
+        admin::delete_channel(&db_m, &channel, "lives", &[])
+            .map_err(|e| format!("delete_channel: {e}"))?;
         if !db_o
             .get(&format!("community/channels/{channel}"))?
             .is_null()
+            || !admin_get(&in_category)?.is_null()
         {
-            return Err("canal excluído continua lá".into());
+            return Err("canal excluído continua lá, ou ficou no índice".into());
         }
         // Categoria: o administrador só cria já presa a um grupo de que cuida (aberta, só o dono).
         match admin::create_category(&db_m, &moderator.uid, "categoria aberta", &[]) {
@@ -298,11 +319,45 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         if db_x.get(&format!("community/categories/{category}"))?["name"] != "categoria de teste" {
             return Err("quem tem o cargo não leu a categoria do grupo".into());
         }
+        // A categoria de um grupo fica só no índice do grupo, nunca na lista aberta a todos.
+        let in_role = format!("community/roleCategories/{role}/{category}");
+        if admin_get(&in_role)? != true
+            || !admin_get(&format!("community/categoryIds/{category}"))?.is_null()
+        {
+            return Err("a categoria do grupo não ficou só no índice do grupo".into());
+        }
         admin::rename_category(&db_m, &category, "categoria renomeada")
             .map_err(|e| format!("rename_category: {e}"))?;
-        admin::delete_category(&db_m, &category).map_err(|e| format!("delete_category: {e}"))?;
+        // Um canal nela, levado para a categoria padrão e de volta: o índice acompanha.
+        let moved = admin::create_channel(&db_m, &moderator.uid, "canal que muda", "", &category)
+            .map_err(|e| format!("create_channel: {e}"))?;
+        let there = format!("community/categoryChannels/{category}/{moved}");
+        let here = format!("community/categoryChannels/lives/{moved}");
+        admin::move_channel(&db_m, &moved, &category, "lives", false)
+            .map_err(|e| format!("move_channel: {e}"))?;
+        if admin_get(&here)? != true
+            || !admin_get(&there)?.is_null()
+            || admin_get(&format!("community/channels/{moved}/categoryId"))? != "lives"
+        {
+            return Err("mover o canal não levou o índice junto".into());
+        }
+        admin::move_channel(&db_m, &moved, "lives", &category, false)
+            .map_err(|e| format!("move_channel: {e}"))?;
+        if admin_get(&there)? != true || !admin_get(&here)?.is_null() {
+            return Err("mover o canal de volta não levou o índice junto".into());
+        }
+        admin::delete_channel(&db_m, &moved, &category, &[])
+            .map_err(|e| format!("delete_channel: {e}"))?;
+        admin::delete_category(&db_m, &category, std::slice::from_ref(&role))
+            .map_err(|e| format!("delete_category: {e}"))?;
+        if !admin_get(&in_role)?.is_null()
+            || !admin_get(&format!("community/categoryChannels/{category}"))?.is_null()
+            || !admin_get(&format!("community/categories/{category}"))?.is_null()
+        {
+            return Err("excluir a categoria deixou sobra nos índices".into());
+        }
         step(
-            "canais e categorias: o administrador cria, edita e exclui o que vê; categoria nova só num grupo de que cuida; cargo e 'só o proprietário' só o dono",
+            "canais e categorias: o administrador cria, edita, move e exclui o que vê, com o índice junto; categoria nova só num grupo de que cuida; cargo e 'só o proprietário' só o dono",
         );
 
         // Aprovação já num cargo, revogação, sessão abandonada e exclusão do cargo.
@@ -346,15 +401,8 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         admin::remove_room_session(&db_m, "geral", "sessao-abandonada")
             .map_err(|e| format!("remove_room_session: {e}"))?;
         let data = seen_by_owner.snapshot();
-        admin::delete_role(
-            &db_o,
-            &role,
-            &data.member_roles,
-            &data.category_roles,
-            &data.channel_roles,
-            &data.managers,
-        )
-        .map_err(|e| format!("delete_role: {e}"))?;
+        admin::delete_role(&db_o, &role, &role_use(&data))
+            .map_err(|e| format!("delete_role: {e}"))?;
         let state = owner_view(&db_o)?;
         if !state["roleDefs"][&role].is_null()
             || !state["memberRoles"][&member.uid][&role].is_null()
@@ -380,6 +428,18 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         db.close();
     }
     result
+}
+
+/// O que excluir um cargo precisa saber, tirado do que o proprietário lê.
+fn role_use(data: &nimbo_core::community::Snapshot) -> nimbo_core::admin::RoleUse<'_> {
+    nimbo_core::admin::RoleUse {
+        member_roles: &data.member_roles,
+        category_roles: &data.category_roles,
+        channel_roles: &data.channel_roles,
+        managers: &data.managers,
+        categories: &data.categories,
+        channels: &data.channels,
+    }
 }
 
 /// Lê direto do emulador como administrador (sem passar pelas regras), para conferir o que ficou.
@@ -409,8 +469,10 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
     use std::cell::RefCell;
     use std::collections::BTreeSet;
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use nimbo_core::admin;
-    use nimbo_core::community::Community;
+    use nimbo_core::community::{Community, Level};
     use nimbo_core::group::{self, GroupWatch, ManagerPerms};
     use nimbo_core::presence::{self, PersonStatus, Presence};
 
@@ -451,6 +513,8 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
     // O que a rodada criou, para apagar no fim mesmo se algo falhar no meio.
     let made_roles: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let made_invites: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    // Categorias e canais criados (ids).
+    let made_places: RefCell<Vec<String>> = RefCell::new(Vec::new());
 
     let result = (|| -> Result<(), AnyError> {
         let denied = |result: Result<(), DbError>, what: &str| -> Result<(), AnyError> {
@@ -1018,6 +1082,349 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             "convidada: quem cuida aprova só quem pediu o grupo dele; ela entra e enxerga só o grupo dela",
         );
 
+        // Índices de categorias e canais: cada conta descobre só o que enxerga, e nem os códigos do
+        // que é de outro grupo aparecem para ela.
+        let place = |made: Result<String, DbError>, what: &str| -> Result<String, AnyError> {
+            let id = made.map_err(|e| format!("{what}: {e}"))?;
+            made_places.borrow_mut().push(id.clone());
+            Ok(id)
+        };
+        let only_a = std::slice::from_ref(&group_a);
+        let only_b = std::slice::from_ref(&group_b);
+        let room_a = place(
+            admin::create_category(&db_o, &owner.uid, "Sala do grupo A", only_a),
+            "categoria do grupo",
+        )?;
+        let open = place(
+            admin::create_category(&db_o, &owner.uid, "Aberta", &[]),
+            "categoria aberta",
+        )?;
+        let in_a = place(
+            admin::create_channel(&db_o, &owner.uid, "canal do grupo A", "", &room_a),
+            "canal na categoria do grupo",
+        )?;
+        let in_open = place(
+            admin::create_channel(&db_o, &owner.uid, "canal aberto", "", &open),
+            "canal na categoria aberta",
+        )?;
+        let own_b = place(
+            admin::create_channel(&db_o, &owner.uid, "canal só do grupo B", "", "lives"),
+            "canal na categoria padrão",
+        )?;
+        admin::set_channel_roles(&db_o, &own_b, only_b, &[], "lives")
+            .map_err(|e| format!("set_channel_roles: {e}"))?;
+        if !admin_get(&format!("community/categoryIds/{open}"))?.is_number()
+            || !admin_get(&format!("community/categoryIds/{room_a}"))?.is_null()
+            || admin_get(&format!("community/roleCategories/{group_a}/{room_a}"))? != true
+            || admin_get(&format!("community/categoryChannels/{room_a}/{in_a}"))? != true
+            || admin_get(&format!("community/categoryChannels/{open}/{in_open}"))? != true
+            || admin_get(&format!("community/roleChannels/{group_b}/{own_b}"))? != true
+            || !admin_get(&format!("community/categoryChannels/lives/{own_b}"))?.is_null()
+        {
+            return Err("os índices não ficaram como o site grava".into());
+        }
+        // O que a conta enxerga (categorias e canais que a barra lateral mostraria) e o que não.
+        let sees = |who: &Community, yes: &[&str], no: &[&str]| -> bool {
+            let data = who.snapshot();
+            let known = |id: &str| {
+                (data.categories.contains_key(id) && data.category_allowed(id, &data.uid))
+                    || data.channel_allowed(id, &data.uid)
+            };
+            yes.iter().all(|id| known(id)) && !no.iter().any(|id| known(id))
+        };
+        wait_until(
+            "quem é do grupo A descobre a categoria e o canal do grupo, e os abertos",
+            || {
+                sees(
+                    &seen_by_member,
+                    &[&room_a, &in_a, &open, &in_open, "lives", "geral"],
+                    &[&own_b],
+                ) && sees(&seen_by_guest, &[&room_a, &in_a, &in_open], &[&own_b])
+                    && sees(&seen_by_keeper, &[&room_a, &in_a, &in_open], &[&own_b])
+            },
+        )?;
+        wait_until(
+            "quem é do grupo B descobre o canal do grupo dele e os abertos, e nada do grupo A",
+            || {
+                sees(
+                    &seen_by_other,
+                    &[&open, &in_open, &own_b, "lives", "geral", "competitivo"],
+                    &[&room_a, &in_a],
+                )
+            },
+        )?;
+        wait_until("o proprietário vê tudo", || {
+            sees(
+                &seen_by_owner,
+                &[&room_a, &in_a, &open, &in_open, &own_b, "lives", "geral"],
+                &[],
+            )
+        })?;
+        // Quem é de fora não lê índice, item nem lista: para ela, o que é do grupo A não existe.
+        for (path, what) in [
+            (
+                format!("community/roleCategories/{group_a}"),
+                "ler as categorias de outro grupo",
+            ),
+            (
+                format!("community/roleChannels/{group_a}"),
+                "ler os canais de outro grupo",
+            ),
+            (
+                format!("community/categoryChannels/{room_a}"),
+                "ler os canais de uma categoria que não enxerga",
+            ),
+            (
+                format!("community/categories/{room_a}"),
+                "ler a categoria de outro grupo",
+            ),
+            (
+                format!("community/channels/{in_a}"),
+                "ler o canal de outro grupo",
+            ),
+            (
+                "community/categories".to_owned(),
+                "ler a lista inteira de categorias",
+            ),
+            (
+                "community/channels".to_owned(),
+                "ler a lista inteira de canais",
+            ),
+            (
+                "community/channelIds".to_owned(),
+                "ler o índice antigo com todos os canais",
+            ),
+            (
+                "community/roleCategories".to_owned(),
+                "ler os índices de todos os cargos",
+            ),
+            (
+                "community/categoryChannels".to_owned(),
+                "ler os índices de todas as categorias",
+            ),
+            (
+                "community/categoryRoles".to_owned(),
+                "ler os cargos de cada categoria",
+            ),
+            (
+                "community/channelRoles".to_owned(),
+                "ler os cargos de cada canal",
+            ),
+            (
+                "community/categoryAccess".to_owned(),
+                "ler o nível de cada categoria",
+            ),
+            (
+                format!("community/channelAccess/{in_open}"),
+                "quem não é da equipe ler o nível de um canal",
+            ),
+        ] {
+            unreadable(&db_z, path, what)?;
+        }
+        unreadable(
+            &db_x,
+            format!("community/roleChannels/{group_b}"),
+            "quem é do grupo A ler os canais do grupo B",
+        )?;
+        unreadable(
+            &db_x,
+            format!("community/channels/{own_b}"),
+            "quem é do grupo A ler o canal do grupo B",
+        )?;
+        if db_x.get(&format!("community/roleCategories/{group_a}"))?[&room_a] != true
+            || !db_z.get("community/categoryIds")?[&room_a].is_null()
+            || !db_z.get("community/categoryIds")?[&open].is_number()
+        {
+            return Err("os índices que a conta pode ler não trouxeram o que deviam".into());
+        }
+        // As regras recusam entrada falsa nos índices, até do proprietário.
+        denied(
+            db_o.set(&format!("community/categoryIds/{room_a}"), json!(1)),
+            "pôr na lista aberta uma categoria que tem cargo",
+        )?;
+        denied(
+            db_o.set(
+                &format!("community/categoryChannels/{open}/{in_a}"),
+                json!(true),
+            ),
+            "pôr no índice de uma categoria o canal de outra",
+        )?;
+        denied(
+            db_o.set(
+                &format!("community/categoryChannels/lives/{own_b}"),
+                json!(true),
+            ),
+            "pôr no índice da categoria um canal com cargo próprio",
+        )?;
+        step(
+            "índices: cada conta descobre só as categorias e os canais que enxerga; quem é de fora não lê nem os códigos",
+        );
+
+        // Nível: não mexe em índice nenhum; quem perde ou ganha o acesso fica sabendo pelo carimbo.
+        admin::set_access(&db_o, false, &in_open, Level::Admin)
+            .map_err(|e| format!("set_access: {e}"))?;
+        wait_until(
+            "o canal que virou só da equipe some para os membros",
+            || {
+                sees(&seen_by_member, &[&open, &in_a], &[&in_open])
+                    && sees(&seen_by_other, &[&open, &own_b], &[&in_open])
+            },
+        )?;
+        admin::set_access(&db_o, false, &in_open, Level::Member)
+            .map_err(|e| format!("set_access: {e}"))?;
+        wait_until("o canal reaberto volta para os membros", || {
+            sees(&seen_by_member, &[&in_open], &[]) && sees(&seen_by_other, &[&in_open], &[])
+        })?;
+        // A equipe lê o nível só do que enxerga.
+        admin::set_level(&db_o, &keeper.uid, Level::Admin)
+            .map_err(|e| format!("set_level: {e}"))?;
+        admin::set_access(&db_o, true, &open, Level::Admin)
+            .map_err(|e| format!("set_access: {e}"))?;
+        wait_until(
+            "a administradora lê o nível da categoria; os membros a perdem",
+            || {
+                seen_by_keeper.snapshot().category_access.get(&open) == Some(&Level::Admin)
+                    && sees(&seen_by_keeper, &[&open, &in_open], &[])
+                    && sees(&seen_by_member, &[&in_a], &[&open, &in_open])
+            },
+        )?;
+        unreadable(
+            &db_g,
+            format!("community/channelAccess/{own_b}"),
+            "a administradora ler o nível de um canal que não enxerga",
+        )?;
+        unreadable(
+            &db_g,
+            "community/channelAccess".to_owned(),
+            "a administradora ler o nível de todos os canais",
+        )?;
+        admin::set_access(&db_o, true, &open, Level::Member)
+            .map_err(|e| format!("set_access: {e}"))?;
+        admin::set_level(&db_o, &keeper.uid, Level::Member)
+            .map_err(|e| format!("set_level: {e}"))?;
+        wait_until("a categoria reaberta volta para os membros", || {
+            sees(&seen_by_member, &[&open, &in_open], &[])
+                && seen_by_keeper.snapshot().category_access.is_empty()
+        })?;
+        // A categoria padrão e os canais do sistema não ficam em índice: a conta pergunta direto, e o
+        // carimbo avisa quando os cargos deles mudam.
+        admin::set_category_roles(&db_o, "lives", only_a, &[], 0.0)
+            .map_err(|e| format!("set_category_roles: {e}"))?;
+        wait_until(
+            "quem é de outro grupo perde a categoria padrão e o que está nela",
+            || {
+                sees(
+                    &seen_by_other,
+                    &[&open, &in_open],
+                    &["lives", "geral", "competitivo", &own_b],
+                ) && sees(&seen_by_member, &["lives", "geral", "competitivo"], &[])
+            },
+        )?;
+        admin::set_category_roles(&db_o, "lives", &[], only_a, 0.0)
+            .map_err(|e| format!("set_category_roles: {e}"))?;
+        wait_until("a categoria padrão reaberta volta para todos", || {
+            sees(
+                &seen_by_other,
+                &["lives", "geral", "competitivo", &own_b],
+                &[],
+            )
+        })?;
+        if !admin_get("community/categoryRoles/lives")?.is_null()
+            || !admin_get(&format!("community/roleCategories/{group_a}/lives"))?.is_null()
+        {
+            return Err("reabrir a categoria padrão deixou sobra".into());
+        }
+        step(
+            "carimbo de permissões: nível e cargos da categoria padrão mudam o que cada conta vê, nos dois sentidos",
+        );
+
+        // Trocar os cargos de um lugar não derruba quem continua com acesso: o lugar entra no índice
+        // novo antes de sair do antigo. Um vigia confere, de 1 em 1 ms, que nada some para o grupo A.
+        let order = seen_by_owner
+            .snapshot()
+            .categories
+            .get(&open)
+            .map_or(0.0, |category| category.order);
+        let stop = AtomicBool::new(false);
+        let vanished = std::thread::scope(|scope| -> Result<bool, AnyError> {
+            let watcher = scope.spawn(|| {
+                let mut gone = false;
+                while !stop.load(Ordering::Relaxed) {
+                    let data = seen_by_member.snapshot();
+                    gone |= !data.categories.contains_key(&open)
+                        || !data.channels.contains_key(&in_open);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                gone
+            });
+            let result = (|| -> Result<(), AnyError> {
+                // O canal ganha cargo próprio (grupo A): sai do índice da categoria, entra no do cargo.
+                admin::set_channel_roles(&db_o, &in_open, only_a, &[], &open)
+                    .map_err(|e| format!("set_channel_roles: {e}"))?;
+                wait_until(
+                    "quem é de outro grupo perde o canal que ganhou cargo",
+                    || {
+                        sees(&seen_by_other, &[&open], &[&in_open])
+                            && seen_by_member
+                                .snapshot()
+                                .channel_roles
+                                .contains_key(&in_open)
+                    },
+                )?;
+                admin::set_channel_roles(&db_o, &in_open, &[], only_a, &open)
+                    .map_err(|e| format!("set_channel_roles: {e}"))?;
+                wait_until("o canal sem cargo volta para todos", || {
+                    sees(&seen_by_other, &[&in_open], &[])
+                        && !seen_by_member
+                            .snapshot()
+                            .channel_roles
+                            .contains_key(&in_open)
+                })?;
+                // A categoria aberta passa a ser do grupo A, e volta a ser aberta.
+                admin::set_category_roles(&db_o, &open, only_a, &[], order)
+                    .map_err(|e| format!("set_category_roles: {e}"))?;
+                wait_until(
+                    "quem é de outro grupo perde a categoria que ganhou cargo",
+                    || {
+                        sees(&seen_by_other, &[&own_b], &[&open, &in_open])
+                            && seen_by_member.snapshot().category_roles.contains_key(&open)
+                    },
+                )?;
+                if !admin_get(&format!("community/categoryIds/{open}"))?.is_null() {
+                    return Err("a categoria com cargo continuou na lista aberta".into());
+                }
+                admin::set_category_roles(&db_o, &open, &[], only_a, order)
+                    .map_err(|e| format!("set_category_roles: {e}"))?;
+                wait_until("a categoria sem cargo volta para todos", || {
+                    sees(&seen_by_other, &[&open, &in_open], &[])
+                        && !seen_by_member.snapshot().category_roles.contains_key(&open)
+                })?;
+                Ok(())
+            })();
+            stop.store(true, Ordering::Relaxed);
+            let gone = watcher.join().map_err(|_| "o vigia caiu")?;
+            result.map(|()| gone)
+        })?;
+        if vanished {
+            return Err(
+                "trocar os cargos fez o lugar sumir por um instante para quem continua com acesso"
+                    .into(),
+            );
+        }
+        if admin_get(&format!("community/categoryIds/{open}"))? != json!(order as i64)
+            || !admin_get(&format!("community/roleCategories/{group_a}/{open}"))?.is_null()
+            || !admin_get(&format!("community/roleChannels/{group_a}/{in_open}"))?.is_null()
+            || admin_get(&format!("community/categoryChannels/{open}/{in_open}"))? != true
+        {
+            return Err("depois de tirar os cargos, os índices não voltaram ao que eram".into());
+        }
+        // Fica para a exclusão do grupo, lá embaixo: um canal só do grupo A.
+        admin::set_channel_roles(&db_o, &in_open, only_a, &[], &open)
+            .map_err(|e| format!("set_channel_roles: {e}"))?;
+        step(
+            "troca de cargos: o lugar entra no índice novo antes de sair do antigo, e ninguém que continua com acesso o perde",
+        );
+
         // Recusa, e convite trocado: o código velho deixa de valer.
         let asked =
             group::request_access_with(&db_r, &refused.uid, &refused.email, "", &code, true)
@@ -1171,22 +1578,45 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         if asked != group_a {
             return Err("o pedido que ficaria na fila do grupo não foi feito".into());
         }
+        wait_until(
+            "o proprietário vê os lugares do grupo que vai excluir",
+            || {
+                let data = seen_by_owner.snapshot();
+                data.category_roles
+                    .get(&room_a)
+                    .is_some_and(|l| l == only_a)
+                    && data
+                        .channel_roles
+                        .get(&in_open)
+                        .is_some_and(|l| l == only_a)
+            },
+        )?;
         let data = seen_by_owner.snapshot();
-        admin::delete_role(
-            &db_o,
-            &group_a,
-            &data.member_roles,
-            &data.category_roles,
-            &data.channel_roles,
-            &data.managers,
-        )
-        .map_err(|e| format!("delete_role: {e}"))?;
+        admin::delete_role(&db_o, &group_a, &role_use(&data))
+            .map_err(|e| format!("delete_role: {e}"))?;
+        // O que era só do grupo volta a ficar aberto: entra nos índices abertos.
+        if !admin_get(&format!("community/categoryIds/{room_a}"))?.is_number()
+            || admin_get(&format!("community/categoryChannels/{open}/{in_open}"))? != true
+        {
+            return Err("o que era só do grupo excluído não voltou para os índices abertos".into());
+        }
+        wait_until(
+            "quem estava fora do grupo passa a ver o que ficou aberto",
+            || {
+                sees(&seen_by_member, &[&room_a, &in_a, &in_open], &[])
+                    && sees(&seen_by_keeper, &[&room_a, &in_a, &in_open], &[])
+            },
+        )?;
         for path in [
             format!("community/roleDefs/{group_a}"),
             format!("community/roleMembers/{group_a}"),
             format!("community/roleRequests/{group_a}"),
             format!("community/roleBans/{group_a}"),
             format!("community/roleInvites/{group_a}"),
+            format!("community/roleCategories/{group_a}"),
+            format!("community/roleChannels/{group_a}"),
+            format!("community/categoryRoles/{room_a}"),
+            format!("community/channelRoles/{in_open}"),
             format!("community/invites/{newer}"),
             format!("community/managers/{}", keeper.uid),
             format!("community/memberRoles/{}", guest.uid),
@@ -1194,6 +1624,34 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             // (o pedido ao proprietário, em `requests`, fica: ele decide o que fazer com a pessoa)
             if !admin_get(&path)?.is_null() {
                 return Err(format!("excluir o grupo deixou sobra em {path}").into());
+            }
+        }
+        // Excluir canais e categorias leva os índices junto.
+        let data = seen_by_owner.snapshot();
+        let roles_of = |id: &String| data.channel_roles.get(id).cloned().unwrap_or_default();
+        for (id, category) in [
+            (&in_a, room_a.as_str()),
+            (&in_open, open.as_str()),
+            (&own_b, "lives"),
+        ] {
+            admin::delete_channel(&db_o, id, category, &roles_of(id))
+                .map_err(|e| format!("delete_channel: {e}"))?;
+        }
+        for id in [&room_a, &open] {
+            admin::delete_category(&db_o, id, &[]).map_err(|e| format!("delete_category: {e}"))?;
+        }
+        for path in [
+            format!("community/categoryIds/{room_a}"),
+            format!("community/categoryIds/{open}"),
+            format!("community/categoryChannels/{room_a}"),
+            format!("community/categoryChannels/{open}"),
+            format!("community/roleChannels/{group_b}/{own_b}"),
+            format!("community/channelRoles/{own_b}"),
+            format!("community/channels/{in_a}"),
+            format!("community/categories/{open}"),
+        ] {
+            if !admin_get(&path)?.is_null() {
+                return Err(format!("excluir canais e categorias deixou sobra em {path}").into());
             }
         }
         drop((guest_presence, panel));
@@ -1204,7 +1662,9 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             seen_by_other,
             seen_by_guest,
         ));
-        step("excluir o grupo: convite, fila, bloqueados e quem cuidava saem junto");
+        step(
+            "excluir o grupo: convite, fila, bloqueados, índices e quem cuidava saem junto; o que era só dele volta a ficar aberto",
+        );
         Ok(())
     })();
 
@@ -1235,10 +1695,31 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             "community/roleRequests",
             "community/roleBans",
             "community/roleInvites",
+            "community/roleCategories",
+            "community/roleChannels",
         ] {
             let _ = admin("DELETE", &format!("{path}/{role}"), &Json::Null);
         }
     }
+    // Categorias e canais da rodada, com o que cada um deixa nos índices (nada disso sobra quando a
+    // rodada termina bem). A categoria padrão volta a ficar aberta.
+    for id in made_places.into_inner() {
+        for path in [
+            "community/categories",
+            "community/categoryIds",
+            "community/categoryChannels",
+            "community/categoryRoles",
+            "community/categoryAccess",
+            "community/channels",
+            "community/categoryChannels/lives",
+            "community/channelRoles",
+            "community/channelAccess",
+            "rooms",
+        ] {
+            let _ = admin("DELETE", &format!("{path}/{id}"), &Json::Null);
+        }
+    }
+    let _ = admin("DELETE", "community/categoryRoles/lives", &Json::Null);
     for code in made_invites.into_inner() {
         let _ = admin("DELETE", &format!("community/invites/{code}"), &Json::Null);
     }

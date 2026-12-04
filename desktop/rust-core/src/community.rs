@@ -9,6 +9,22 @@
 //! **cuida** do cargo (`managers/{eu}/{id}`) lê também o nome e a cor (`roleDefs/{id}`). Ninguém lê
 //! nada de um cargo que não é dele: um grupo não enumera o outro.
 //!
+//! Categorias e canais (04/12/2026, "nem os códigos aparecem para quem está de fora"): só o
+//! proprietário lê as listas inteiras. Os demais descobrem o que existe por índices só com ids, e
+//! cada índice só é lido por quem enxerga o que ele lista:
+//!
+//! - `categoryIds/{categoria}`: categorias abertas (sem cargo); todo aprovado lê;
+//! - `roleCategories/{cargo}/{categoria}`: categorias de um cargo; só quem tem ou cuida do cargo;
+//! - `categoryChannels/{categoria}/{canal}`: canais sem cargo próprio; só quem enxerga a categoria;
+//! - `roleChannels/{cargo}/{canal}`: canais com cargo próprio; só quem tem ou cuida do cargo.
+//!
+//! A categoria padrão e os canais do sistema não ficam em índice: o app pergunta por eles direto, e
+//! leitura permitida quer dizer "enxerga". Para quem não é o proprietário, só existe o que o servidor
+//! entregou (`Served`); uma recusa é resposta normal ("não existe para mim"), não erro. O servidor
+//! não confere de novo uma leitura que já está no ar: quando o nível ou os cargos da conta mudam, ou
+//! o carimbo `accessRev` anda, todos os pedidos são refeitos, e o que estava na tela fica até a
+//! resposta nova chegar (sumir por um instante tiraria a pessoa da live).
+//!
 //! Quem garante o acesso são as regras do banco. As contas daqui (`channel_allowed` etc.) só decidem
 //! o que a interface mostra.
 
@@ -196,10 +212,15 @@ pub struct Snapshot {
     pub uid: String,
     pub level: Level,
     pub owner: bool,
+    /// Proprietário: tudo o que existe. Demais: só o que o servidor entregou a esta conta.
     pub categories: BTreeMap<String, Category>,
     pub channels: BTreeMap<String, Channel>,
+    /// Nível exigido por lugar. Proprietário: todos. Administrador: só dos lugares que enxerga.
+    /// Membro: nada (as regras não deixam ler).
     pub category_access: BTreeMap<String, Level>,
     pub channel_access: BTreeMap<String, Level>,
+    /// Cargos que veem cada lugar. Proprietário: as listas inteiras. Demais: só os cargos que a conta
+    /// tem ou de que cuida, tirados dos índices deles (nada dos cargos alheios).
     pub category_roles: BTreeMap<String, Vec<String>>,
     pub channel_roles: BTreeMap<String, Vec<String>>,
     /// Nome de exibição por pessoa, já com o apelido dado pelo proprietário no lugar.
@@ -653,16 +674,179 @@ fn streams(value: &Json) -> BTreeMap<String, Live> {
         .unwrap_or_default()
 }
 
+fn id_set(value: &Json) -> Option<BTreeSet<String>> {
+    Some(keys(value))
+}
+
+fn category(value: &Json) -> Option<Category> {
+    value.is_object().then(|| Category {
+        name: text(value, "name"),
+        order: value["order"].as_f64().unwrap_or(0.0),
+    })
+}
+
+fn channel(value: &Json) -> Option<Channel> {
+    value.is_object().then(|| Channel {
+        name: text(value, "name"),
+        description: text(value, "description"),
+        category_id: value["categoryId"]
+            .as_str()
+            .unwrap_or(DEFAULT_CATEGORY)
+            .to_owned(),
+        enabled: value["enabled"].as_bool().unwrap_or(false),
+    })
+}
+
+fn collection<T>(value: &Json, item: fn(&Json) -> Option<T>) -> BTreeMap<String, T> {
+    value
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| Some((k.clone(), item(v)?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn default_category() -> Category {
+    Category {
+        name: "Lives".into(),
+        order: 0.0,
+    }
+}
+
+fn system_channel(id: &str) -> Option<Channel> {
+    SYSTEM_CHANNELS
+        .iter()
+        .find(|(known, ..)| *known == id)
+        .map(|(_, name, description)| Channel {
+            name: (*name).into(),
+            description: (*description).into(),
+            category_id: DEFAULT_CATEGORY.into(),
+            enabled: true,
+        })
+}
+
+/// O que o servidor respondeu a um pedido: o valor (`None` quando não existe) ou a recusa. Um pedido
+/// ainda sem resposta não aparece no mapa (`Served` de `useCommunity.ts`).
+#[derive(Clone, Debug, PartialEq)]
+enum Served<T> {
+    Value(Option<T>),
+    Denied,
+}
+
+/// Leituras feitas uma a uma, por chave, com o que o servidor respondeu a cada uma.
+struct Watch<T> {
+    subs: HashMap<String, ListenId>,
+    served: BTreeMap<String, Served<T>>,
+}
+
+impl<T> Default for Watch<T> {
+    fn default() -> Self {
+        Self {
+            subs: HashMap::new(),
+            served: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> Watch<T> {
+    /// O valor entregue (nada quando foi recusado, não existe ou ainda não chegou).
+    fn value(&self, key: &str) -> Option<&T> {
+        match self.served.get(key) {
+            Some(Served::Value(value)) => value.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// O servidor deixou ler (mesmo que não haja nada gravado).
+    fn allowed(&self, key: &str) -> bool {
+        matches!(self.served.get(key), Some(Served::Value(_)))
+    }
+
+    /// Todos os pedidos já tiveram resposta (entrega ou recusa).
+    fn answered(&self, wanted: &BTreeSet<String>) -> bool {
+        wanted.iter().all(|key| self.served.contains_key(key))
+    }
+
+    /// Esquece tudo e devolve as escutas, para quem chama soltá-las.
+    fn clear(&mut self) -> Vec<ListenId> {
+        self.served.clear();
+        self.subs.drain().map(|(_, id)| id).collect()
+    }
+}
+
+/// A descoberta de categorias e canais de quem não é o proprietário: os índices que a conta lê e,
+/// de cada id encontrado, o item (e o nível, para a equipe).
+#[derive(Default)]
+struct Found {
+    /// `categoryIds`, a lista aberta a todos (uma chave só, `OPEN`).
+    open: Watch<BTreeSet<String>>,
+    /// `roleCategories/{cargo}` e `roleChannels/{cargo}` de cada cargo que a conta tem ou de que cuida.
+    role_categories: Watch<BTreeSet<String>>,
+    role_channels: Watch<BTreeSet<String>>,
+    categories: Watch<Category>,
+    /// `categoryChannels/{categoria}` de cada categoria que a conta enxerga.
+    category_channels: Watch<BTreeSet<String>>,
+    channels: Watch<Channel>,
+    category_levels: Watch<Level>,
+    channel_levels: Watch<Level>,
+}
+
+impl Found {
+    fn clear(&mut self) -> Vec<ListenId> {
+        let mut ids = self.open.clear();
+        ids.extend(self.role_categories.clear());
+        ids.extend(self.role_channels.clear());
+        ids.extend(self.categories.clear());
+        ids.extend(self.category_channels.clear());
+        ids.extend(self.channels.clear());
+        ids.extend(self.category_levels.clear());
+        ids.extend(self.channel_levels.clear());
+        ids
+    }
+}
+
+const OPEN: &str = "open";
+
+/// Índices cargo → lugares, virados para lugar → cargos (só dos cargos da conta).
+fn places_of(
+    circle: &BTreeSet<String>,
+    index: &Watch<BTreeSet<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for role in circle {
+        for place in index.value(role).into_iter().flatten() {
+            lists.entry(place.clone()).or_default().push(role.clone());
+        }
+    }
+    lists
+}
+
+/// Níveis entregues pelo servidor, só dos lugares que a conta enxerga.
+fn levels_of(places: &BTreeSet<String>, served: &Watch<Level>) -> BTreeMap<String, Level> {
+    places
+        .iter()
+        .filter_map(|id| Some((id.clone(), *served.value(id)?)))
+        .collect()
+}
+
 /// O que chegou do banco, ainda cru, e o que é derivado disso.
 #[derive(Default)]
 struct Raw {
     level: Option<Level>,
     /// `None` até a primeira resposta. Leitura recusada vale como online, como no site.
     own_status: Option<PersonStatus>,
-    channel_access: BTreeMap<String, Level>,
-    category_access: BTreeMap<String, Level>,
-    channel_roles: BTreeMap<String, Vec<String>>,
-    category_roles: BTreeMap<String, Vec<String>>,
+    /// Carimbo de "alguma permissão mudou" (`None` até a primeira resposta; recusa vale 0).
+    access_rev: Option<f64>,
+    /// Só o proprietário: as listas inteiras de categorias, canais, níveis e cargos de cada lugar
+    /// (`None` até a primeira resposta; uma recusa não vira "lista vazia").
+    all_categories: Option<BTreeMap<String, Category>>,
+    all_channels: Option<BTreeMap<String, Channel>>,
+    all_channel_access: BTreeMap<String, Level>,
+    all_category_access: BTreeMap<String, Level>,
+    all_channel_roles: BTreeMap<String, Vec<String>>,
+    all_category_roles: BTreeMap<String, Vec<String>>,
     /// `None` até a primeira resposta (lista inteira para o proprietário, o próprio para os demais).
     profiles: Option<BTreeMap<String, String>>,
     avatars: BTreeMap<String, String>,
@@ -670,7 +854,8 @@ struct Raw {
     all_roles: BTreeMap<String, Level>,
     all_defs: BTreeMap<String, RoleDef>,
     all_member_roles: BTreeMap<String, BTreeSet<String>>,
-    own_roles: BTreeSet<String>,
+    /// Os demais: os próprios cargos (`None` até a primeira resposta).
+    own_roles: Option<BTreeSet<String>>,
     requests: BTreeMap<String, Request>,
     approved: BTreeSet<String>,
     /// Só o proprietário: as listas inteiras.
@@ -679,16 +864,13 @@ struct Raw {
     all_nicks: BTreeMap<String, String>,
     all_presence: BTreeMap<String, PersonPresence>,
     banned: BTreeMap<String, Ban>,
-    /// Os demais: de que cargos esta conta cuida, e, um a um, as pessoas dos cargos que ela tem ou
-    /// de que cuida (`None` enquanto a lista ainda não chegou ou foi recusada) e o nome e a cor só
-    /// dos cargos de que cuida.
-    own_managers: BTreeMap<String, ManagerPerms>,
+    /// Os demais: de que cargos esta conta cuida (`None` até a primeira resposta), e, um a um, as
+    /// pessoas dos cargos que ela tem ou de que cuida e o nome e a cor só dos cargos de que cuida.
+    own_managers: Option<BTreeMap<String, ManagerPerms>>,
     circle: BTreeMap<String, BTreeSet<String>>,
     managed_defs: BTreeMap<String, RoleDef>,
-    category_ids: BTreeSet<String>,
-    channel_ids: BTreeSet<String>,
-    categories: BTreeMap<String, Category>,
-    channels: BTreeMap<String, Channel>,
+    /// Os demais: categorias e canais, descobertos pelos índices que a conta consegue ler.
+    found: Found,
     /// Perfil de quem aparece nos canais: `Some(None)` é "perguntei e não tem".
     people: BTreeMap<String, Option<String>>,
     people_avatars: BTreeMap<String, String>,
@@ -703,15 +885,16 @@ struct Subs {
     /// `Some(true)` com as leituras de proprietário no ar, `Some(false)` com as de quem não é.
     mode: Option<bool>,
     mode_subs: Vec<ListenId>,
-    index: Vec<ListenId>,
-    categories: HashMap<String, ListenId>,
-    channels: HashMap<String, ListenId>,
     people: HashMap<String, Vec<ListenId>>,
     rooms: HashMap<String, Vec<ListenId>>,
     /// Pessoas de cada cargo que a conta tem ou de que cuida, e nome e cor dos cargos de que cuida.
     circle: HashMap<String, ListenId>,
     managed_defs: HashMap<String, ListenId>,
-    permissions: String,
+    /// Nível, cargos e carimbo com que a descoberta foi pedida: mudou, pede tudo de novo.
+    again: String,
+    /// A primeira descoberta fechou (cada pedido teve resposta). Dali em diante fica pronto, mesmo
+    /// enquanto um canal novo ainda está sendo buscado.
+    loaded: bool,
 }
 
 struct State {
@@ -752,17 +935,8 @@ impl Community {
             inner.hook(format!("community/roles/{uid}"), |raw, v| {
                 raw.level = Some(v.and_then(Level::parse).unwrap_or_default());
             }),
-            inner.hook("community/channelAccess".into(), |raw, v| {
-                raw.channel_access = v.map(levels).unwrap_or_default()
-            }),
-            inner.hook("community/categoryAccess".into(), |raw, v| {
-                raw.category_access = v.map(levels).unwrap_or_default()
-            }),
-            inner.hook("community/categoryRoles".into(), |raw, v| {
-                raw.category_roles = v.map(role_lists).unwrap_or_default()
-            }),
-            inner.hook("community/channelRoles".into(), |raw, v| {
-                raw.channel_roles = v.map(role_lists).unwrap_or_default()
+            inner.hook("community/accessRev".into(), |raw, v| {
+                raw.access_rev = Some(v.and_then(Json::as_f64).unwrap_or(0.0));
             }),
             inner.hook(format!("community/prefs/{uid}/status"), |raw, v| {
                 raw.own_status = Some(v.map(PersonStatus::parse).unwrap_or_default());
@@ -801,9 +975,7 @@ impl Drop for Community {
             .base
             .into_iter()
             .chain(subs.mode_subs)
-            .chain(subs.index)
-            .chain(subs.categories.into_values())
-            .chain(subs.channels.into_values())
+            .chain(state.raw.found.clear())
             .chain(subs.people.into_values().flatten())
             .chain(subs.rooms.into_values().flatten())
             .chain(subs.circle.into_values())
@@ -843,6 +1015,45 @@ impl Inner {
         }
     }
 
+    /// Mantém uma leitura por chave de `wanted`, guardando o que o servidor entrega e o que ele recusa
+    /// (`useServed` do site). Com `redo`, todas são pedidas de novo: o que tinha sido recusado pode
+    /// ter sido liberado, e o que era entregue pode ter sido fechado. O valor antigo fica até chegar a
+    /// resposta nova, para nada sumir por um instante.
+    fn serve<T: 'static>(
+        self: &Arc<Self>,
+        watch: &mut Watch<T>,
+        wanted: &BTreeSet<String>,
+        redo: bool,
+        path: impl Fn(&str) -> String,
+        field: fn(&mut Raw) -> &mut Watch<T>,
+        parse: fn(&Json) -> Option<T>,
+    ) {
+        let stale: Vec<String> = watch
+            .subs
+            .keys()
+            .filter(|key| redo || !wanted.contains(*key))
+            .cloned()
+            .collect();
+        for key in stale {
+            self.drop_all(watch.subs.remove(&key));
+        }
+        watch.served.retain(|key, _| wanted.contains(key));
+        for key in wanted {
+            if watch.subs.contains_key(key) {
+                continue;
+            }
+            let id = key.clone();
+            let listen = self.hook(path(key), move |raw, v| {
+                let answer = match v {
+                    Some(value) => Served::Value(parse(value)),
+                    None => Served::Denied,
+                };
+                field(raw).served.insert(id.clone(), answer);
+            });
+            watch.subs.insert(key.clone(), listen);
+        }
+    }
+
     /// Depois de cada mudança: ajusta o que precisa ser acompanhado e refaz o retrato.
     fn reconcile(self: &Arc<Self>, state: &mut State) {
         let State {
@@ -860,12 +1071,21 @@ impl Inner {
             self.drop_all(subs.people.drain().flat_map(|(_, ids)| ids));
             self.drop_all(subs.circle.drain().map(|(_, id)| id));
             self.drop_all(subs.managed_defs.drain().map(|(_, id)| id));
+            self.drop_all(raw.found.clear());
+            subs.again.clear();
+            raw.all_categories = None;
+            raw.all_channels = None;
+            raw.all_channel_access.clear();
+            raw.all_category_access.clear();
+            raw.all_channel_roles.clear();
+            raw.all_category_roles.clear();
+            raw.own_roles = None;
+            raw.own_managers = None;
             raw.all_managers.clear();
             raw.all_role_members.clear();
             raw.all_nicks.clear();
             raw.all_presence.clear();
             raw.banned.clear();
-            raw.own_managers.clear();
             raw.circle.clear();
             raw.managed_defs.clear();
             raw.people_nicks.clear();
@@ -990,6 +1210,30 @@ impl Inner {
                             })
                             .unwrap_or_default();
                     }),
+                    // Categorias e canais: as listas inteiras, que só o proprietário lê. Uma recusa
+                    // não vira "lista vazia" (o que já estava na tela fica).
+                    self.hook("community/categories".into(), |raw, v| {
+                        if let Some(all) = v {
+                            raw.all_categories = Some(collection(all, category));
+                        }
+                    }),
+                    self.hook("community/channels".into(), |raw, v| {
+                        if let Some(all) = v {
+                            raw.all_channels = Some(collection(all, channel));
+                        }
+                    }),
+                    self.hook("community/channelAccess".into(), |raw, v| {
+                        raw.all_channel_access = v.map(levels).unwrap_or_default()
+                    }),
+                    self.hook("community/categoryAccess".into(), |raw, v| {
+                        raw.all_category_access = v.map(levels).unwrap_or_default()
+                    }),
+                    self.hook("community/categoryRoles".into(), |raw, v| {
+                        raw.all_category_roles = v.map(role_lists).unwrap_or_default()
+                    }),
+                    self.hook("community/channelRoles".into(), |raw, v| {
+                        raw.all_channel_roles = v.map(role_lists).unwrap_or_default()
+                    }),
                 ]
             } else {
                 let me = uid.to_owned();
@@ -1018,10 +1262,10 @@ impl Inner {
                             .collect();
                     }),
                     self.hook(format!("community/memberRoles/{uid}"), |raw, v| {
-                        raw.own_roles = v.map(keys).unwrap_or_default()
+                        raw.own_roles = Some(v.map(keys).unwrap_or_default())
                     }),
                     self.hook(format!("community/managers/{uid}"), |raw, v| {
-                        raw.own_managers = v.map(manager_perms).unwrap_or_default()
+                        raw.own_managers = Some(v.map(manager_perms).unwrap_or_default())
                     }),
                 ]
             };
@@ -1029,9 +1273,12 @@ impl Inner {
 
         // Quem não é proprietário lê, um a um: a lista de pessoas dos cargos que tem ou de que cuida
         // (é a barra de pessoas) e o nome e a cor só dos cargos de que cuida. O resto o servidor recusa.
+        let own_roles = raw.own_roles.clone().unwrap_or_default();
+        let own_managers = raw.own_managers.clone().unwrap_or_default();
+        let managed: BTreeSet<String> = own_managers.keys().cloned().collect();
+        // Os cargos que a conta tem ou de que cuida (vazio para o proprietário, que lê tudo em lista).
+        let circle: BTreeSet<String> = own_roles.union(&managed).cloned().collect();
         if !owner {
-            let managed: BTreeSet<String> = raw.own_managers.keys().cloned().collect();
-            let circle: BTreeSet<String> = raw.own_roles.union(&managed).cloned().collect();
             let gone: Vec<String> = subs
                 .circle
                 .keys()
@@ -1109,19 +1356,19 @@ impl Inner {
                         .insert(role.clone());
                 }
             }
-            if raw.own_roles.is_empty() {
+            if own_roles.is_empty() {
                 known.remove(uid);
             } else {
-                known.insert(uid.to_owned(), raw.own_roles.clone());
+                known.insert(uid.to_owned(), own_roles.clone());
             }
             known
         };
         let managers = if owner {
             raw.all_managers.clone()
-        } else if raw.own_managers.is_empty() {
+        } else if own_managers.is_empty() {
             BTreeMap::new()
         } else {
-            BTreeMap::from([(uid.to_owned(), raw.own_managers.clone())])
+            BTreeMap::from([(uid.to_owned(), own_managers)])
         };
         let directory: BTreeSet<String> = if owner {
             raw.approved.clone()
@@ -1134,109 +1381,214 @@ impl Inner {
                 .collect()
         };
 
-        // O servidor só entrega as categorias e canais que a conta pode ver, e uma leitura recusada
-        // não é refeita sozinha: quando nível, cargos ou permissões mudam, pede tudo de novo.
-        let permissions = format!(
-            "{level:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-            member_roles.get(uid),
-            raw.channel_access,
-            raw.category_access,
-            raw.channel_roles,
-            raw.category_roles
+        // Categorias e canais. O proprietário recebe as listas inteiras; os demais descobrem o que
+        // existe pelos índices que conseguem ler: a lista aberta a todos, os índices dos cargos que têm
+        // (ou de que cuidam) e, de cada categoria que enxergam, a lista de canais dela. A categoria
+        // padrão e os canais do sistema não ficam em índice: a conta pergunta por eles direto.
+        let others = !owner
+            && raw.own_roles.is_some()
+            && raw.own_managers.is_some()
+            && raw.access_rev.is_some();
+        // O servidor não confere de novo uma leitura que já está no ar: quando o nível, os cargos ou
+        // o carimbo de permissões mudam, pede tudo de novo.
+        let again = format!("{level:?}|{own_roles:?}|{managed:?}|{:?}", raw.access_rev);
+        let redo = others && subs.again != again;
+        if others {
+            subs.again = again;
+        }
+        let none = BTreeSet::new();
+        let wanted = |keys: &BTreeSet<String>| if others { keys.clone() } else { none.clone() };
+        let found = &mut raw.found;
+        let open_keys = wanted(&BTreeSet::from([OPEN.to_owned()]));
+        self.serve(
+            &mut found.open,
+            &open_keys,
+            redo,
+            |_| "community/categoryIds".to_owned(),
+            |raw| &mut raw.found.open,
+            id_set,
         );
-        if subs.permissions != permissions {
-            subs.permissions = permissions;
-            self.drop_all(subs.categories.drain().map(|(_, id)| id));
-            self.drop_all(subs.channels.drain().map(|(_, id)| id));
-            // O que já estava na tela fica até a resposta nova chegar; o que for recusado sai sozinho.
-            if subs.index.is_empty() {
-                subs.index = vec![
-                    self.hook("community/categoryIds".into(), |raw, v| {
-                        raw.category_ids = v.map(keys).unwrap_or_default()
-                    }),
-                    self.hook("community/channelIds".into(), |raw, v| {
-                        raw.channel_ids = v.map(keys).unwrap_or_default()
-                    }),
-                ];
-            }
-        }
-        let gone: Vec<String> = subs
-            .categories
-            .keys()
-            .filter(|id| !raw.category_ids.contains(*id))
-            .cloned()
-            .collect();
-        for id in gone {
-            self.drop_all(subs.categories.remove(&id));
-            raw.categories.remove(&id);
-        }
-        for id in &raw.category_ids {
-            if subs.categories.contains_key(id) {
-                continue;
-            }
-            let key = id.clone();
-            let listen = self.hook(format!("community/categories/{id}"), move |raw, v| match v
-                .filter(|item| item.is_object())
-            {
-                Some(item) => drop(raw.categories.insert(
-                    key.clone(),
-                    Category {
-                        name: text(item, "name"),
-                        order: item["order"].as_f64().unwrap_or(0.0),
-                    },
-                )),
-                None => drop(raw.categories.remove(&key)),
-            });
-            subs.categories.insert(id.clone(), listen);
-        }
-        let gone: Vec<String> = subs
-            .channels
-            .keys()
-            .filter(|id| !raw.channel_ids.contains(*id))
-            .cloned()
-            .collect();
-        for id in gone {
-            self.drop_all(subs.channels.remove(&id));
-            raw.channels.remove(&id);
-        }
-        for id in &raw.channel_ids {
-            if subs.channels.contains_key(id) {
-                continue;
-            }
-            let key = id.clone();
-            let listen = self.hook(format!("community/channels/{id}"), move |raw, v| {
-                match v.filter(|item| item.is_object()) {
-                    Some(item) => drop(
-                        raw.channels.insert(
-                            key.clone(),
-                            Channel {
-                                name: text(item, "name"),
-                                description: text(item, "description"),
-                                category_id: item["categoryId"]
-                                    .as_str()
-                                    .unwrap_or(DEFAULT_CATEGORY)
-                                    .to_owned(),
-                                enabled: item["enabled"].as_bool().unwrap_or(false),
-                            },
-                        ),
-                    ),
-                    None => drop(raw.channels.remove(&key)),
+        let circle_keys = wanted(&circle);
+        self.serve(
+            &mut found.role_categories,
+            &circle_keys,
+            redo,
+            |id| format!("community/roleCategories/{id}"),
+            |raw| &mut raw.found.role_categories,
+            id_set,
+        );
+        self.serve(
+            &mut found.role_channels,
+            &circle_keys,
+            redo,
+            |id| format!("community/roleChannels/{id}"),
+            |raw| &mut raw.found.role_channels,
+            id_set,
+        );
+        let category_keys: BTreeSet<String> = if others {
+            let from_roles = circle_keys
+                .iter()
+                .filter_map(|role| found.role_categories.value(role))
+                .flatten();
+            found
+                .open
+                .value(OPEN)
+                .into_iter()
+                .flatten()
+                .chain(from_roles)
+                .cloned()
+                .chain([DEFAULT_CATEGORY.to_owned()])
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.serve(
+            &mut found.categories,
+            &category_keys,
+            redo,
+            |id| format!("community/categories/{id}"),
+            |raw| &mut raw.found.categories,
+            category,
+        );
+        // Só existe para a conta o que o servidor entregou. A categoria padrão não tem registro no
+        // banco: leitura permitida já quer dizer "enxerga".
+        let seen_categories: BTreeMap<String, Category> = category_keys
+            .iter()
+            .filter_map(|id| {
+                if id == DEFAULT_CATEGORY {
+                    return found
+                        .categories
+                        .allowed(id)
+                        .then(|| (id.clone(), default_category()));
                 }
-            });
-            subs.channels.insert(id.clone(), listen);
-        }
+                Some((id.clone(), found.categories.value(id)?.clone()))
+            })
+            .collect();
+        let seen_category_ids: BTreeSet<String> = seen_categories.keys().cloned().collect();
+        self.serve(
+            &mut found.category_channels,
+            &seen_category_ids,
+            redo,
+            |id| format!("community/categoryChannels/{id}"),
+            |raw| &mut raw.found.category_channels,
+            id_set,
+        );
+        let channel_keys: BTreeSet<String> = if others {
+            let from_categories = seen_category_ids
+                .iter()
+                .filter_map(|id| found.category_channels.value(id))
+                .flatten();
+            let from_roles = circle_keys
+                .iter()
+                .filter_map(|role| found.role_channels.value(role))
+                .flatten();
+            from_categories
+                .chain(from_roles)
+                .cloned()
+                .chain(SYSTEM_CHANNELS.iter().map(|(id, ..)| (*id).to_owned()))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.serve(
+            &mut found.channels,
+            &channel_keys,
+            redo,
+            |id| format!("community/channels/{id}"),
+            |raw| &mut raw.found.channels,
+            channel,
+        );
+        let seen_channels: BTreeMap<String, Channel> = channel_keys
+            .iter()
+            .filter_map(|id| {
+                if let Some(system) = system_channel(id) {
+                    return found.channels.allowed(id).then(|| (id.clone(), system));
+                }
+                Some((id.clone(), found.channels.value(id)?.clone()))
+            })
+            .collect();
+        let seen_channel_ids: BTreeSet<String> = seen_channels.keys().cloned().collect();
+        // Nível de cada lugar: só a equipe lê (é o que aparece nas configurações do canal).
+        let staff = others && level == Level::Admin;
+        self.serve(
+            &mut found.category_levels,
+            if staff { &seen_category_ids } else { &none },
+            redo,
+            |id| format!("community/categoryAccess/{id}"),
+            |raw| &mut raw.found.category_levels,
+            Level::parse,
+        );
+        self.serve(
+            &mut found.channel_levels,
+            if staff { &seen_channel_ids } else { &none },
+            redo,
+            |id| format!("community/channelAccess/{id}"),
+            |raw| &mut raw.found.channel_levels,
+            Level::parse,
+        );
+
+        // Pronto quando a primeira descoberta fechou: cada pedido teve resposta.
+        let settled = raw.profiles.is_some()
+            && if owner {
+                raw.all_categories.is_some() && raw.all_channels.is_some()
+            } else {
+                others
+                    && found.open.answered(&open_keys)
+                    && found.role_categories.answered(&circle_keys)
+                    && found.role_channels.answered(&circle_keys)
+                    && found.categories.answered(&category_keys)
+                    && found.category_channels.answered(&seen_category_ids)
+                    && found.channels.answered(&channel_keys)
+            };
+        subs.loaded |= settled;
+
+        let (categories, channels) = if owner {
+            let mut categories = raw.all_categories.clone().unwrap_or_default();
+            categories.insert(DEFAULT_CATEGORY.into(), default_category());
+            let mut channels = raw.all_channels.clone().unwrap_or_default();
+            for (id, ..) in SYSTEM_CHANNELS {
+                channels.extend(system_channel(id).map(|channel| (id.to_owned(), channel)));
+            }
+            (categories, channels)
+        } else {
+            (seen_categories, seen_channels)
+        };
+        let (category_access, channel_access) = if owner {
+            (
+                raw.all_category_access.clone(),
+                raw.all_channel_access.clone(),
+            )
+        } else {
+            (
+                levels_of(&seen_category_ids, &found.category_levels),
+                levels_of(&seen_channel_ids, &found.channel_levels),
+            )
+        };
+        // Quais cargos veem cada lugar: só o proprietário lê as listas. Os demais sabem, pelos índices
+        // dos próprios cargos, quais lugares são de cada um deles, e nada dos cargos que não têm.
+        let (category_roles, channel_roles) = if owner {
+            (
+                raw.all_category_roles.clone(),
+                raw.all_channel_roles.clone(),
+            )
+        } else {
+            (
+                places_of(&circle_keys, &found.role_categories),
+                places_of(&circle_keys, &found.role_channels),
+            )
+        };
 
         let mut next = Snapshot {
-            loaded: raw.profiles.is_some(),
+            loaded: subs.loaded,
             uid: uid.to_owned(),
             level,
             owner,
-            categories: raw.categories.clone(),
-            channels: raw.channels.clone(),
-            category_access: raw.category_access.clone(),
-            channel_access: raw.channel_access.clone(),
-            category_roles: raw.category_roles.clone(),
-            channel_roles: raw.channel_roles.clone(),
+            categories,
+            channels,
+            category_access,
+            channel_access,
+            category_roles,
+            channel_roles,
             profiles: raw.profiles.clone().unwrap_or_default(),
             avatars: raw.avatars.clone(),
             roles,
@@ -1256,24 +1608,6 @@ impl Inner {
             banned: raw.banned.clone(),
             own_status: raw.own_status,
         };
-        next.categories.insert(
-            DEFAULT_CATEGORY.into(),
-            Category {
-                name: "Lives".into(),
-                order: 0.0,
-            },
-        );
-        for (id, name, description) in SYSTEM_CHANNELS {
-            next.channels.insert(
-                id.into(),
-                Channel {
-                    name: name.into(),
-                    description: description.into(),
-                    category_id: DEFAULT_CATEGORY.into(),
-                    enabled: true,
-                },
-            );
-        }
 
         // Presença: só dos canais que a conta pode ver (os outros o servidor recusaria).
         let allowed: BTreeSet<String> = if next.loaded {
@@ -1541,5 +1875,120 @@ mod tests {
         assert!(!me.online && me.invisible && me.status.is_none());
         let order: Vec<&str> = people.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(order, ["caio", "bia", "ana", "dudu", "eu"]);
+    }
+
+    fn ids(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    /// Uma leitura recusada é resposta ("não existe para mim"): conta como respondida, mas nunca
+    /// como valor nem como lugar que a conta enxerga. Pedido sem resposta é outra coisa.
+    #[test]
+    fn a_refusal_is_an_answer_but_never_a_value() {
+        let mut watch: Watch<Level> = Watch::default();
+        let wanted = ids(&["a", "b", "c"]);
+        assert!(!watch.answered(&wanted));
+        watch
+            .served
+            .insert("a".into(), Served::Value(Some(Level::Admin)));
+        watch.served.insert("b".into(), Served::Value(None));
+        assert!(!watch.answered(&wanted));
+        watch.served.insert("c".into(), Served::Denied);
+        assert!(watch.answered(&wanted));
+
+        assert_eq!(watch.value("a"), Some(&Level::Admin));
+        assert!(watch.allowed("a"));
+        // Leitura permitida sem nada gravado: a conta enxerga o lugar, só não há valor.
+        assert!(watch.allowed("b") && watch.value("b").is_none());
+        assert!(!watch.allowed("c") && watch.value("c").is_none());
+        assert!(!watch.allowed("nunca-pedido") && watch.value("nunca-pedido").is_none());
+
+        assert!(watch.clear().is_empty());
+        assert!(!watch.answered(&wanted));
+        assert!(watch.answered(&BTreeSet::new()));
+    }
+
+    /// Os índices `roleCategories` e `roleChannels` chegam por cargo; a tela quer, de cada lugar, os
+    /// cargos da conta que o liberam.
+    #[test]
+    fn role_indexes_become_places_with_the_roles_that_open_them() {
+        let mut index: Watch<BTreeSet<String>> = Watch::default();
+        let mut put = |role: &str, served| index.served.insert(role.to_owned(), served);
+        put("amigos", Served::Value(Some(ids(&["lives", "catAmigos"]))));
+        put(
+            "trabalho",
+            Served::Value(Some(ids(&["catAmigos", "catTrabalho"]))),
+        );
+        put("vazio", Served::Value(None));
+        put("negado", Served::Denied);
+        // Resposta que sobrou de um cargo que a conta não tem mais: não entra.
+        put("alheio", Served::Value(Some(ids(&["catAlheia"]))));
+
+        let circle = ids(&["amigos", "trabalho", "vazio", "negado", "sem-resposta"]);
+        let places = places_of(&circle, &index);
+        assert_eq!(
+            places.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["catAmigos", "catTrabalho", "lives"]
+        );
+        assert_eq!(places["catAmigos"], ["amigos", "trabalho"]);
+        assert_eq!(places["catTrabalho"], ["trabalho"]);
+        assert_eq!(places["lives"], ["amigos"]);
+        assert!(places_of(&BTreeSet::new(), &index).is_empty());
+    }
+
+    /// O nível só vale para o lugar que a conta enxerga agora, e só quando o servidor o entregou.
+    #[test]
+    fn levels_only_count_for_places_the_account_sees() {
+        let mut served: Watch<Level> = Watch::default();
+        let mut put = |id: &str, value| served.served.insert(id.to_owned(), value);
+        put("visto", Served::Value(Some(Level::Admin)));
+        put("sem-nivel", Served::Value(None));
+        put("negado", Served::Denied);
+        put("deixou-de-ver", Served::Value(Some(Level::Admin)));
+
+        let levels = levels_of(
+            &ids(&["visto", "sem-nivel", "negado", "sem-resposta"]),
+            &served,
+        );
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels.get("visto"), Some(&Level::Admin));
+    }
+
+    /// Categoria e canal lidos item por item, e a lista inteira que só o proprietário lê.
+    #[test]
+    fn items_are_read_one_by_one() {
+        use serde_json::json;
+
+        assert!(category(&Json::Null).is_none());
+        assert!(category(&json!(true)).is_none());
+        let read = category(&json!({ "name": "Amigos", "order": 7 })).expect("categoria");
+        assert_eq!((read.name.as_str(), read.order), ("Amigos", 7.0));
+
+        assert!(channel(&Json::Null).is_none());
+        // Canal antigo, sem categoria gravada: fica na padrão.
+        let read = channel(&json!({ "name": "Resenha", "enabled": true })).expect("canal");
+        assert_eq!(read.category_id, DEFAULT_CATEGORY);
+        assert!(read.enabled && read.description.is_empty());
+        let read =
+            channel(&json!({ "name": "Reunião", "categoryId": "catTrabalho" })).expect("canal");
+        assert_eq!(read.category_id, "catTrabalho");
+        assert!(!read.enabled);
+
+        let all = collection(&json!({ "a": { "name": "A" }, "b": true }), category);
+        assert_eq!(all.keys().map(String::as_str).collect::<Vec<_>>(), ["a"]);
+        assert!(collection(&Json::Null, category).is_empty());
+
+        // Índice vazio ou apagado é resposta vazia, não falta de resposta.
+        assert_eq!(id_set(&Json::Null), Some(BTreeSet::new()));
+        assert_eq!(
+            id_set(&json!({ "catAberta": 12, "catOutra": true })),
+            Some(ids(&["catAberta", "catOutra"]))
+        );
+
+        // Os fixos não têm registro no banco: o app os monta quando a leitura direta é permitida.
+        assert_eq!(default_category().order, 0.0);
+        let geral = system_channel("geral").expect("canal do sistema");
+        assert!(geral.enabled && geral.category_id == DEFAULT_CATEGORY);
+        assert!(system_channel("chAmigos").is_none());
     }
 }

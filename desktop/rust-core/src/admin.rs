@@ -2,6 +2,12 @@
 //! formato e com as mesmas gravações juntas (tudo ou nada). Quem pode o quê é decidido pelas regras
 //! do banco (`scripts/build-rules.mjs`); a interface só esconde o que a conta não pode fazer.
 //!
+//! Categorias e canais têm índices só com ids, lidos só por quem enxerga o que eles listam (ver
+//! `community.rs`). Toda função daqui que cria, move, apaga ou muda os cargos de um lugar grava o
+//! índice junto, em duas gravações (`enter_then_leave`): primeiro o que entra, depois o que sai.
+//! Mudança que não mexe em índice nenhum (nível de um lugar, cargos da categoria padrão e dos canais
+//! do sistema) carimba `accessRev`, e os apps abertos conferem de novo o que podem ver.
+//!
 //! Todas bloqueiam até o servidor responder: chame fora da thread que desenha.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, json};
 
 use crate::Json;
-use crate::community::{DEFAULT_CATEGORY, Level, SYSTEM_CHANNELS};
+use crate::community::{Category, Channel, DEFAULT_CATEGORY, Level, SYSTEM_CHANNELS};
 use crate::group::ManagerPerms;
 use crate::rtdb::{Db, DbError, push_id};
 
@@ -54,6 +60,38 @@ fn slots(role_ids: &[String]) -> Json {
             .map(|(i, id)| (i.to_string(), json!(id)))
             .collect(),
     )
+}
+
+/// Carimbo de "alguma permissão mudou": a hora do servidor em `accessRev`. É só um número; não diz
+/// o que mudou nem onde.
+fn stamp(changes: &mut Map<String, Json>) {
+    changes.insert("accessRev".into(), json!({ ".sv": "timestamp" }));
+}
+
+/// A ordem de uma categoria como o banco guarda (número inteiro quando é inteiro).
+fn order_value(order: f64) -> Json {
+    if order.fract() == 0.0 && order.abs() < 9e15 {
+        json!(order as i64)
+    } else {
+        json!(order)
+    }
+}
+
+/// Os índices mudam em duas gravações: primeiro o que entra, depois o que sai. Cada pessoa acompanha
+/// um canal por um índice; se a saída chegasse antes da entrada, o canal sumiria por um instante e
+/// quem estivesse nele seria tirado da live (`enterThenLeave` no site).
+fn enter_then_leave(
+    db: &Db,
+    enter: Map<String, Json>,
+    leave: Map<String, Json>,
+) -> Result<(), DbError> {
+    if !enter.is_empty() {
+        db.update("community", Json::Object(enter))?;
+    }
+    if !leave.is_empty() {
+        db.update("community", Json::Object(leave))?;
+    }
+    Ok(())
 }
 
 /// Dá ou tira um cargo: `memberRoles` (o que as regras consultam) e `roleMembers` (o contrário)
@@ -177,29 +215,43 @@ pub fn update_role(db: &Db, id: &str, name: &str, color: &str) -> Result<(), DbE
     )
 }
 
-/// Excluir um cargo também o tira das pessoas e das categorias e canais, numa gravação só. O convite
-/// do cargo, a fila de pedidos, os bloqueados e quem cuidava dele saem junto (`managers` é a lista de
-/// quem cuida do quê, como o proprietário lê).
-pub fn delete_role(
-    db: &Db,
-    id: &str,
-    member_roles: &BTreeMap<String, BTreeSet<String>>,
-    category_roles: &BTreeMap<String, Vec<String>>,
-    channel_roles: &BTreeMap<String, Vec<String>>,
-    managers: &BTreeMap<String, BTreeMap<String, ManagerPerms>>,
-) -> Result<(), DbError> {
+/// O que o proprietário lê da comunidade e que excluir um cargo precisa saber: quem tem e quem cuida
+/// de cada cargo, os cargos de cada lugar e, para devolver aos índices abertos o que era só desse
+/// cargo, as categorias (a ordem) e os canais (a categoria de cada um).
+#[derive(Clone, Copy)]
+pub struct RoleUse<'a> {
+    pub member_roles: &'a BTreeMap<String, BTreeSet<String>>,
+    pub category_roles: &'a BTreeMap<String, Vec<String>>,
+    pub channel_roles: &'a BTreeMap<String, Vec<String>>,
+    pub managers: &'a BTreeMap<String, BTreeMap<String, ManagerPerms>>,
+    pub categories: &'a BTreeMap<String, Category>,
+    pub channels: &'a BTreeMap<String, Channel>,
+}
+
+/// Excluir um cargo também o tira das pessoas e das categorias e canais. O convite do cargo, a fila
+/// de pedidos, os bloqueados, os índices dele e quem cuidava dele saem junto. O que era só desse
+/// cargo volta a ficar aberto, e por isso entra nos índices abertos antes de o cargo sair.
+pub fn delete_role(db: &Db, id: &str, known: &RoleUse) -> Result<(), DbError> {
+    let RoleUse {
+        member_roles,
+        category_roles,
+        channel_roles,
+        managers,
+        categories,
+        channels,
+    } = *known;
+    let mut enter = Map::new();
     let mut changes = Map::new();
-    for path in ["roleDefs", "roleMembers", "roleInvites"] {
+    for path in [
+        "roleDefs",
+        "roleMembers",
+        "roleRequests",
+        "roleBans",
+        "roleInvites",
+        "roleCategories",
+        "roleChannels",
+    ] {
         changes.insert(format!("{path}/{id}"), Json::Null);
-    }
-    // A fila de pedidos e os bloqueados só aceitam gravação pessoa por pessoa (as regras não têm
-    // permissão no nível do cargo: apagar `roleRequests/{id}` inteiro é recusado até para o
-    // proprietário), então cada entrada sai pelo próprio caminho.
-    for path in ["roleRequests", "roleBans"] {
-        let entries = db.get(&format!("community/{path}/{id}"))?;
-        for uid in entries.as_object().into_iter().flat_map(|map| map.keys()) {
-            changes.insert(format!("{path}/{id}/{uid}"), Json::Null);
-        }
     }
     let invite = db
         .get(&format!("community/roleInvites/{id}"))
@@ -219,21 +271,41 @@ pub fn delete_role(
             changes.insert(format!("memberRoles/{uid}/{id}"), Json::Null);
         }
     }
-    for (key, lists) in [
-        ("categoryRoles", category_roles),
-        ("channelRoles", channel_roles),
-    ] {
-        for (target, list) in lists {
-            if list.iter().any(|role| role == id) {
-                let rest: Vec<String> = list.iter().filter(|role| *role != id).cloned().collect();
-                changes.insert(format!("{key}/{target}"), slots(&rest));
-            }
+    let without = |list: &[String]| -> Vec<String> {
+        list.iter().filter(|role| *role != id).cloned().collect()
+    };
+    for (target, list) in category_roles {
+        if !list.iter().any(|role| role == id) {
+            continue;
+        }
+        let rest = without(list);
+        enter.insert(format!("categoryRoles/{target}"), slots(&rest));
+        if target == DEFAULT_CATEGORY {
+            stamp(&mut enter);
+        } else if let Some(category) = categories.get(target).filter(|_| rest.is_empty()) {
+            enter.insert(format!("categoryIds/{target}"), order_value(category.order));
         }
     }
-    db.update("community", Json::Object(changes))
+    for (target, list) in channel_roles {
+        if !list.iter().any(|role| role == id) {
+            continue;
+        }
+        let rest = without(list);
+        enter.insert(format!("channelRoles/{target}"), slots(&rest));
+        if is_system_channel(target) {
+            stamp(&mut enter);
+        } else if let Some(channel) = channels.get(target).filter(|_| rest.is_empty()) {
+            enter.insert(
+                format!("categoryChannels/{}/{target}", channel.category_id),
+                json!(true),
+            );
+        }
+    }
+    enter_then_leave(db, enter, changes)
 }
 
-/// Nível mínimo de uma categoria ou canal (`categoryAccess`/`channelAccess`).
+/// Nível mínimo de uma categoria ou canal (`categoryAccess`/`channelAccess`). O nível não mexe em
+/// índice nenhum: quem perde ou ganha o acesso só fica sabendo pelo carimbo.
 pub fn set_access(db: &Db, category: bool, id: &str, level: Level) -> Result<(), DbError> {
     let value = match level {
         Level::Owner => "owner",
@@ -245,17 +317,71 @@ pub fn set_access(db: &Db, category: bool, id: &str, level: Level) -> Result<(),
     } else {
         "channelAccess"
     };
-    db.set(&format!("community/{node}/{id}"), json!(value))
+    let mut changes = Map::new();
+    changes.insert(format!("{node}/{id}"), json!(value));
+    stamp(&mut changes);
+    db.update("community", Json::Object(changes))
 }
 
-/// Cargos que veem uma categoria ou canal (no máximo 5; vazio = todos que passam pelo nível).
-pub fn set_roles(db: &Db, category: bool, id: &str, role_ids: &[String]) -> Result<(), DbError> {
-    let node = if category {
-        "categoryRoles"
+/// Cargos que veem uma categoria (só o proprietário grava; no máximo 5; vazio = todos que passam
+/// pelo nível). `previous`: os cargos de antes; `order`: a ordem da categoria, para ela voltar à lista
+/// aberta quando ficar sem cargo. O índice acompanha: com cargo, a categoria fica só no índice de
+/// cada cargo; sem cargo, na lista aberta a todos.
+pub fn set_category_roles(
+    db: &Db,
+    id: &str,
+    role_ids: &[String],
+    previous: &[String],
+    order: f64,
+) -> Result<(), DbError> {
+    let next: Vec<String> = role_ids.iter().take(ROLE_SLOTS).cloned().collect();
+    let mut enter = Map::new();
+    let mut leave = Map::new();
+    enter.insert(format!("categoryRoles/{id}"), slots(&next));
+    for role in &next {
+        enter.insert(format!("roleCategories/{role}/{id}"), json!(true));
+    }
+    for role in previous.iter().filter(|role| !next.contains(role)) {
+        leave.insert(format!("roleCategories/{role}/{id}"), Json::Null);
+    }
+    // A categoria padrão não fica na lista aberta: o app pergunta por ela direto, então avisa pelo carimbo.
+    if id == DEFAULT_CATEGORY {
+        stamp(&mut enter);
+    } else if next.is_empty() {
+        enter.insert(format!("categoryIds/{id}"), order_value(order));
     } else {
-        "channelRoles"
-    };
-    db.set(&format!("community/{node}/{id}"), slots(role_ids))
+        leave.insert(format!("categoryIds/{id}"), Json::Null);
+    }
+    enter_then_leave(db, enter, leave)
+}
+
+/// Cargos próprios de um canal (só o proprietário grava). `category`: a categoria dele, de cujo índice
+/// ele sai ao ganhar um cargo (e para o qual volta ao ficar sem nenhum).
+pub fn set_channel_roles(
+    db: &Db,
+    id: &str,
+    role_ids: &[String],
+    previous: &[String],
+    category: &str,
+) -> Result<(), DbError> {
+    let next: Vec<String> = role_ids.iter().take(ROLE_SLOTS).cloned().collect();
+    let mut enter = Map::new();
+    let mut leave = Map::new();
+    enter.insert(format!("channelRoles/{id}"), slots(&next));
+    for role in &next {
+        enter.insert(format!("roleChannels/{role}/{id}"), json!(true));
+    }
+    for role in previous.iter().filter(|role| !next.contains(role)) {
+        leave.insert(format!("roleChannels/{role}/{id}"), Json::Null);
+    }
+    if is_system_channel(id) {
+        stamp(&mut enter);
+    } else if next.is_empty() {
+        enter.insert(format!("categoryChannels/{category}/{id}"), json!(true));
+    } else {
+        leave.insert(format!("categoryChannels/{category}/{id}"), Json::Null);
+    }
+    enter_then_leave(db, enter, leave)
 }
 
 pub fn create_channel(
@@ -282,20 +408,15 @@ pub fn create_channel(
                 "visibility": "public",
                 "enabled": true,
             },
-            format!("channelIds/{id}"): true,
+            // Canal novo não tem cargo próprio: entra no índice da categoria dele.
+            format!("categoryChannels/{category}/{id}"): true,
         }),
     )?;
     Ok(id)
 }
 
-/// Nome, descrição e categoria de um canal (os padrão não mudam).
-pub fn edit_channel(
-    db: &Db,
-    id: &str,
-    name: &str,
-    description: &str,
-    category: &str,
-) -> Result<(), DbError> {
+/// Nome e descrição de um canal (os padrão não mudam). A categoria muda em `move_channel`.
+pub fn edit_channel(db: &Db, id: &str, name: &str, description: &str) -> Result<(), DbError> {
     if is_system_channel(id) {
         return Err(invalid("Canais padrão não podem ser editados"));
     }
@@ -305,18 +426,61 @@ pub fn edit_channel(
     let description: String = description.trim().chars().take(160).collect();
     db.update(
         &format!("community/channels/{id}"),
-        json!({ "name": name.trim(), "description": description, "categoryId": category }),
+        json!({ "name": name.trim(), "description": description }),
     )
 }
 
-pub fn delete_channel(db: &Db, id: &str) -> Result<(), DbError> {
+/// Leva o canal para outra categoria. `own_roles`: o canal tem cargo próprio (fica no índice do
+/// cargo, não no da categoria, e por isso só o campo muda).
+pub fn move_channel(
+    db: &Db,
+    id: &str,
+    from: &str,
+    to: &str,
+    own_roles: bool,
+) -> Result<(), DbError> {
+    if is_system_channel(id) {
+        return Err(invalid("Canais padrão não podem ser editados"));
+    }
+    if from == to {
+        return Ok(());
+    }
+    let field = format!("channels/{id}/categoryId");
+    if own_roles {
+        return db.update("community", json!({ field: to }));
+    }
+    let entered = db.update(
+        "community",
+        json!({ field.clone(): to, format!("categoryChannels/{to}/{id}"): true }),
+    );
+    match entered {
+        Ok(()) => {}
+        // Índice fora do lugar (o app do proprietário, no site, acerta sozinho): muda só o canal.
+        Err(DbError::Denied) => return db.update("community", json!({ field: to })),
+        Err(other) => return Err(other),
+    }
+    let _ = db.remove(&format!("community/categoryChannels/{from}/{id}"));
+    Ok(())
+}
+
+/// `category` e `role_ids`: onde o canal está nos índices (a categoria dele e os cargos próprios, até
+/// onde esta conta sabe).
+pub fn delete_channel(
+    db: &Db,
+    id: &str,
+    category: &str,
+    role_ids: &[String],
+) -> Result<(), DbError> {
     if is_system_channel(id) {
         return Err(invalid("Canais padrão não podem ser excluídos"));
     }
-    db.update(
-        "community",
-        json!({ format!("channels/{id}"): null, format!("channelIds/{id}"): null }),
-    )?;
+    let mut changes = Map::new();
+    changes.insert(format!("channels/{id}"), Json::Null);
+    changes.insert(format!("categoryChannels/{category}/{id}"), Json::Null);
+    for role in role_ids {
+        changes.insert(format!("roleChannels/{role}/{id}"), Json::Null);
+    }
+    db.update("community", Json::Object(changes))?;
     let _ = db.remove(&format!("community/channelAccess/{id}"));
     let _ = db.remove(&format!("community/channelRoles/{id}"));
     // A sala do canal (presença, lives, sinalização) não tem mais dono: sem isso as sessões ficam presas.
@@ -343,9 +507,14 @@ pub fn create_category(
         format!("categories/{id}"),
         json!({ "name": name.trim(), "createdAt": order, "createdBy": uid, "order": order }),
     );
-    changes.insert(format!("categoryIds/{id}"), json!(order));
-    if !roles.is_empty() {
+    // Com cargo, a categoria entra só no índice do cargo; sem cargo, na lista aberta a todos.
+    if roles.is_empty() {
+        changes.insert(format!("categoryIds/{id}"), json!(order));
+    } else {
         changes.insert(format!("categoryRoles/{id}"), slots(roles));
+        for role in roles.iter().take(ROLE_SLOTS) {
+            changes.insert(format!("roleCategories/{role}/{id}"), json!(true));
+        }
     }
     db.update("community", Json::Object(changes))?;
     Ok(id)
@@ -364,14 +533,19 @@ pub fn rename_category(db: &Db, id: &str, name: &str) -> Result<(), DbError> {
     )
 }
 
-pub fn delete_category(db: &Db, id: &str) -> Result<(), DbError> {
+/// `role_ids`: os cargos em cujo índice a categoria está, até onde esta conta sabe.
+pub fn delete_category(db: &Db, id: &str, role_ids: &[String]) -> Result<(), DbError> {
     if id == DEFAULT_CATEGORY {
         return Err(invalid("Categoria padrão não pode ser excluída"));
     }
-    db.update(
-        "community",
-        json!({ format!("categories/{id}"): null, format!("categoryIds/{id}"): null }),
-    )?;
+    let mut changes = Map::new();
+    changes.insert(format!("categories/{id}"), Json::Null);
+    changes.insert(format!("categoryIds/{id}"), Json::Null);
+    changes.insert(format!("categoryChannels/{id}"), Json::Null);
+    for role in role_ids {
+        changes.insert(format!("roleCategories/{role}/{id}"), Json::Null);
+    }
+    db.update("community", Json::Object(changes))?;
     let _ = db.remove(&format!("community/categoryAccess/{id}"));
     let _ = db.remove(&format!("community/categoryRoles/{id}"));
     Ok(())

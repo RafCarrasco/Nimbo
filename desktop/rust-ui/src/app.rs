@@ -1709,7 +1709,7 @@ impl Nimbo {
                         &format!("{name} some para todos. Quem estiver nele será desconectado."),
                         "Excluir",
                         true,
-                        Then::Run(Op::DeleteChannel { id: id.clone() }),
+                        Then::Run(Op::delete_channel(data, id)),
                     );
                     items.push((
                         Item::Action(Entry::new("Excluir canal", Icon::Trash2).danger()),
@@ -1754,7 +1754,7 @@ impl Nimbo {
                         name,
                         "Excluir",
                         true,
-                        Then::Run(Op::DeleteCategory { id: id.clone() }),
+                        Then::Run(Op::delete_category(data, id)),
                     );
                     items.push((
                         Item::Action(entry),
