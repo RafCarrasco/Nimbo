@@ -273,6 +273,27 @@
           "updatedAt": {
             ".validate": "newData.isNumber()"
           },
+          "accent": {
+            ".validate": "(newData.isString() && newData.val().matches(/^#[0-9a-f]{6}$/))"
+          },
+          "about": {
+            ".validate": "(newData.isString() && newData.val().length >= 1 && newData.val().length <= 190)"
+          },
+          "custom": {
+            ".validate": "(newData.child('text').exists() || newData.child('emoji').exists())",
+            "text": {
+              ".validate": "(newData.isString() && newData.val().length >= 1 && newData.val().length <= 60)"
+            },
+            "emoji": {
+              ".validate": "(newData.isString() && newData.val().length >= 1 && newData.val().length <= 16)"
+            },
+            "until": {
+              ".validate": "newData.isNumber()"
+            },
+            "$other": {
+              ".validate": false
+            }
+          },
           "$other": {
             ".validate": false
           }

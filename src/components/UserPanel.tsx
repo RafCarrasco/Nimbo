@@ -14,7 +14,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { useCallback, useRef, useState } from 'react';
-import { STATUS_LABEL, type Status } from '../community';
+import { STATUS_LABEL, type CustomStatus, type Status } from '../community';
 import type { StreamKind } from '../live/capture';
 import { APP_VERSION, SITE_VERSION } from '../lib/version';
 
@@ -34,9 +34,13 @@ export function UserPanel({
   busy,
   nickname,
   photo,
+  accent,
+  custom,
   roleLabel,
   status,
   onStatus,
+  onCustom,
+  onClearCustom,
   onLeave,
   onToggle,
   onStreamSettings,
@@ -52,10 +56,15 @@ export function UserPanel({
   busy: '' | 'joining' | 'starting';
   nickname: string;
   photo?: string;
+  // Cor do topo do cartão e status personalizado em vigor (frase e emoji).
+  accent?: string;
+  custom?: CustomStatus;
   roleLabel: string;
   // Status escolhido pela conta (null enquanto carrega).
   status: Status | null;
   onStatus: (status: Status) => void;
+  onCustom: () => void;
+  onClearCustom: () => void;
   onLeave: () => void;
   onToggle: (kind: StreamKind) => void;
   onStreamSettings: () => void;
@@ -149,9 +158,13 @@ export function UserPanel({
           anchor={opener}
           nickname={nickname}
           photo={photo}
+          accent={accent}
+          custom={custom}
           roleLabel={roleLabel}
           status={status}
           onStatus={onStatus}
+          onCustom={onCustom}
+          onClearCustom={onClearCustom}
           onProfile={onProfile}
           onSignOut={onSignOut}
           onClose={closeCard}
@@ -172,7 +185,13 @@ export function UserPanel({
           </span>
           <span className="account-text">
             <strong>{nickname}</strong>
-            <small>{status ? STATUS_LABEL[status] : roleLabel}</small>
+            <small>
+              {custom
+                ? [custom.emoji, custom.text].filter(Boolean).join(' ')
+                : status
+                  ? STATUS_LABEL[status]
+                  : roleLabel}
+            </small>
           </span>
         </button>
         <button className="icon-button" title="Editar perfil" aria-label="Editar perfil" onClick={onProfile}>

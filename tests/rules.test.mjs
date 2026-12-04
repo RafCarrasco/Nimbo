@@ -216,6 +216,36 @@ describe('perfis', () => {
     await assertFails(set(ref(member(), 'community/profiles/admin'), p('Rafa')));
     await assertFails(set(ref(pending(), 'community/profiles/pending'), p('Rafa')));
   });
+  test('cor, sobre mim e status personalizado: opcionais, com limites, só no próprio perfil', async () => {
+    const p = (extra = {}) => ({ displayName: 'Rafa', createdAt: 1, updatedAt: 2, ...extra });
+    const mine = 'community/profiles/member';
+    await assertSucceeds(set(ref(member(), mine), p({ accent: '#3aa0ff', about: 'Jogo de noite.' })));
+    await assertFails(set(ref(member(), mine), p({ accent: 'red' })));
+    await assertFails(set(ref(member(), mine), p({ accent: '#3AA0FF' })));
+    await assertFails(set(ref(member(), mine), p({ accent: 'url(x)' })));
+    await assertFails(set(ref(member(), mine), p({ about: '' })));
+    await assertFails(set(ref(member(), mine), p({ about: 'x'.repeat(191) })));
+    await assertFails(set(ref(member(), mine), p({ about: 5 })));
+    // Status: frase, emoji ou os dois; o prazo é um número.
+    await assertSucceeds(set(ref(member(), mine + '/custom'), { text: 'no trabalho', emoji: '💼', until: 99 }));
+    await assertSucceeds(set(ref(member(), mine + '/custom'), { emoji: '🎮' }));
+    await assertSucceeds(set(ref(member(), mine + '/custom'), { text: 'já volto' }));
+    await assertFails(set(ref(member(), mine + '/custom'), { until: 99 }));
+    await assertFails(set(ref(member(), mine + '/custom'), { text: 'x'.repeat(61) }));
+    await assertFails(set(ref(member(), mine + '/custom'), { text: 'oi', emoji: 'x'.repeat(17) }));
+    await assertFails(set(ref(member(), mine + '/custom'), { text: 'oi', until: 'amanhã' }));
+    await assertFails(set(ref(member(), mine + '/custom'), { text: 'oi', link: 'http://x' }));
+    await assertFails(set(ref(member(), mine + '/custom'), 'oi'));
+    // Limpar o status não apaga o perfil; os outros leem, ninguém mais grava.
+    await assertSucceeds(remove(ref(member(), mine + '/custom')));
+    await assertSucceeds(get(ref(admin(), mine)));
+    await assertFails(set(ref(admin(), mine + '/custom'), { text: 'invadido' }));
+    await assertFails(set(ref(admin(), mine + '/about'), 'invadido'));
+    await assertFails(set(ref(owner(), mine + '/accent'), '#000000'));
+    await assertFails(set(ref(pending(), 'community/profiles/pending/custom'), { text: 'oi' }));
+    // Só o status, sem perfil: recusado (o perfil exige nome e datas).
+    await assertFails(set(ref(admin(), 'community/profiles/admin/custom'), { text: 'oi' }));
+  });
 });
 
 describe('servidor de retransmissão', () => {

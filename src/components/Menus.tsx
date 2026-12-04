@@ -1,4 +1,4 @@
-import { Ban, Eye, FolderPlus, Pencil, Shield, Tag, Trash2, UserMinus, UserPen, UserX } from 'lucide-react';
+import { Ban, Eye, FolderPlus, Pencil, Shield, Tag, Trash2, UserMinus, UserPen, UserRound, UserX } from 'lucide-react';
 import { Avatar } from './Avatar';
 import {
   assignRole,
@@ -32,6 +32,8 @@ export type MenuActions = {
   // Gerente de um cargo: tirar a pessoa do cargo, ou tirar e impedir a volta.
   kick: (memberId: string, roleId: string) => void;
   block: (memberId: string, roleId: string) => void;
+  // Abre o cartão de perfil da pessoa onde o menu estava.
+  profile?: (memberId: string) => void;
   toast: { success: (text: string) => void; error: (e: unknown) => void };
 };
 
@@ -127,6 +129,9 @@ function memberItems(
       ),
     },
   ];
+  const profile = act.profile;
+  if (name && profile)
+    items.push({ label: 'Ver perfil', icon: <UserRound size={15} />, onSelect: () => profile(memberId) });
   if (live && channelId && !self)
     items.push({ label: 'Assistir live', icon: <Eye size={15} />, onSelect: () => act.watch(channelId, memberId) });
 
