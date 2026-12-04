@@ -18,7 +18,10 @@ import {
   saveProfile,
   setMemberRole,
   setNick,
+  setStatus,
   startPresence,
+  watchStatus,
+  type Status,
 } from './community';
 import { useAuth } from './hooks/useAuth';
 import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
@@ -78,14 +81,22 @@ function Community({ uid, email }: { uid: string; email: string }) {
   const role = community.roles[uid] || 'member';
   const staff = isStaff(role);
   const nickname = community.profiles[uid]?.displayName || '';
-  // Online enquanto o Nimbo estiver aberto nesta conta (é o que a barra de pessoas mostra).
-  // Ao sair da conta a marca é apagada antes do logout: depois dele o banco já recusa a gravação.
+  // Status escolhido pela pessoa. Começa sem valor: até ele chegar ninguém é marcado online, para quem
+  // está invisível não aparecer por um instante ao abrir o Nimbo.
+  const [status, setOwnStatus] = useState<Status | null>(null);
+  useEffect(() => watchStatus(uid, setOwnStatus), [uid]);
+  // Online enquanto o Nimbo estiver aberto nesta conta (é o que a barra de pessoas mostra), menos para
+  // quem está invisível: aí nenhuma marca é gravada. Trocar entre online, ausente e não perturbe não
+  // mexe na marca. Ao sair da conta ela é apagada antes do logout: depois dele o banco recusa a gravação.
+  const shown = status !== null && status !== 'invisible';
   const stopPresence = useRef(() => {});
   useEffect(() => {
+    if (!shown) return;
     const stop = startPresence(uid);
     stopPresence.current = stop;
     return stop;
-  }, [uid]);
+  }, [uid, shown]);
+  const chooseStatus = (next: Status) => void setStatus(uid, next).catch((e) => toast.error(e));
   // Quem já é membro e abre o convite de outro grupo: o pedido vai para a fila daquele grupo.
   const inviteSent = useRef(false);
   useEffect(() => {
@@ -111,7 +122,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
     onKicked: (message) => toast.error(message),
   });
   const { snapshot } = live;
-  useRoomSounds(snapshot);
+  useRoomSounds(snapshot, status === 'dnd');
   const room = snapshot.room;
 
   // Lives abertas no palco, por chave "uid:screen" / "uid:camera".
@@ -251,19 +262,32 @@ function Community({ uid, email }: { uid: string; email: string }) {
       .filter((id) => data.profiles[id])
       .map((id) => {
         const role = Object.keys(data.memberRoles[id] || {}).find((r) => data.roleDefs[r]);
+        const self = id === uid;
+        // A própria conta se vê como os outros a veem: invisível aparece entre os offline.
+        const hidden = self && status === 'invisible';
         return {
           id,
           name: data.profiles[id].displayName,
           photo: data.avatars[id],
-          // Quem está num canal está online, mesmo que a marca de presença ainda não tenha chegado.
-          online: id === uid || Boolean(data.presenceOf[id]?.online) || Boolean(where[id]),
+          // Quem está num canal está online, mesmo que a marca de presença ainda não tenha chegado
+          // (e mesmo invisível: quem enxerga o canal vê a pessoa nele).
+          online: (self && !hidden) || Boolean(data.presenceOf[id]?.online) || Boolean(where[id]),
+          // A marca de ausente / não perturbe só vale com o Nimbo aberto (ela continua gravada depois).
+          status: self
+            ? status === 'idle' || status === 'dnd'
+              ? status
+              : undefined
+            : data.presenceOf[id]?.online
+              ? data.presenceOf[id]?.status
+              : undefined,
+          invisible: hidden,
           seen: data.presenceOf[id]?.seen || 0,
           channel: where[id]?.channel,
           live: where[id]?.live,
           color: role ? data.roleDefs[role].color : undefined,
         };
       });
-  }, [data, presence, uid]);
+  }, [data, presence, uid, status]);
   const nameOf = useCallback(
     (id: string) => data.profiles[id]?.displayName || 'Participante',
     [data.profiles],
@@ -455,6 +479,8 @@ function Community({ uid, email }: { uid: string; email: string }) {
             nickname={nickname}
             photo={data.avatars[uid]}
             roleLabel={roleLabel[role]}
+            status={status}
+            onStatus={chooseStatus}
             onLeave={() => void live.leave()}
             onToggle={(kind) => void toggleBroadcast(kind)}
             onStreamSettings={() => setShowStreamSettings(true)}

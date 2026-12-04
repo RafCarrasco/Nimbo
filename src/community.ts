@@ -508,19 +508,51 @@ export const setManager = (uid: string, roleId: string, perms: ManagerPerms | nu
 };
 
 /** Presença de uma pessoa: está com o Nimbo aberto agora, e quando esteve por último. */
-export type Presence = { online: boolean; seen: number };
-type PresenceNode = { sessions?: Record<string, true>; seen?: number } | null;
+export type Presence = { online: boolean; seen: number; status?: 'idle' | 'dnd' };
+type PresenceNode = { sessions?: Record<string, true>; seen?: number; status?: unknown } | null;
 export const toPresence = (node: PresenceNode): Presence => ({
   online: Boolean(node?.sessions && Object.keys(node.sessions).length),
   seen: Number(node?.seen) || 0,
+  status: node?.status === 'idle' || node?.status === 'dnd' ? node.status : undefined,
 });
+
+/**
+ * Status que a pessoa escolhe para si. "Ausente" e "não perturbe" são públicos (uma marca na presença).
+ * "Invisível" fica só em `prefs`, que só a própria conta lê: quem escolhe não marca presença nenhuma, e
+ * para os outros é igual a estar com o Nimbo fechado.
+ */
+export type Status = 'online' | 'idle' | 'dnd' | 'invisible';
+export const STATUS_LABEL: Record<Status, string> = {
+  online: 'Online',
+  idle: 'Ausente',
+  dnd: 'Não perturbe',
+  invisible: 'Invisível',
+};
+export const watchStatus = (uid: string, cb: (status: Status) => void) =>
+  onValue(
+    ref(db, `community/prefs/${uid}/status`),
+    (s) => {
+      const v = s.val();
+      cb(v === 'idle' || v === 'dnd' || v === 'invisible' ? v : 'online');
+    },
+    () => cb('online'),
+  );
+/**
+ * Grava a escolha e a marca pública de uma vez. Ficar invisível não mexe na marca pública: ela fica como
+ * estava, igual a quando a pessoa fecha o Nimbo (apagá-la junto com a sessão denunciaria a troca).
+ */
+export const setStatus = (uid: string, status: Status) =>
+  update(ref(db, 'community'), {
+    [`prefs/${uid}/status`]: status === 'online' ? null : status,
+    ...(status === 'invisible' ? {} : { [`presence/${uid}/status`]: status === 'online' ? null : status }),
+  });
 export const watchPresenceList = (cb: (v: Record<string, Presence>) => void) =>
   onValue(
     ref(db, 'community/presence'),
     (s) => cb(Object.fromEntries(Object.entries((s.val() || {}) as Record<string, PresenceNode>).map(([id, v]) => [id, toPresence(v)]))),
     () => cb({}),
   );
-/** Marca esta sessão como online enquanto a conexão durar. Devolve como parar (ao sair da conta). */
+/** Marca esta sessão como online enquanto a conexão durar. Devolve como parar (sair da conta, ficar invisível). */
 export function startPresence(uid: string) {
   const sid = Math.random().toString(36).slice(2, 12);
   const session = ref(db, `community/presence/${uid}/sessions/${sid}`);
@@ -532,7 +564,7 @@ export function startPresence(uid: string) {
     // Primeiro o que acontece ao cair; só depois a marca de online (ordem recomendada pelo Firebase).
     void onDisconnect(session)
       .remove()
-      .then(() => onDisconnect(seen).set(serverTimestamp()))
+      .then(() => (stopped ? undefined : onDisconnect(seen).set(serverTimestamp())))
       .then(() => (stopped ? undefined : set(session, true)))
       .then(() => (stopped ? undefined : set(seen, serverTimestamp())))
       .catch(() => {});
@@ -541,6 +573,10 @@ export function startPresence(uid: string) {
     if (stopped) return;
     stopped = true;
     off();
+    // Desfaz o que estava combinado para a queda da conexão: sem isto, quem ficou invisível teria o
+    // "visto há…" regravado na hora em que fechasse o Nimbo, mostrando que esteve por aqui.
+    void onDisconnect(seen).cancel().catch(() => {});
+    void onDisconnect(session).cancel().catch(() => {});
     void remove(session).catch(() => {});
     void set(seen, serverTimestamp()).catch(() => {});
   };
