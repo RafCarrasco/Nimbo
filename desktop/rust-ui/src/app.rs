@@ -3,8 +3,10 @@
 //! O app entra com uma conta, espera a aprovação e mostra a comunidade ao vivo. Dentro de um canal,
 //! assiste às lives nativas (as do motor do app) pelo player e transmite uma janela pelo motor
 //! (`live.rs`). A equipe edita canais e categorias (`settings.rs`) e o proprietário cuida de cargos,
-//! membros e solicitações (`admin.rs`, menus do botão direito em `menu.rs`). O que ainda falta está
-//! em `docs/rust-app.md`, seção "App full Rust".
+//! membros e solicitações (`admin.rs`, menus do botão direito em `menu.rs`). Pessoas e grupos: a
+//! conta aprovada marca presença, a barra de pessoas fica à direita (`people.rs`), quem cuida de um
+//! grupo tem o painel dele (`group_panel.rs`) e quem recebeu um convite pede a entrada por ele. O
+//! que ainda falta está em `docs/rust-app.md`, seção "App full Rust".
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -19,6 +21,8 @@ use nimbo_core::admin::{is_system_channel, name_error};
 use nimbo_core::auth::{self, Session};
 use nimbo_core::community::{Community, DEFAULT_CATEGORY, Level, Snapshot};
 use nimbo_core::config::Project;
+use nimbo_core::group;
+use nimbo_core::presence::Presence;
 use nimbo_core::room::{self, Room, RoomSnapshot, Signal};
 use nimbo_core::rtdb::{Db, Event, Status};
 use nimbo_media::engine::{AudioSource, Source};
@@ -34,6 +38,7 @@ use crate::live::{
 use crate::login::{self, LoginManager, Outcome, Timing};
 use crate::menu::{self, Entry, Item, Place};
 use crate::ops::{Done, Op};
+use crate::people::{self, People};
 use crate::picker::{Choice, Picker};
 use crate::script::Script;
 use crate::session_store;
@@ -42,7 +47,7 @@ use crate::sidebar::{Action, Connection, Hover, Sidebar};
 use crate::stage::{Stage, notice_bar};
 use crate::theme;
 use crate::video::Videos;
-use crate::widgets::icon;
+use crate::widgets::{Kind, button, icon, text_field};
 
 /// Como este app se apresenta aos outros no canal e no diagnóstico (o site mostra "0.5.5 (Rust)").
 const APP_LABEL: &str = concat!(env!("CARGO_PKG_VERSION"), " (nativo)");
@@ -106,10 +111,35 @@ pub struct Args {
     pub clicks: Option<String>,
     /// A tela cheia fica só dentro da janela (os testes não podem cobrir o monitor de quem usa).
     pub windowed_fullscreen: bool,
+    /// Convite de um grupo (o link ou só o código), como abrir `?convite=` no site.
+    pub invite: Option<String>,
+    /// Barra de pessoas aberta ou fechada ao abrir (sem isto, depende da largura da janela).
+    pub people: Option<bool>,
 }
 
 const PRODUCTION_SITE: &str = "https://golive-ad118.web.app";
 const EMULATOR_SITE: &str = "http://localhost:5173";
+/// A barra de pessoas abre sozinha em janelas desta largura para cima.
+const PEOPLE_FROM_WIDTH: f32 = 1040.0;
+
+/// Endereço do site: o do login pelo navegador e o dos links de convite.
+fn site_of(args: &Args, project: &Project) -> String {
+    args.site.clone().unwrap_or_else(|| {
+        if project.emulator {
+            EMULATOR_SITE
+        } else {
+            PRODUCTION_SITE
+        }
+        .to_owned()
+    })
+}
+
+/// O que foi colado tem cara de convite? (o banco é quem diz se ele vale)
+fn invite_error(text: &str) -> Option<&'static str> {
+    group::invite_code(text)
+        .is_none()
+        .then_some("Cole o link ou o código do convite.")
+}
 
 enum Msg {
     /// Resultado de um login. `None` no erro: não havia sessão guardada, ou a pessoa cancelou.
@@ -117,6 +147,14 @@ enum Msg {
     /// Token renovado da mesma conta.
     Renewed(Session),
     Approved(bool),
+    /// O proprietário baniu (ou desbaniu) esta conta.
+    Banned(bool),
+    /// O pedido de entrada foi feito: para qual grupo foi (vazio: só para o proprietário) e se veio
+    /// de um convite colado na tela de espera.
+    Requested {
+        role: String,
+        typed: bool,
+    },
     Online(bool),
     /// Resultado de entrar num canal (o id do canal e a sala, ou o motivo de não ter dado).
     Joined(String, Result<Room, String>),
@@ -333,7 +371,13 @@ struct Account {
     db: Db,
     approved: Option<bool>,
     requested: bool,
+    /// O pedido de entrada foi para a fila de um grupo (veio de um convite).
+    invited: bool,
+    /// O proprietário bloqueou esta conta: ela não entra nem consegue pedir.
+    banned: bool,
     online: bool,
+    /// Marca de "online" na comunidade, só enquanto a conta está aprovada.
+    presence: Option<Presence>,
     community: Option<Community>,
     room: Option<Arc<Room>>,
     lives: Option<Lives>,
@@ -348,8 +392,10 @@ impl Drop for Account {
         self.stop.store(true, Ordering::Relaxed);
         self.community = None;
         self.lives = None;
-        // Fechar a conexão já tira a presença do canal: o servidor cumpre o pedido feito ao entrar.
+        // Fechar a conexão já tira a presença do canal e a marca de online, com a hora da saída: o
+        // servidor cumpre os pedidos feitos ao entrar.
         self.room = None;
+        self.presence = None;
         self.db.close();
     }
 }
@@ -405,6 +451,13 @@ pub struct Nimbo {
     /// Telas de teste já abertas (`--open-*`).
     opened_for_test: bool,
     script: Option<Script>,
+    /// Convite ainda não usado nesta sessão (veio de `--invite`).
+    invite: Option<String>,
+    /// O que está digitado no campo de convite da tela de espera, e o aviso embaixo dele.
+    invite_text: String,
+    invite_note: String,
+    /// Barra de pessoas aberta ou fechada por quem usa (sem escolha, depende da largura da janela).
+    people_open: Option<bool>,
 }
 
 /// Sobre o que é o menu do botão direito.
@@ -480,7 +533,16 @@ impl Nimbo {
             peeking: BTreeSet::new(),
             opened_for_test: false,
             script: None,
+            invite: None,
+            invite_text: String::new(),
+            invite_note: String::new(),
+            people_open: None,
         };
+        app.invite = app.args.invite.as_deref().and_then(group::invite_code);
+        if app.args.invite.is_some() && app.invite.is_none() {
+            eprintln!("convite inválido: {:?}", app.args.invite);
+        }
+        app.people_open = app.args.people;
         app.script = app.args.clicks.as_deref().and_then(Script::parse);
         if app.args.clicks.is_some() && app.script.is_none() {
             eprintln!("roteiro de cliques inválido: {:?}", app.args.clicks);
@@ -521,8 +583,8 @@ impl Nimbo {
         let (project, tx, ctx) = (self.project.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             // Sessão vencida ou revogada: volta para a tela de entrada, sem mensagem de erro.
-            let result =
-                auth::resume(&project, &saved.refresh_token, &saved.email).map_err(|_| None);
+            let result = auth::resume(&project, &saved.refresh_token, &saved.email, &saved.name)
+                .map_err(|_| None);
             let _ = tx.send(Msg::SignedIn(result));
             ctx.request_repaint();
         });
@@ -538,14 +600,7 @@ impl Nimbo {
                 return;
             }
         };
-        let site = self.args.site.clone().unwrap_or_else(|| {
-            if self.project.emulator {
-                EMULATOR_SITE
-            } else {
-                PRODUCTION_SITE
-            }
-            .to_owned()
-        });
+        let site = site_of(&self.args, &self.project);
         let url = login::login_url(&site, login.port, &login.state);
         // O link leva só a porta e o código de uso único; a credencial nunca passa por aqui.
         if std::env::var_os("NIMBO_LOGIN_PRINT").is_some() {
@@ -593,6 +648,14 @@ impl Nimbo {
                 repaint.request_repaint();
             },
         );
+        // Conta banida: a própria conta consegue ler a marca dela, para mostrar a tela certa.
+        let (tx, repaint) = (self.tx.clone(), ctx.clone());
+        db.listen(&format!("community/banned/{}", session.uid), move |event| {
+            let _ = tx.send(Msg::Banned(
+                matches!(event, Event::Value(value) if !value.is_null()),
+            ));
+            repaint.request_repaint();
+        });
         // Renova o token antes de vencer (ele dura uma hora) e entrega o novo à conexão.
         let stop = Arc::new(AtomicBool::new(false));
         let (project, tx, repaint, renew_db, renew_stop, mut current) = (
@@ -622,7 +685,10 @@ impl Nimbo {
             db,
             approved: None,
             requested: false,
+            invited: false,
+            banned: false,
             online: false,
+            presence: None,
             community: None,
             room: None,
             lives: None,
@@ -659,10 +725,37 @@ impl Nimbo {
                         account.online = online;
                     }
                 }
+                Msg::Banned(banned) => {
+                    if let Some(account) = &mut self.account {
+                        // Desbanida com o app aberto: o pedido que o banco recusou pode ser feito agora.
+                        if account.banned
+                            && !banned
+                            && account.approved == Some(false)
+                            && !account.session.email.is_empty()
+                        {
+                            Self::ask_access(&self.tx, ctx, account, None, false);
+                        }
+                        account.banned = banned;
+                    }
+                }
+                Msg::Requested { role, typed } => {
+                    if let Some(account) = &mut self.account {
+                        if !role.is_empty() {
+                            account.invited = true;
+                            self.invite_text.clear();
+                            self.invite_note.clear();
+                        } else if typed {
+                            self.invite_note =
+                                "Este convite não vale mais, ou não está disponível para esta conta."
+                                    .to_owned();
+                        }
+                    }
+                }
                 Msg::Done(done) => {
                     match done.result {
                         Ok(message) if !message.is_empty() => {
-                            self.toasts.show_text(message, Tone::Success)
+                            let tone = if done.info { Tone::Info } else { Tone::Success };
+                            self.toasts.show_text(message, tone)
                         }
                         Ok(_) => {}
                         Err(error) => self.toasts.show_text(error, Tone::Error),
@@ -721,24 +814,56 @@ impl Nimbo {
                                 move || repaint.request_repaint(),
                             ));
                         }
+                        // Só conta aprovada marca presença (as regras recusam as outras).
+                        if account.presence.is_none() {
+                            account.presence =
+                                Some(Presence::start(&account.db, &account.session.uid));
+                        }
                     } else {
                         account.community = None;
                         account.lives = None;
                         account.room = None;
-                        // Como no site: registra o pedido de acesso uma vez, para o proprietário aprovar.
+                        // Perdeu o acesso com o app aberto: a marca de online sai na hora.
+                        if let Some(presence) = account.presence.take() {
+                            std::thread::spawn(move || presence.stop());
+                        }
+                        // Como no site: registra o pedido de acesso uma vez. Com o convite, ele vai
+                        // também para a fila de quem cuida do grupo.
                         if !account.requested && !account.session.email.is_empty() {
                             account.requested = true;
-                            let request = json!({ "email": account.session.email, "createdAt": account.db.server_now_ms() });
-                            account.db.set_then(
-                                &format!("community/requests/{}", account.session.uid),
-                                request,
-                                |_| {},
-                            );
+                            Self::ask_access(&self.tx, ctx, account, self.invite.take(), false);
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Pede a entrada, fora da thread que desenha. Com convite, o pedido vai também para a fila do
+    /// grupo, na mesma gravação; sem convite, um pedido que já existe fica como está. `typed`: o
+    /// convite foi colado na tela de espera (se não valer, nada é gravado: o pedido comum já existe).
+    fn ask_access(
+        tx: &Sender<Msg>,
+        ctx: &egui::Context,
+        account: &Account,
+        invite: Option<String>,
+        typed: bool,
+    ) {
+        let (db, uid, email, name, tx, repaint) = (
+            account.db.clone(),
+            account.session.uid.clone(),
+            account.session.email.clone(),
+            account.session.name.clone(),
+            tx.clone(),
+            ctx.clone(),
+        );
+        std::thread::spawn(move || {
+            let invite = invite.unwrap_or_default();
+            let role = group::request_access_with(&db, &uid, &email, &name, &invite, !typed)
+                .unwrap_or_default();
+            let _ = tx.send(Msg::Requested { role, typed });
+            repaint.request_repaint();
+        });
     }
 
     /// Entra num canal (saindo do atual, se houver); `watch` é a pessoa cuja live abrir ao entrar.
@@ -821,6 +946,7 @@ impl Nimbo {
             let saved = session_store::Saved {
                 refresh_token: session.refresh_token.clone(),
                 email: session.email.clone(),
+                name: session.name.clone(),
             };
             session_store::save(self.project.emulator, &saved);
         }
@@ -899,13 +1025,31 @@ impl Nimbo {
                     ));
                 }
                 Action::CreateCategory => {
-                    self.dialog = Some(Dialog::prompt(
+                    let data = self
+                        .account
+                        .as_ref()
+                        .and_then(|account| account.community.as_ref())
+                        .map(Community::snapshot)
+                        .unwrap_or_default();
+                    // Quem não é o proprietário cria a categoria já dentro de um grupo de que cuida
+                    // (as regras do banco não deixam criar de outro jeito).
+                    let group = data
+                        .managed_roles()
+                        .first()
+                        .map(|(_, def, _)| def.name.clone());
+                    let mut dialog = Dialog::prompt(
                         "Nova categoria",
                         "Nome da categoria",
                         "Criar",
                         name_error,
                         Then::CreateCategory,
-                    ));
+                    );
+                    if let Some(group) = group.filter(|_| !data.owner) {
+                        dialog = dialog.with_message(&format!(
+                            "Só as pessoas de {group} vão ver esta categoria."
+                        ));
+                    }
+                    self.dialog = Some(dialog);
                 }
                 Action::Run(op) => self.run(ctx, op),
                 Action::Ask(dialog) => self.dialog = Some(*dialog),
@@ -915,9 +1059,37 @@ impl Nimbo {
                         .as_ref()
                         .and_then(|account| account.community.as_ref())
                         .map(Community::snapshot);
-                    if let Some(data) = data.filter(|data| data.level.is_staff()) {
+                    // A equipe, e quem cuida de um grupo (que só vê o painel do grupo dela).
+                    if let Some(data) = data
+                        .filter(|data| data.level.is_staff() || !data.managed_roles().is_empty())
+                    {
                         self.admin = Some(Admin::new(&data));
                     }
+                }
+                Action::TogglePeople => {
+                    let open = self
+                        .people_open
+                        .unwrap_or(ctx.content_rect().width() >= PEOPLE_FROM_WIDTH);
+                    self.people_open = Some(!open);
+                }
+                Action::UseInvite => {
+                    self.dialog = Some(
+                        Dialog::prompt(
+                            "Usar convite",
+                            "Link ou código do convite",
+                            "Pedir entrada",
+                            invite_error,
+                            Then::UseInvite,
+                        )
+                        .with_message(
+                            "Cole o convite que você recebeu. O pedido vai para quem cuida do grupo, e você entra quando aprovarem.",
+                        )
+                        .with_value("", 200),
+                    );
+                }
+                Action::Copy { text, message } => {
+                    ctx.copy_text(text);
+                    self.toasts.show_text(message, Tone::Success);
                 }
                 Action::CloseAdmin => self.admin = None,
                 Action::RetryLive(uid) => {
@@ -985,6 +1157,9 @@ impl Nimbo {
             admin,
             fullscreen,
             hover,
+            project,
+            invite,
+            people_open,
             ..
         } = self;
         let Some(account) = account.as_mut() else {
@@ -995,6 +1170,19 @@ impl Nimbo {
             .as_ref()
             .map(Community::snapshot)
             .unwrap_or_default();
+        // Quem já é membro e chegou com o convite de outro grupo: o pedido vai para a fila dele.
+        if data.loaded
+            && let Some(code) = invite.take()
+        {
+            actions.push(Action::Run(Op::UseInvite {
+                code,
+                email: account.session.email.clone(),
+                name: data
+                    .chosen_name(&data.uid)
+                    .unwrap_or(&account.session.name)
+                    .to_owned(),
+            }));
+        }
         let mut ready =
             data.loaded && account.online && (args.join.is_none() || account.room.is_some());
         if data.loaded
@@ -1107,6 +1295,8 @@ impl Nimbo {
         if fullscreen.is_some() && full.is_none() {
             actions.push(Action::Fullscreen(fullscreen.clone().unwrap_or_default()));
         }
+        let now_ms = account.db.server_now_ms();
+        let people_shown = people_open.unwrap_or(ctx.content_rect().width() >= PEOPLE_FROM_WIDTH);
         if full.is_none() {
             let mut sidebar = Sidebar {
                 data: &data,
@@ -1123,6 +1313,7 @@ impl Nimbo {
                 }),
                 images,
                 admin_open: admin.is_some(),
+                people_open: people_shown,
                 hover: None,
             };
             sidebar.show(ui, actions);
@@ -1132,13 +1323,23 @@ impl Nimbo {
                 (Some(now), _) => *hover = Some((now, Instant::now())),
                 (None, _) => *hover = None,
             }
+            // Barra de pessoas, à direita. Em janela estreita ela não cabe ao lado do palco.
+            if people_shown && ui.available_width() >= people::WIDTH + 320.0 {
+                People {
+                    data: &data,
+                    images,
+                    now_ms,
+                }
+                .show(ui, actions);
+            }
         }
-        let now_ms = account.db.server_now_ms();
-        if let Some(panel) = admin
-            .as_mut()
-            .filter(|_| data.level.is_staff() && full.is_none())
-        {
-            panel.show(ui, &data, images, now_ms, actions);
+        // O painel é da equipe e de quem cuida de um grupo; perdeu isso com ele aberto, ele fecha.
+        if admin.is_some() && !data.level.is_staff() && data.managed_roles().is_empty() {
+            *admin = None;
+        }
+        if let Some(panel) = admin.as_mut().filter(|_| full.is_none()) {
+            let site = site_of(args, project);
+            panel.show(ui, &data, images, now_ms, &account.db, &site, actions);
             return ready;
         }
         match (&room, lives) {
@@ -1165,7 +1366,12 @@ impl Nimbo {
             }
             _ => {
                 let nickname = data.profiles.get(&data.uid).cloned().unwrap_or_default();
-                home(ui, logo, &nickname, notice);
+                // Sem nenhum canal à vista: a pessoa ainda não está em grupo nenhum.
+                let alone = !data.level.is_staff()
+                    && !data.channels.iter().any(|(id, channel)| {
+                        channel.enabled && data.channel_allowed(id, &data.uid)
+                    });
+                home(ui, logo, &nickname, notice, alone);
             }
         }
         ready
@@ -1202,11 +1408,25 @@ impl Nimbo {
                 let known_level = data.owner || uid == me;
                 let detail = if known_level {
                     data.level_of(uid).label().to_owned()
+                } else if let Some(channel) = channel.as_ref().and_then(|id| data.channels.get(id))
+                {
+                    format!("No canal {}", channel.name)
                 } else {
-                    channel
+                    // Fora de um canal (a barra de pessoas, o painel do grupo): onde ela está agora,
+                    // ou quando esteve por último.
+                    let now_ms = self
+                        .account
                         .as_ref()
-                        .and_then(|id| data.channels.get(id))
-                        .map_or(String::new(), |c| format!("No canal {}", c.name))
+                        .map_or(0, |account| account.db.server_now_ms());
+                    data.people()
+                        .iter()
+                        .find(|person| person.id == *uid)
+                        .map(|person| match people::status_of(person, now_ms) {
+                            Some((status, _)) => status,
+                            None if person.online => "online".to_owned(),
+                            None => "offline".to_owned(),
+                        })
+                        .unwrap_or_default()
                 };
                 // Sem etiquetas de cargo no cabeçalho: os cargos já aparecem como caixas de marcar logo
                 // abaixo, e a etiqueta sumindo ou aparecendo mudava a altura do menu a cada clique (o
@@ -1216,8 +1436,10 @@ impl Nimbo {
                     .avatars
                     .get(uid)
                     .and_then(|source| self.images.get(ctx, source));
+                // A cor é a do cargo que esta conta conhece (todos, para o proprietário; os de que
+                // cuida, para quem cuida de grupo), a mesma da barra de pessoas.
                 let color = data
-                    .role_color(uid)
+                    .person_color(uid)
                     .and_then(theme::hex)
                     .unwrap_or(theme::TEXT);
                 items.push((
@@ -1286,6 +1508,29 @@ impl Nimbo {
                         items.push((Item::Action(Entry::check(label, level == option)), action));
                     }
                     items.push((Item::Separator, None));
+                    // Apelido: o nome que todo mundo passa a ver no lugar do que a pessoa escolheu.
+                    let chosen = data.chosen_name(uid).unwrap_or(&name).to_owned();
+                    let nick = data.nicks.get(uid).cloned().unwrap_or_default();
+                    let dialog = Dialog::prompt(
+                        "Apelido",
+                        &format!(
+                            "Como {chosen} aparece para todo mundo (vazio volta ao nome que a pessoa escolheu)"
+                        ),
+                        "Salvar",
+                        |text| {
+                            if text.trim().is_empty() {
+                                None
+                            } else {
+                                group::nick_error(text)
+                            }
+                        },
+                        Then::SetNick(uid.clone()),
+                    )
+                    .with_value(&nick, 24);
+                    items.push((
+                        Item::Action(Entry::new("Apelido…", Icon::UserPen)),
+                        Some(Action::Ask(Box::new(dialog))),
+                    ));
                     let roles = data.member_roles.get(uid).cloned().unwrap_or_default();
                     let dialog = Dialog::confirm(
                         "Revogar acesso?",
@@ -1296,13 +1541,88 @@ impl Nimbo {
                         true,
                         Then::Run(Op::Revoke {
                             uid: uid.clone(),
+                            roles: roles.clone(),
+                        }),
+                    );
+                    items.push((
+                        Item::Action(
+                            Entry::new("Expulsar", Icon::UserX)
+                                .danger()
+                                .hint("Tira o acesso; a pessoa pode pedir para entrar de novo"),
+                        ),
+                        Some(Action::Ask(Box::new(dialog))),
+                    ));
+                    let dialog = Dialog::confirm(
+                        &format!("Banir {name}?"),
+                        &format!(
+                            "{name} sai da comunidade agora, perde o nível e os cargos, e não consegue pedir para entrar de novo. Dá para desfazer em Gerenciar comunidade → Membros → Banidos."
+                        ),
+                        "Banir",
+                        true,
+                        Then::Run(Op::Ban {
+                            uid: uid.clone(),
+                            name: name.clone(),
                             roles,
                         }),
                     );
                     items.push((
-                        Item::Action(Entry::new("Revogar acesso", Icon::UserX).danger()),
+                        Item::Action(
+                            Entry::new("Banir", Icon::Ban)
+                                .danger()
+                                .hint("Tira o acesso e impede novos pedidos"),
+                        ),
                         Some(Action::Ask(Box::new(dialog))),
                     ));
+                }
+                // Quem cuida das pessoas de um grupo tira ou bloqueia quem está nele (nunca o
+                // proprietário, nunca ela mesma). O banco confere: fora do grupo dela, ele recusa.
+                if !data.owner && uid != me && data.level_of(uid) != Level::Owner {
+                    for (role, def) in data.manageable_roles_of(uid) {
+                        let group = &def.name;
+                        items.push((Item::Separator, None));
+                        items.push((Item::Label(group.clone()), None));
+                        let dialog = Dialog::confirm(
+                            &format!("Tirar {name} de {group}?"),
+                            &format!(
+                                "{name} deixa de ver os canais e as pessoas de {group}. Pode pedir para entrar de novo pelo convite."
+                            ),
+                            "Tirar",
+                            true,
+                            Then::Run(Op::SetMemberRole {
+                                uid: uid.clone(),
+                                role: role.clone(),
+                                on: false,
+                                message: format!("{name} saiu de {group}"),
+                            }),
+                        );
+                        items.push((
+                            Item::Action(
+                                Entry::new(format!("Tirar de {group}"), Icon::UserMinus).danger(),
+                            ),
+                            Some(Action::Ask(Box::new(dialog))),
+                        ));
+                        let dialog = Dialog::confirm(
+                            &format!("Bloquear {name} em {group}?"),
+                            &format!(
+                                "{name} sai de {group} e não consegue pedir para entrar nele de novo."
+                            ),
+                            "Bloquear",
+                            true,
+                            Then::Run(Op::Block {
+                                uid: uid.clone(),
+                                role: role.clone(),
+                                message: format!("{name} foi bloqueado em {group}"),
+                            }),
+                        );
+                        items.push((
+                            Item::Action(
+                                Entry::new(format!("Bloquear em {group}"), Icon::Ban)
+                                    .danger()
+                                    .hint("Tira do grupo e impede a volta"),
+                            ),
+                            Some(Action::Ask(Box::new(dialog))),
+                        ));
+                    }
                 }
                 // Sessão sem perfil (abandonada): a equipe limpa.
                 if data.level.is_staff()
@@ -1480,9 +1800,33 @@ impl Nimbo {
                     actions.push(Action::Run(Op::CreateChannel { name, category }))
                 }
                 Some((Then::CreateCategory, name)) => {
-                    actions.push(Action::Run(Op::CreateCategory { name }))
+                    // O proprietário cria categoria aberta; quem cuida de um grupo, dentro dele.
+                    let roles = data
+                        .managed_roles()
+                        .first()
+                        .map(|(id, ..)| (*id).clone())
+                        .into_iter()
+                        .collect();
+                    actions.push(Action::Run(Op::CreateCategory { name, roles }))
                 }
                 Some((Then::DiscardSettings, _)) => self.settings = None,
+                Some((Then::SetNick(uid), name)) => {
+                    actions.push(Action::Run(Op::SetNick { uid, name }))
+                }
+                Some((Then::UseInvite, text)) => {
+                    if let (Some(code), Some(account)) =
+                        (group::invite_code(&text), self.account.as_ref())
+                    {
+                        actions.push(Action::Run(Op::UseInvite {
+                            code,
+                            email: account.session.email.clone(),
+                            name: data
+                                .chosen_name(&data.uid)
+                                .unwrap_or(&account.session.name)
+                                .to_owned(),
+                        }));
+                    }
+                }
                 None => {}
             }
         }
@@ -1622,9 +1966,15 @@ impl Nimbo {
                     "membros" => AdminTab::Members,
                     "cargos" => AdminTab::Roles,
                     "canais" => AdminTab::Channels,
+                    "grupo" => AdminTab::Group,
                     _ => AdminTab::Requests,
                 };
-                if let Some(name) = &self.args.open_role
+                // `--open-admin grupo --open-role <nome>`: o painel daquele grupo.
+                if tab == "grupo"
+                    && let Some(name) = &self.args.open_role
+                {
+                    admin.select_group(&data, name);
+                } else if let Some(name) = &self.args.open_role
                     && let Some((id, _)) = data.role_defs.iter().find(|(_, def)| def.name == *name)
                 {
                     admin.select_role(id);
@@ -1806,19 +2156,57 @@ impl eframe::App for Nimbo {
             }
             Some(account) if account.approved != Some(true) => {
                 let (waiting, email) = (account.approved.is_none(), account.session.email.clone());
-                let mut leave = false;
-                gate(ui, &self.logo, if waiting { 230.0 } else { 384.0 }, |ui| {
+                let (banned, invited) = (account.banned, account.invited);
+                // Sem convite ainda, a pessoa pode colar o que recebeu: o pedido vai para o grupo.
+                let ask_invite = !waiting && !banned && !invited;
+                let (mut text, note) = (
+                    std::mem::take(&mut self.invite_text),
+                    self.invite_note.clone(),
+                );
+                let (mut leave, mut send) = (false, false);
+                let height = match (waiting, ask_invite) {
+                    (true, _) => 230.0,
+                    (false, true) if note.is_empty() => 478.0,
+                    (false, true) => 516.0,
+                    (false, false) => 384.0,
+                };
+                gate(ui, &self.logo, height, |ui| {
                     if waiting {
                         ui.add_space(20.0);
                         ui.add(egui::Spinner::new().size(28.0).color(theme::MUTED));
                         return;
                     }
-                    ui.label(egui::RichText::new("Quase lá").font(theme::bold(24.0)));
+                    let (title, line, glyph, tone, message) = if banned {
+                        (
+                            "Acesso bloqueado",
+                            "Esta conta não pode entrar",
+                            Icon::Ban,
+                            theme::DANGER,
+                            "O dono da comunidade bloqueou o acesso desta conta. Se foi engano, fale com ele.",
+                        )
+                    } else if invited {
+                        (
+                            "Quase lá",
+                            "Aguardando aprovação",
+                            Icon::Clock,
+                            theme::PRIMARY,
+                            "Seu pedido foi enviado para quem cuida do grupo do convite. Esta tela atualiza sozinha quando aprovarem.",
+                        )
+                    } else {
+                        (
+                            "Quase lá",
+                            "Aguardando aprovação",
+                            Icon::Clock,
+                            theme::PRIMARY,
+                            "Sua solicitação foi enviada. Esta tela atualiza sozinha quando um administrador liberar o acesso.",
+                        )
+                    };
+                    ui.label(egui::RichText::new(title).font(theme::bold(24.0)));
                     ui.add_space(14.0);
                     let (row, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
                     let title = ui.painter().layout_no_wrap(
-                        "Aguardando aprovação".to_owned(),
+                        line.to_owned(),
                         theme::bold(14.0),
                         theme::TEXT,
                     );
@@ -1826,9 +2214,9 @@ impl eframe::App for Nimbo {
                     icon(
                         ui.painter(),
                         pos2(x + 10.0, row.center().y),
-                        Icon::Clock,
+                        glyph,
                         20.0,
-                        theme::PRIMARY,
+                        tone,
                     );
                     ui.painter().galley(
                         pos2(x + 28.0, row.center().y - title.size().y / 2.0),
@@ -1836,21 +2224,49 @@ impl eframe::App for Nimbo {
                         theme::TEXT,
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Sua solicitação foi enviada. Esta tela atualiza sozinha quando um administrador liberar o acesso.",
-                        )
-                        .color(theme::MUTED),
-                    );
+                    ui.label(egui::RichText::new(message).color(theme::MUTED));
                     ui.add_space(14.0);
                     ui.label(
                         egui::RichText::new(email)
                             .font(theme::regular(12.0))
                             .color(theme::MUTED),
                     );
+                    if ask_invite {
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new("Recebeu um convite? Cole o link ou o código:")
+                                .font(theme::regular(12.5))
+                                .color(theme::MUTED),
+                        );
+                        ui.add_space(6.0);
+                        let width = ui.available_width();
+                        let field = text_field(ui, &mut text, width, 200, "Convite do grupo");
+                        let enter = (field.has_focus() || field.lost_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.add_space(8.0);
+                        let ready = group::invite_code(&text).is_some();
+                        send =
+                            (button(ui, "Usar convite", Some(Icon::Ticket), Kind::Primary, ready)
+                                .clicked()
+                                || enter)
+                                && ready;
+                        if !note.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(&note)
+                                    .font(theme::regular(12.5))
+                                    .color(theme::DANGER),
+                            );
+                        }
+                    }
                     ui.add_space(14.0);
                     leave = ghost_button(ui, "Usar outra conta");
                 });
+                if send {
+                    self.invite_note.clear();
+                    Self::ask_access(&self.tx, &ctx, account, group::invite_code(&text), true);
+                }
+                self.invite_text = text;
                 if leave {
                     actions.push(Action::SignOut);
                 }
@@ -2021,7 +2437,7 @@ fn gate(ui: &mut Ui, logo: &TextureHandle, height: f32, add: impl FnOnce(&mut Ui
 }
 
 /// Tela inicial, antes de entrar num canal.
-fn home(ui: &mut Ui, logo: &TextureHandle, nickname: &str, notice: &str) {
+fn home(ui: &mut Ui, logo: &TextureHandle, nickname: &str, notice: &str, alone: bool) {
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(theme::BG))
         .show(ui, |ui| {
@@ -2029,11 +2445,16 @@ fn home(ui: &mut Ui, logo: &TextureHandle, nickname: &str, notice: &str) {
             let painter = ui.painter().clone();
             let title =
                 painter.layout_no_wrap(format!("Olá, {nickname}"), theme::bold(28.0), theme::TEXT);
-            let hint = painter.layout_no_wrap(
+            let text = if alone {
+                "Você ainda não participa de nenhum grupo. Peça o link de convite a quem cuida do grupo."
+            } else {
                 "Escolha um canal na barra lateral para assistir às lives ou transmitir."
-                    .to_owned(),
+            };
+            let hint = painter.layout(
+                text.to_owned(),
                 theme::regular(14.0),
                 theme::MUTED,
+                (area.width() - 48.0).max(120.0),
             );
             let height = 110.0 + 10.0 + title.size().y + 10.0 + hint.size().y;
             let mut y = area.center().y - height / 2.0;

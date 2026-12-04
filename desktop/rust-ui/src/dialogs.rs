@@ -18,6 +18,10 @@ pub enum Then {
     CreateCategory,
     /// Fechar a janela do canal sem salvar.
     DiscardSettings,
+    /// Apelido desta pessoa, com o texto digitado (vazio tira o apelido).
+    SetNick(String),
+    /// Usar o convite colado (o link ou o código).
+    UseInvite,
 }
 
 pub struct Input {
@@ -70,6 +74,21 @@ impl Dialog {
             }),
             then: Some(then),
         }
+    }
+
+    /// Texto explicando a caixa, acima do campo.
+    pub fn with_message(mut self, message: &str) -> Self {
+        self.message = message.to_owned();
+        self
+    }
+
+    /// Valor inicial do campo e quantos caracteres ele aceita.
+    pub fn with_value(mut self, value: &str, limit: usize) -> Self {
+        if let Some(input) = &mut self.input {
+            input.value = value.to_owned();
+            input.limit = limit;
+        }
+        self
     }
 
     /// Desenha a caixa. Devolve `Some` quando ela fecha: com o que fazer e o texto digitado, ou

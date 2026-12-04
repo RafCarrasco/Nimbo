@@ -12,6 +12,9 @@
 //!   nimbo-native --production
 //!     Firebase de verdade, com a conta Google de quem usa. Ainda em validação.
 //!
+//!   nimbo-native --dev-user ana --invite <link ou código>
+//!     entra já com o convite de um grupo: o pedido vai para a fila de quem cuida dele
+//!
 //! Para testar lives sem clicar (sempre com `--mute`: nenhum som audível em teste):
 //!   nimbo-native --dev-user a --join geral --broadcast <janela> [--sound] [--stats] [--exit-after 60]
 //!     transmite a janela (o identificador dela no Windows) assim que entra no canal
@@ -23,6 +26,7 @@
 mod admin;
 mod app;
 mod dialogs;
+mod group_panel;
 mod images;
 mod live;
 // O login pelo navegador é o do app atual, sem cópia: mesma porta local, mesmo código de uso único.
@@ -31,6 +35,7 @@ mod live;
 mod login;
 mod menu;
 mod ops;
+mod people;
 mod picker;
 mod script;
 mod session_store;
@@ -79,6 +84,11 @@ fn main() -> eframe::Result {
             "--clicks" => args.clicks = list.next(),
             "--fullscreen-in-window" => args.windowed_fullscreen = true,
             "--site" => args.site = list.next(),
+            // Convite de um grupo (o link ou o código), como abrir `?convite=` no site.
+            "--invite" => args.invite = list.next(),
+            // Barra de pessoas aberta ou fechada, sem depender do tamanho da janela.
+            "--people" => args.people = Some(true),
+            "--no-people" => args.people = Some(false),
             // Onde abrir a janela ("x,y") e de que tamanho ("largura,altura"): os testes abrem fora da
             // tela, para não aparecer para quem está usando o computador.
             "--position" => position = list.next().and_then(|text| pair(&text)),

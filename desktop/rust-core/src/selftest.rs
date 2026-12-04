@@ -1,6 +1,8 @@
 //! Confere o cliente do banco contra os emuladores locais (`npm run emulators`), com as regras de
 //! verdade: login, leitura recusada e liberada, gravação, mudança feita por outra conexão,
-//! mensagem grande (em pedaços), presença que some quando a conexão cai, e reconexão.
+//! mensagem grande (em pedaços), presença que some quando a conexão cai, e reconexão. Depois, a
+//! administração e os grupos (presença na comunidade, quem enxerga quem, convite, fila do grupo, o que
+//! quem cuida pode e o que o banco recusa, apelido e banimento).
 //!
 //! Usa contas de teste novas a cada rodada e apaga o que criou.
 
@@ -106,6 +108,7 @@ pub fn run() -> Result<(), AnyError> {
     }
     result?;
     admin_checks(&project, stamp)?;
+    group_checks(&project, stamp)?;
     println!("tudo certo");
     Ok(())
 }
@@ -251,13 +254,55 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         {
             return Err("canal excluído continua lá".into());
         }
-        let category = admin::create_category(&db_m, &moderator.uid, "categoria de teste")
-            .map_err(|e| format!("create_category: {e}"))?;
+        // Categoria: o administrador só cria já presa a um grupo de que cuida (aberta, só o dono).
+        match admin::create_category(&db_m, &moderator.uid, "categoria aberta", &[]) {
+            Err(DbError::Denied) => {}
+            other => {
+                return Err(format!(
+                    "administrador criar categoria aberta a todos devia ser recusado, deu {other:?}"
+                )
+                .into());
+            }
+        }
+        match admin::create_category(
+            &db_m,
+            &moderator.uid,
+            "categoria alheia",
+            std::slice::from_ref(&role),
+        ) {
+            Err(DbError::Denied) => {}
+            other => {
+                return Err(format!(
+                    "administrador criar categoria num grupo de que não cuida devia ser recusado, deu {other:?}"
+                )
+                .into());
+            }
+        }
+        nimbo_core::group::set_manager(
+            &db_o,
+            &moderator.uid,
+            &role,
+            Some(nimbo_core::group::ManagerPerms {
+                accept: true,
+                members: false,
+            }),
+        )
+        .map_err(|e| format!("set_manager: {e}"))?;
+        let category = admin::create_category(
+            &db_m,
+            &moderator.uid,
+            "categoria de teste",
+            std::slice::from_ref(&role),
+        )
+        .map_err(|e| format!("create_category: {e}"))?;
+        if db_x.get(&format!("community/categories/{category}"))?["name"] != "categoria de teste" {
+            return Err("quem tem o cargo não leu a categoria do grupo".into());
+        }
         admin::rename_category(&db_m, &category, "categoria renomeada")
             .map_err(|e| format!("rename_category: {e}"))?;
         admin::delete_category(&db_m, &category).map_err(|e| format!("delete_category: {e}"))?;
         step(
-            "canais e categorias: o administrador cria, edita e exclui o que vê; cargo e 'só o proprietário' só o dono",
+            "canais e categorias: o administrador cria, edita e exclui o que vê; categoria nova só num grupo de que cuida; cargo e 'só o proprietário' só o dono",
         );
 
         // Aprovação já num cargo, revogação, sessão abandonada e exclusão do cargo.
@@ -267,10 +312,10 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             &json!({ "email": newcomer.email, "createdAt": 1 }),
         )?;
         denied(
-            admin::approve_member(&db_m, &newcomer.uid, &[]),
+            admin::approve_member(&db_m, &newcomer.uid, &[], ""),
             "administrador aprovar",
         )?;
-        admin::approve_member(&db_o, &newcomer.uid, std::slice::from_ref(&role))
+        admin::approve_member(&db_o, &newcomer.uid, std::slice::from_ref(&role), "")
             .map_err(|e| format!("approve_member: {e}"))?;
         let state = owner_view(&db_o)?;
         if state["approved"][&newcomer.uid] != true
@@ -307,6 +352,7 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             &data.member_roles,
             &data.category_roles,
             &data.channel_roles,
+            &data.managers,
         )
         .map_err(|e| format!("delete_role: {e}"))?;
         let state = owner_view(&db_o)?;
@@ -325,12 +371,744 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             "community/requests",
             "community/roles",
             "community/memberRoles",
+            "community/managers",
         ] {
             let _ = admin("DELETE", &format!("{path}/{uid}"), &Json::Null);
         }
     }
     for db in [db_o, db_m, db_x, db_n] {
         db.close();
+    }
+    result
+}
+
+/// Lê direto do emulador como administrador (sem passar pelas regras), para conferir o que ficou.
+fn admin_get(path: &str) -> Result<Json, AnyError> {
+    let project = Project::emulator();
+    let url = format!(
+        "http://{}/{path}.json?ns={}",
+        project.db_host, project.db_namespace
+    );
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let request = ureq::http::Request::builder()
+        .method("GET")
+        .uri(&url)
+        .header("Authorization", "Bearer owner")
+        .body(())?;
+    let mut response = agent.run(request)?;
+    Ok(response.body_mut().read_json()?)
+}
+
+/// Pessoas e grupos com as regras de verdade. Seis contas: o proprietário, quem cuida do grupo A, um
+/// membro do grupo A, alguém só do grupo B, uma convidada (entra pelo convite do grupo A) e uma pessoa
+/// que tem o pedido recusado.
+fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    use nimbo_core::admin;
+    use nimbo_core::community::Community;
+    use nimbo_core::group::{self, GroupWatch, ManagerPerms};
+    use nimbo_core::presence::Presence;
+
+    let member_name = format!("grp-x{stamp}");
+    let (owner, db_o) = account(project, &format!("grp-o{stamp}"))?;
+    let (keeper, db_g) = account(project, &format!("grp-g{stamp}"))?;
+    let (member, db_x) = account(project, &member_name)?;
+    let (other, db_z) = account(project, &format!("grp-z{stamp}"))?;
+    let (guest, db_n) = account(project, &format!("grp-n{stamp}"))?;
+    let (refused, db_r) = account(project, &format!("grp-r{stamp}"))?;
+    let named = [
+        (&owner, "Dono"),
+        (&keeper, "Guardiã"),
+        (&member, "Membro"),
+        (&other, "Outro"),
+        (&guest, "Convidada"),
+        (&refused, "Recusada"),
+    ];
+    for (person, name) in named {
+        admin(
+            "PUT",
+            &format!("community/profiles/{}", person.uid),
+            &json!({ "displayName": name, "createdAt": 1, "updatedAt": 1 }),
+        )?;
+    }
+    for person in [&owner, &keeper, &member, &other] {
+        admin(
+            "PUT",
+            &format!("community/approved/{}", person.uid),
+            &json!(true),
+        )?;
+    }
+    admin(
+        "PUT",
+        &format!("community/roles/{}", owner.uid),
+        &json!("owner"),
+    )?;
+    // O que a rodada criou, para apagar no fim mesmo se algo falhar no meio.
+    let made_roles: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let made_invites: RefCell<Vec<String>> = RefCell::new(Vec::new());
+
+    let result = (|| -> Result<(), AnyError> {
+        let denied = |result: Result<(), DbError>, what: &str| -> Result<(), AnyError> {
+            match result {
+                Err(DbError::Denied) => Ok(()),
+                other => Err(format!("{what} devia ser recusado, deu {other:?}").into()),
+            }
+        };
+        let unreadable = |db: &Db, path: String, what: &str| -> Result<(), AnyError> {
+            match db.get(&path) {
+                Err(DbError::Denied) => Ok(()),
+                other => Err(format!("{what} devia ser recusado, deu {other:?}").into()),
+            }
+        };
+        let set = |people: &[&Session]| -> BTreeSet<String> {
+            people.iter().map(|p| p.uid.clone()).collect()
+        };
+        let both = ManagerPerms {
+            accept: true,
+            members: true,
+        };
+
+        // Dois grupos: A (o da convidada) e B (o de fora). Só o proprietário escolhe quem cuida.
+        let group_a = admin::create_role(&db_o, "Grupo A", "#4cc3f5")
+            .map_err(|e| format!("create_role: {e}"))?;
+        made_roles.borrow_mut().push(group_a.clone());
+        let group_b = admin::create_role(&db_o, "Grupo B", "#ff7ac6")
+            .map_err(|e| format!("create_role: {e}"))?;
+        made_roles.borrow_mut().push(group_b.clone());
+        admin::set_member_role(&db_o, &member.uid, &group_a, true)
+            .map_err(|e| format!("set_member_role: {e}"))?;
+        admin::set_member_role(&db_o, &other.uid, &group_b, true)
+            .map_err(|e| format!("set_member_role: {e}"))?;
+        denied(
+            group::set_manager(&db_g, &keeper.uid, &group_a, Some(both)),
+            "alguém se nomear para cuidar de um grupo",
+        )?;
+        group::set_manager(&db_o, &keeper.uid, &group_a, Some(both))
+            .map_err(|e| format!("set_manager: {e}"))?;
+        if admin_get(&format!("community/managers/{}/{group_a}", keeper.uid))?
+            != json!({ "accept": true, "members": true })
+            || admin_get(&format!("community/roleMembers/{group_a}/{}", keeper.uid))? != true
+        {
+            return Err("quem cuida do grupo não ficou gravado, ou ficou fora do grupo".into());
+        }
+        step("grupos: só o proprietário escolhe quem cuida, e quem cuida entra no grupo");
+
+        // Presença: só conta aprovada marca, e só a própria; some com a conexão, com a hora da saída.
+        denied(
+            db_n.set(
+                &format!("community/presence/{}/sessions/teste", guest.uid),
+                json!(true),
+            ),
+            "conta não aprovada marcar presença",
+        )?;
+        denied(
+            db_x.set(
+                &format!("community/presence/{}/sessions/teste", keeper.uid),
+                json!(true),
+            ),
+            "marcar presença por outra conta",
+        )?;
+        let seen_by_owner = Community::start(&db_o, &owner.uid, || {});
+        let seen_by_keeper = Community::start(&db_g, &keeper.uid, || {});
+        let online = |view: &Community, uid: &str| {
+            view.snapshot()
+                .presence_of
+                .get(uid)
+                .is_some_and(|presence| presence.online)
+        };
+        let (_, db_p) = account(project, &member_name)?;
+        let presence = Presence::start(&db_p, &member.uid);
+        let sid = presence.session().to_owned();
+        wait_until("o proprietário vê o membro online", || {
+            online(&seen_by_owner, &member.uid)
+        })?;
+        wait_until("quem cuida do grupo vê o membro online", || {
+            online(&seen_by_keeper, &member.uid)
+        })?;
+        let marks = watch(&db_o, &format!("community/presence/{}", member.uid));
+        expect(
+            &marks,
+            "a marca da sessão e a última vez",
+            |e| matches!(e, Event::Value(v) if v["sessions"][&sid] == true && v["seen"].is_number()),
+        )?;
+        db_p.debug_drop_connection();
+        expect(
+            &marks,
+            "a marca some quando a conexão cai",
+            |e| matches!(e, Event::Value(v) if v["sessions"].is_null() && v["seen"].is_number()),
+        )?;
+        expect(
+            &marks,
+            "a marca volta quando a conexão volta",
+            |e| matches!(e, Event::Value(v) if v["sessions"][&sid] == true),
+        )?;
+        db_p.close();
+        let left = expect(
+            &marks,
+            "a marca some ao fechar o app",
+            |e| matches!(e, Event::Value(v) if v["sessions"].is_null()),
+        )?;
+        let Event::Value(left) = left else {
+            return Err("presença sem valor".into());
+        };
+        let late = (db_o.server_now_ms() as f64 - left["seen"].as_f64().unwrap_or(0.0)).abs();
+        if late > 5_000.0 {
+            return Err(
+                format!("a última vez online ficou {late} ms fora da hora do servidor").into(),
+            );
+        }
+        wait_until(
+            "quem cuida do grupo vê o membro offline, com a última vez",
+            || {
+                seen_by_keeper
+                    .snapshot()
+                    .presence_of
+                    .get(&member.uid)
+                    .is_some_and(|p| !p.online && p.seen > 0.0)
+            },
+        )?;
+        // Sair da conta com a conexão aberta: para de marcar, e uma queda depois não marca de novo.
+        let presence = Presence::start(&db_x, &member.uid);
+        wait_until("o membro volta a ficar online", || {
+            online(&seen_by_keeper, &member.uid)
+        })?;
+        presence.stop();
+        wait_until("parar tira a marca", || {
+            !online(&seen_by_keeper, &member.uid)
+        })?;
+        db_x.debug_drop_connection();
+        wait_until("a conexão do membro volta", || {
+            db_x.get(&format!("community/approved/{}", member.uid))
+                .is_ok()
+        })?;
+        std::thread::sleep(Duration::from_millis(400));
+        if !admin_get(&format!("community/presence/{}/sessions", member.uid))?.is_null() {
+            return Err("a presença parada voltou a marcar depois da reconexão".into());
+        }
+        drop(presence);
+        step(
+            "presença: só conta aprovada marca; some na queda e ao fechar, com a última vez; volta na reconexão",
+        );
+
+        // Quem enxerga quem: cada conta só conhece as pessoas dos grupos dela.
+        let seen_by_member = Community::start(&db_x, &member.uid, || {});
+        let seen_by_other = Community::start(&db_z, &other.uid, || {});
+        wait_until("o membro vê as pessoas do grupo dele", || {
+            let data = seen_by_member.snapshot();
+            data.loaded && data.directory == set(&[&member, &keeper]) && data.people().len() == 2
+        })?;
+        let data = seen_by_member.snapshot();
+        if !data.role_defs.is_empty()
+            || data.person_color(&keeper.uid).is_some()
+            || !data.managed_roles().is_empty()
+            || data.profiles.contains_key(&other.uid)
+            || data.profiles.contains_key(&owner.uid)
+        {
+            return Err(
+                "membro comum recebeu nome ou cor de cargo, ou gente de fora do grupo".into(),
+            );
+        }
+        wait_until("quem é só de outro grupo vê só a si mesmo", || {
+            let data = seen_by_other.snapshot();
+            data.loaded && data.directory == set(&[&other]) && data.people().len() == 1
+        })?;
+        wait_until("quem cuida vê o grupo dele, com nome e cor", || {
+            let data = seen_by_keeper.snapshot();
+            let managed = data.managed_roles();
+            managed.len() == 1
+                && *managed[0].0 == group_a
+                && managed[0].1.name == "Grupo A"
+                && managed[0].2 == both
+                && data.role_defs.len() == 1
+                && data.directory == set(&[&member, &keeper])
+                && data.person_color(&member.uid) == Some("#4cc3f5")
+                && data.manageable_roles_of(&member.uid).len() == 1
+        })?;
+        wait_until("o proprietário vê todos os aprovados", || {
+            let data = seen_by_owner.snapshot();
+            data.directory == set(&[&owner, &keeper, &member, &other])
+                && data.people().len() == 4
+                && data
+                    .managers
+                    .get(&keeper.uid)
+                    .is_some_and(|m| m.get(&group_a) == Some(&both))
+        })?;
+        for (db, path, what) in [
+            (
+                &db_x,
+                format!("community/roleMembers/{group_b}"),
+                "ler as pessoas de outro grupo",
+            ),
+            (
+                &db_x,
+                format!("community/roleDefs/{group_a}"),
+                "membro comum ler nome e cor do cargo",
+            ),
+            (
+                &db_x,
+                format!("community/roleRequests/{group_a}"),
+                "membro comum ler a fila do grupo",
+            ),
+            (
+                &db_x,
+                format!("community/roleInvites/{group_a}"),
+                "membro comum ler o convite do grupo",
+            ),
+            (
+                &db_x,
+                format!("community/roleBans/{group_a}"),
+                "membro comum ler os bloqueados do grupo",
+            ),
+            (
+                &db_x,
+                format!("community/managers/{}", keeper.uid),
+                "ler quem cuida do quê",
+            ),
+            (
+                &db_x,
+                "community/presence".to_owned(),
+                "listar a presença de todo mundo",
+            ),
+            (
+                &db_x,
+                "community/nicks".to_owned(),
+                "listar os apelidos de todo mundo",
+            ),
+            (
+                &db_g,
+                format!("community/roleDefs/{group_b}"),
+                "quem cuida ler o cargo de outro grupo",
+            ),
+            (
+                &db_g,
+                format!("community/roleMembers/{group_b}"),
+                "quem cuida ler as pessoas de outro grupo",
+            ),
+            (
+                &db_g,
+                format!("community/roleRequests/{group_b}"),
+                "quem cuida ler a fila de outro grupo",
+            ),
+            (
+                &db_g,
+                "community/requests".to_owned(),
+                "quem cuida ler todos os pedidos",
+            ),
+            (
+                &db_g,
+                "community/banned".to_owned(),
+                "quem cuida ler os banidos",
+            ),
+        ] {
+            unreadable(db, path, what)?;
+        }
+        // Onde a pessoa está agora, e o apelido do proprietário no lugar do nome.
+        admin(
+            "PUT",
+            &format!("rooms/geral/members/{}", member.uid),
+            &json!({ "joinedAt": 1, "app": "teste" }),
+        )?;
+        wait_until(
+            "a barra de pessoas mostra em que canal o membro está",
+            || {
+                seen_by_keeper.snapshot().people().first().is_some_and(|p| {
+                    p.id == member.uid
+                        && p.online
+                        && p.channel.as_ref().is_some_and(|(id, _)| id == "geral")
+                })
+            },
+        )?;
+        admin(
+            "DELETE",
+            &format!("rooms/geral/members/{}", member.uid),
+            &Json::Null,
+        )?;
+        denied(
+            group::set_nick(&db_g, &member.uid, Some("Apelido")),
+            "quem cuida dar apelido",
+        )?;
+        group::set_nick(&db_o, &member.uid, Some("Apelido da Casa"))
+            .map_err(|e| format!("set_nick: {e}"))?;
+        for (view, who) in [
+            (&seen_by_keeper, "quem cuida"),
+            (&seen_by_owner, "o proprietário"),
+        ] {
+            wait_until(&format!("{who} vê o apelido no lugar do nome"), || {
+                let data = view.snapshot();
+                data.profiles.get(&member.uid).map(String::as_str) == Some("Apelido da Casa")
+                    && data.chosen_name(&member.uid) == Some("Membro")
+            })?;
+        }
+        group::set_nick(&db_o, &member.uid, None).map_err(|e| format!("set_nick: {e}"))?;
+        wait_until("sem apelido, volta o nome que a pessoa escolheu", || {
+            seen_by_keeper
+                .snapshot()
+                .profiles
+                .get(&member.uid)
+                .map(String::as_str)
+                == Some("Membro")
+        })?;
+        step(
+            "pessoas: cada conta só enxerga os grupos dela; nome e cor do cargo só para quem cuida; apelido só o proprietário",
+        );
+
+        // Convite: quem aceita pedidos do grupo cria; o pedido vai para as duas filas numa gravação só.
+        for (db, role, who, what) in [
+            (&db_x, &group_a, &member, "membro comum criar convite"),
+            (&db_g, &group_b, &keeper, "criar convite de outro grupo"),
+        ] {
+            match group::renew_invite(db, role, &who.uid, "") {
+                Err(DbError::Denied) => {}
+                other => return Err(format!("{what} devia ser recusado, deu {other:?}").into()),
+            }
+        }
+        let code = group::renew_invite(&db_g, &group_a, &keeper.uid, "")
+            .map_err(|e| format!("renew_invite: {e}"))?;
+        made_invites.borrow_mut().push(code.clone());
+        let panel = GroupWatch::start(&db_g, &group_a, both, || {});
+        wait_until("o painel do grupo mostra o convite em vigor", || {
+            panel.snapshot().invite == code
+        })?;
+        if group::invite_role(&db_n, &code) != group_a {
+            return Err("quem tem o código não descobriu para qual grupo ele é".into());
+        }
+        denied(
+            db_n.set(
+                &format!("community/roleRequests/{group_a}/{}", guest.uid),
+                json!({ "email": guest.email, "createdAt": 1 }),
+            ),
+            "entrar na fila do grupo sem o pedido ao proprietário",
+        )?;
+        let asked = group::request_access_with(
+            &db_n,
+            &guest.uid,
+            &guest.email,
+            "Convidada de Teste",
+            &code,
+            true,
+        )
+        .map_err(|e| format!("request_access_with: {e}"))?;
+        let request = admin_get(&format!("community/requests/{}", guest.uid))?;
+        if asked != group_a
+            || request["roleId"] != group_a.as_str()
+            || request["invite"] != code.as_str()
+            || request["name"] != "Convidada de Teste"
+            || request["email"] != guest.email.as_str()
+        {
+            return Err(format!("pedido com convite fora do esperado: {request}").into());
+        }
+        wait_until("o pedido aparece na fila do grupo, com nome", || {
+            panel
+                .snapshot()
+                .requests
+                .get(&guest.uid)
+                .is_some_and(|r| r.name == "Convidada de Teste" && r.email == guest.email)
+        })?;
+        wait_until(
+            "o proprietário vê o pedido com o grupo do convite",
+            || {
+                seen_by_owner
+                    .snapshot()
+                    .requests
+                    .get(&guest.uid)
+                    .is_some_and(|r| r.role_id == group_a && r.name == "Convidada de Teste")
+            },
+        )?;
+        // Sem convite nesta sessão (a pessoa abriu o link em outro lugar), o pedido fica como está.
+        let again = group::request_access_with(&db_n, &guest.uid, &guest.email, "", "", true)
+            .map_err(|e| format!("request_access_with: {e}"))?;
+        if again != group_a || admin_get(&format!("community/requests/{}", guest.uid))? != request {
+            return Err("o pedido feito pelo convite foi regravado sem o convite".into());
+        }
+        step(
+            "convite: só quem aceita pedidos do grupo cria; o pedido vai para as duas filas juntas e não é regravado sem convite",
+        );
+
+        // Aprovação por quem cuida: só quem pediu o grupo dele, e só para o grupo dele.
+        denied(
+            group::approve_into_role(&db_g, &refused.uid, &group_a),
+            "aprovar quem não pediu o grupo",
+        )?;
+        denied(
+            group::approve_into_role(&db_x, &guest.uid, &group_a),
+            "membro comum aprovar pedido",
+        )?;
+        denied(
+            group::approve_into_role(&db_g, &guest.uid, &group_b),
+            "aprovar para outro grupo",
+        )?;
+        group::approve_into_role(&db_g, &guest.uid, &group_a)
+            .map_err(|e| format!("approve_into_role: {e}"))?;
+        if admin_get(&format!("community/approved/{}", guest.uid))? != true
+            || admin_get(&format!("community/memberRoles/{}/{group_a}", guest.uid))? != true
+            || admin_get(&format!("community/roleMembers/{group_a}/{}", guest.uid))? != true
+            || !admin_get(&format!("community/requests/{}", guest.uid))?.is_null()
+            || !admin_get(&format!("community/roleRequests/{group_a}/{}", guest.uid))?.is_null()
+        {
+            return Err("aprovação pelo grupo incompleta".into());
+        }
+        // A convidada, aprovada: enxerga o grupo dela e mais nada.
+        let seen_by_guest = Community::start(&db_n, &guest.uid, || {});
+        wait_until("a convidada vê só as pessoas do grupo dela", || {
+            let data = seen_by_guest.snapshot();
+            data.loaded
+                && data.directory == set(&[&guest, &member, &keeper])
+                && data.people().len() == 3
+        })?;
+        let data = seen_by_guest.snapshot();
+        if !data.role_defs.is_empty()
+            || !data.managed_roles().is_empty()
+            || data.profiles.contains_key(&other.uid)
+            || data.profiles.contains_key(&owner.uid)
+            || data.role_members.contains_key(&group_b)
+            || data.people().iter().any(|p| p.color.is_some())
+        {
+            return Err("a convidada recebeu algo de fora do grupo dela".into());
+        }
+        unreadable(
+            &db_n,
+            format!("community/roleMembers/{group_b}"),
+            "a convidada ler as pessoas de outro grupo",
+        )?;
+        let guest_presence = Presence::start(&db_n, &guest.uid);
+        wait_until("o membro do grupo vê a convidada online", || {
+            online(&seen_by_member, &guest.uid)
+        })?;
+        let data = seen_by_other.snapshot();
+        if data.directory.contains(&guest.uid) || data.presence_of.contains_key(&guest.uid) {
+            return Err("quem é de outro grupo ficou sabendo da convidada".into());
+        }
+        step(
+            "convidada: quem cuida aprova só quem pediu o grupo dele; ela entra e enxerga só o grupo dela",
+        );
+
+        // Recusa, e convite trocado: o código velho deixa de valer.
+        let asked =
+            group::request_access_with(&db_r, &refused.uid, &refused.email, "", &code, true)
+                .map_err(|e| format!("request_access_with: {e}"))?;
+        if asked != group_a {
+            return Err("o segundo pedido pelo convite não foi para o grupo".into());
+        }
+        wait_until("o segundo pedido aparece na fila", || {
+            panel.snapshot().requests.contains_key(&refused.uid)
+        })?;
+        group::reject_role_request(&db_g, &refused.uid, &group_a)
+            .map_err(|e| format!("reject_role_request: {e}"))?;
+        if !admin_get(&format!("community/requests/{}", refused.uid))?.is_null()
+            || !admin_get(&format!("community/roleRequests/{group_a}/{}", refused.uid))?.is_null()
+            || !admin_get(&format!("community/approved/{}", refused.uid))?.is_null()
+        {
+            return Err("recusar deixou pedido em alguma fila, ou aprovou".into());
+        }
+        let newer = group::renew_invite(&db_g, &group_a, &keeper.uid, &code)
+            .map_err(|e| format!("renew_invite: {e}"))?;
+        made_invites.borrow_mut().push(newer.clone());
+        if !group::invite_role(&db_r, &code).is_empty()
+            || group::invite_role(&db_r, &newer) != group_a
+        {
+            return Err("gerar um convite novo não trocou o código que vale".into());
+        }
+        let asked =
+            group::request_access_with(&db_r, &refused.uid, &refused.email, "", &code, false)
+                .map_err(|e| format!("request_access_with: {e}"))?;
+        if !asked.is_empty()
+            || !admin_get(&format!("community/requests/{}", refused.uid))?.is_null()
+        {
+            return Err("um convite que não vale mais virou pedido".into());
+        }
+        step("fila do grupo: recusar limpa as duas filas; convite novo invalida o anterior");
+
+        // Tirar do grupo e bloquear: só quem cuida das pessoas dele, só no grupo dele, nunca o dono.
+        denied(
+            admin::set_member_role(&db_g, &other.uid, &group_b, false),
+            "tirar alguém de outro grupo",
+        )?;
+        denied(
+            admin::set_member_role(&db_g, &other.uid, &group_a, true),
+            "pôr no grupo quem não pediu",
+        )?;
+        denied(
+            group::block_from_role(&db_x, &guest.uid, &group_a),
+            "membro comum bloquear alguém",
+        )?;
+        denied(
+            group::block_from_role(&db_g, &other.uid, &group_b),
+            "bloquear em outro grupo",
+        )?;
+        denied(
+            group::block_from_role(&db_g, &owner.uid, &group_a),
+            "bloquear o proprietário",
+        )?;
+        denied(
+            admin::revoke_member(&db_g, &member.uid, &BTreeSet::from([group_a.clone()])),
+            "quem cuida do grupo expulsar da comunidade",
+        )?;
+        admin::set_member_role(&db_g, &member.uid, &group_a, false)
+            .map_err(|e| format!("tirar do grupo: {e}"))?;
+        wait_until("quem saiu do grupo deixa de ver as pessoas dele", || {
+            let data = seen_by_member.snapshot();
+            data.directory == set(&[&member]) && data.people().len() == 1
+        })?;
+        group::block_from_role(&db_g, &guest.uid, &group_a)
+            .map_err(|e| format!("block_from_role: {e}"))?;
+        wait_until("a bloqueada aparece no painel, com nome", || {
+            let panel = panel.snapshot();
+            panel.blocked.contains_key(&guest.uid)
+                && panel.names.get(&guest.uid).map(String::as_str) == Some("Convidada")
+        })?;
+        wait_until("a bloqueada deixa de ver o grupo", || {
+            seen_by_guest.snapshot().directory == set(&[&guest])
+        })?;
+        let asked = group::request_access_with(&db_n, &guest.uid, &guest.email, "", &newer, false)
+            .map_err(|e| format!("request_access_with: {e}"))?;
+        if !asked.is_empty() || !admin_get(&format!("community/requests/{}", guest.uid))?.is_null()
+        {
+            return Err("quem está bloqueado no grupo conseguiu pedir a volta".into());
+        }
+        group::unblock_from_role(&db_g, &guest.uid, &group_a)
+            .map_err(|e| format!("unblock_from_role: {e}"))?;
+        let asked = group::request_access_with(&db_n, &guest.uid, &guest.email, "", &newer, false)
+            .map_err(|e| format!("request_access_with: {e}"))?;
+        if asked != group_a {
+            return Err("depois do desbloqueio, o convite não virou pedido".into());
+        }
+        // Quem já é membro e pediu outro grupo: o proprietário dá o cargo sem mexer no resto.
+        admin::grant_requested_roles(&db_o, &guest.uid, std::slice::from_ref(&group_a), &group_a)
+            .map_err(|e| format!("grant_requested_roles: {e}"))?;
+        if admin_get(&format!("community/memberRoles/{}/{group_a}", guest.uid))? != true
+            || admin_get(&format!("community/approved/{}", guest.uid))? != true
+            || !admin_get(&format!("community/requests/{}", guest.uid))?.is_null()
+            || !admin_get(&format!("community/roleRequests/{group_a}/{}", guest.uid))?.is_null()
+        {
+            return Err("o pedido de quem já é membro não foi atendido por inteiro".into());
+        }
+        step(
+            "pessoas do grupo: quem cuida tira e bloqueia só no grupo dele; bloqueado não pede a volta até desbloquear",
+        );
+
+        // Banimento: só o proprietário; banido não pede acesso nem é aprovado.
+        let roles_of_other = BTreeSet::from([group_b.clone()]);
+        denied(
+            group::ban_member(&db_g, &other.uid, "Outro", &roles_of_other),
+            "quem cuida de grupo banir",
+        )?;
+        group::ban_member(&db_o, &other.uid, "Outro", &roles_of_other)
+            .map_err(|e| format!("ban_member: {e}"))?;
+        if !admin_get(&format!("community/approved/{}", other.uid))?.is_null()
+            || !admin_get(&format!("community/roleMembers/{group_b}/{}", other.uid))?.is_null()
+            || !db_z.get(&format!("community/banned/{}", other.uid))?["at"].is_number()
+        {
+            return Err("banir não tirou o acesso, ou o banido não consegue saber que foi".into());
+        }
+        match group::request_access_with(&db_z, &other.uid, &other.email, "", &newer, true) {
+            Err(DbError::Denied) => {}
+            other => {
+                return Err(
+                    format!("banido pedir acesso devia ser recusado, deu {other:?}").into(),
+                );
+            }
+        }
+        denied(
+            db_o.set(&format!("community/approved/{}", other.uid), json!(true)),
+            "aprovar um banido sem tirar o banimento",
+        )?;
+        wait_until("o proprietário vê o banido na lista, com o nome", || {
+            seen_by_owner
+                .snapshot()
+                .banned
+                .get(&other.uid)
+                .is_some_and(|ban| ban.name == "Outro" && ban.at > 0.0)
+        })?;
+        group::unban_member(&db_o, &other.uid).map_err(|e| format!("unban_member: {e}"))?;
+        group::request_access_with(&db_z, &other.uid, &other.email, "", "", true)
+            .map_err(|e| format!("pedido depois do banimento: {e}"))?;
+        step(
+            "banimento: só o proprietário; banido não pede acesso nem é aprovado até sair da lista",
+        );
+
+        // Excluir o grupo leva junto convite, fila, bloqueados e quem cuidava dele.
+        group::block_from_role(&db_g, &member.uid, &group_a)
+            .map_err(|e| format!("block_from_role: {e}"))?;
+        let asked =
+            group::request_access_with(&db_r, &refused.uid, &refused.email, "", &newer, true)
+                .map_err(|e| format!("request_access_with: {e}"))?;
+        if asked != group_a {
+            return Err("o pedido que ficaria na fila do grupo não foi feito".into());
+        }
+        let data = seen_by_owner.snapshot();
+        admin::delete_role(
+            &db_o,
+            &group_a,
+            &data.member_roles,
+            &data.category_roles,
+            &data.channel_roles,
+            &data.managers,
+        )
+        .map_err(|e| format!("delete_role: {e}"))?;
+        for path in [
+            format!("community/roleDefs/{group_a}"),
+            format!("community/roleMembers/{group_a}"),
+            format!("community/roleRequests/{group_a}"),
+            format!("community/roleBans/{group_a}"),
+            format!("community/roleInvites/{group_a}"),
+            format!("community/invites/{newer}"),
+            format!("community/managers/{}", keeper.uid),
+            format!("community/memberRoles/{}", guest.uid),
+        ] {
+            // (o pedido ao proprietário, em `requests`, fica: ele decide o que fazer com a pessoa)
+            if !admin_get(&path)?.is_null() {
+                return Err(format!("excluir o grupo deixou sobra em {path}").into());
+            }
+        }
+        drop((guest_presence, panel));
+        drop((
+            seen_by_owner,
+            seen_by_keeper,
+            seen_by_member,
+            seen_by_other,
+            seen_by_guest,
+        ));
+        step("excluir o grupo: convite, fila, bloqueados e quem cuidava saem junto");
+        Ok(())
+    })();
+
+    for db in [db_o, db_g, db_x, db_z, db_n, db_r] {
+        db.close();
+    }
+    for (person, _) in named {
+        for path in [
+            "community/approved",
+            "community/requests",
+            "community/roles",
+            "community/memberRoles",
+            "community/managers",
+            "community/profiles",
+            "community/presence",
+            "community/nicks",
+            "community/banned",
+            "rooms/geral/members",
+        ] {
+            let _ = admin("DELETE", &format!("{path}/{}", person.uid), &Json::Null);
+        }
+    }
+    for role in made_roles.into_inner() {
+        for path in [
+            "community/roleDefs",
+            "community/roleMembers",
+            "community/roleRequests",
+            "community/roleBans",
+            "community/roleInvites",
+        ] {
+            let _ = admin("DELETE", &format!("{path}/{role}"), &Json::Null);
+        }
+    }
+    for code in made_invites.into_inner() {
+        let _ = admin("DELETE", &format!("community/invites/{code}"), &Json::Null);
     }
     result
 }

@@ -3,7 +3,8 @@
 //! editor à direita com Exibição, Acesso e Membros).
 //!
 //! Solicitações, Membros e Cargos são só do proprietário (cargos são segredo dele); administrador vê
-//! só Canais, e só os que enxerga. As gravações saem como `Action::Run` e o banco confere tudo.
+//! só Canais, e só os que enxerga. Quem cuida de um grupo sem ser o proprietário vê "Meu grupo"
+//! (`group_panel.rs`). As gravações saem como `Action::Run` e o banco confere tudo.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,8 +12,10 @@ use egui::{Align2, Color32, CursorIcon, Rect, Sense, Ui, pos2, vec2};
 use lucide_icons::Icon;
 use nimbo_core::admin::{ROLE_SLOTS, is_system_channel, role_name_error, valid_color};
 use nimbo_core::community::{DEFAULT_CATEGORY, Level, RoleDef, Snapshot};
+use nimbo_core::rtdb::Db;
 
 use crate::dialogs::{Dialog, Then};
+use crate::group_panel::GroupPanel;
 use crate::images::Images;
 use crate::ops::Op;
 use crate::settings::Tab as SettingsTab;
@@ -29,6 +32,8 @@ pub const ROLE_COLORS: [&str; 10] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    /// "Meu grupo": só para quem cuida de um grupo sem ser o proprietário.
+    Group,
     Requests,
     Members,
     Roles,
@@ -59,6 +64,7 @@ pub struct Admin {
     role_tab: RoleTab,
     draft: Option<RoleDraft>,
     search: String,
+    group: GroupPanel,
 }
 
 fn level_label(data: &Snapshot, uid: &str) -> &'static str {
@@ -84,6 +90,8 @@ impl Admin {
     pub fn new(data: &Snapshot) -> Self {
         let tab = if data.owner {
             Tab::Requests
+        } else if !data.managed_roles().is_empty() {
+            Tab::Group
         } else {
             Tab::Channels
         };
@@ -94,7 +102,14 @@ impl Admin {
             role_tab: RoleTab::Display,
             draft: None,
             search: String::new(),
+            group: GroupPanel::default(),
         }
+    }
+
+    /// Abre "Meu grupo" no grupo com este nome (para as fotos de teste).
+    pub fn select_group(&mut self, data: &Snapshot, name: &str) {
+        self.tab = Tab::Group;
+        self.group.select(data, name);
     }
 
     /// Abre o editor de um cargo (o que acabou de ser criado, por exemplo).
@@ -114,12 +129,17 @@ impl Admin {
         };
     }
 
+    /// `db` e `site` servem ao painel do grupo: ele lê a fila e o convite só enquanto está aberto, e
+    /// monta o link do convite com o endereço do site.
+    #[expect(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         data: &Snapshot,
         images: &mut Images,
         now_ms: i64,
+        db: &Db,
+        site: &str,
         actions: &mut Vec<Action>,
     ) {
         egui::CentralPanel::default()
@@ -127,17 +147,24 @@ impl Admin {
             .show(ui, |ui| {
                 let area = ui.max_rect();
                 let painter = ui.painter().clone();
+                let groups = data.managed_roles().len();
+                let staff = data.level.is_staff();
+                let (kicker, heading) = match (staff, groups) {
+                    (true, _) => ("ADMINISTRAÇÃO", "Gerenciar comunidade"),
+                    (false, 1) => ("GRUPO", "Meu grupo"),
+                    (false, _) => ("GRUPOS", "Meus grupos"),
+                };
                 painter.text(
                     pos2(area.left() + 28.0, area.top() + 26.0),
                     Align2::LEFT_CENTER,
-                    "ADMINISTRAÇÃO",
+                    kicker,
                     theme::bold(10.5),
                     theme::MUTED,
                 );
                 painter.text(
                     pos2(area.left() + 28.0, area.top() + 48.0),
                     Align2::LEFT_CENTER,
-                    "Gerenciar comunidade",
+                    heading,
                     theme::bold(21.0),
                     theme::TEXT,
                 );
@@ -169,12 +196,13 @@ impl Admin {
                     actions.push(Action::CloseAdmin);
                 }
                 // Abas.
-                let pending = data
-                    .requests
-                    .keys()
-                    .filter(|uid| !data.approved.contains(*uid))
-                    .count();
+                let pending = data.pending_requests().len();
                 let mut tabs = Vec::new();
+                match groups {
+                    0 => {}
+                    1 => tabs.push((Tab::Group, "Meu grupo", 0)),
+                    _ => tabs.push((Tab::Group, "Meus grupos", 0)),
+                }
                 if data.owner {
                     tabs.extend([
                         (Tab::Requests, "Solicitações", pending),
@@ -182,7 +210,7 @@ impl Admin {
                         (Tab::Roles, "Cargos", 0),
                     ]);
                 }
-                if data.level.is_staff() {
+                if staff {
                     tabs.push((Tab::Channels, "Canais", 0));
                 }
                 if !tabs.iter().any(|(tab, ..)| *tab == self.tab)
@@ -258,9 +286,16 @@ impl Admin {
                         .max_rect(body)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                // Fora da aba do grupo, a fila e o convite dele deixam de ser lidos.
+                if self.tab != Tab::Group {
+                    self.group.close();
+                }
                 match self.tab {
+                    Tab::Group => self
+                        .group
+                        .show(&mut inner, data, images, now_ms, db, site, actions),
                     Tab::Requests => self.requests(&mut inner, data, images, now_ms, actions),
-                    Tab::Members => self.members(&mut inner, data, images, actions),
+                    Tab::Members => self.members(&mut inner, data, images, now_ms, actions),
                     Tab::Roles => self.roles(&mut inner, data, images, actions),
                     Tab::Channels => self.channels(&mut inner, data, actions),
                 }
@@ -285,11 +320,8 @@ impl Admin {
         now_ms: i64,
         actions: &mut Vec<Action>,
     ) {
-        let pending: Vec<_> = data
-            .requests
-            .iter()
-            .filter(|(uid, _)| !data.approved.contains(*uid))
-            .collect();
+        // Quem ainda não entrou, e quem já é membro mas pediu, por convite, um grupo que não tem.
+        let pending = data.pending_requests();
         if pending.is_empty() {
             Self::note(ui, "Nenhuma solicitação pendente.");
             return;
@@ -312,11 +344,17 @@ impl Admin {
                     let painter = ui.painter().clone();
                     painter.rect_filled(card, 12.0, theme::SURFACE);
                     painter.rect_stroke(card, 12.0, (1.0, theme::BORDER), egui::StrokeKind::Inside);
+                    // O nome da conta Google, quando veio; senão, o e-mail.
+                    let shown = if request.name.is_empty() {
+                        &request.email
+                    } else {
+                        &request.name
+                    };
                     crate::widgets::avatar(
                         &painter,
                         pos2(card.left() + 16.0 + 18.0, card.top() + 32.0),
                         36.0,
-                        &request.email,
+                        shown,
                     );
                     let left = card.left() + 16.0 + 36.0 + 12.0;
                     let reject = Rect::from_min_size(
@@ -327,23 +365,30 @@ impl Admin {
                         pos2(card.right() - 14.0 - 104.0, card.top() + 15.0),
                         vec2(104.0, 34.0),
                     );
-                    let email = theme::line(
-                        &painter,
-                        &request.email,
-                        theme::bold(14.0),
-                        theme::TEXT,
-                        reject.left() - 12.0 - left,
-                    );
-                    painter.galley(pos2(left, card.top() + 13.0), email, theme::TEXT);
-                    let when = format!("Pediu acesso {}", ago(now_ms, request.created_at));
-                    painter.text(
-                        pos2(left, card.top() + 44.0),
-                        Align2::LEFT_CENTER,
+                    let room = reject.left() - 12.0 - left;
+                    let title = theme::line(&painter, shown, theme::bold(14.0), theme::TEXT, room);
+                    painter.galley(pos2(left, card.top() + 13.0), title, theme::TEXT);
+                    let mut when = format!("Pediu acesso {}", ago(now_ms, request.created_at));
+                    if !request.name.is_empty() {
+                        when = format!("{} · {when}", request.email);
+                    }
+                    // Pedido que veio pelo convite de um grupo: o grupo aparece e já vem marcado.
+                    if let Some(def) = data.role_defs.get(&request.role_id) {
+                        when = format!("{when} · pelo convite de {}", def.name);
+                    }
+                    let when =
+                        theme::line(&painter, &when, theme::regular(12.5), theme::MUTED, room);
+                    painter.galley(
+                        pos2(left, card.top() + 44.0 - when.size().y / 2.0),
                         when,
-                        theme::regular(12.5),
                         theme::MUTED,
                     );
-                    let chosen = self.picked.entry(uid.clone()).or_default();
+                    let chosen = self.picked.entry(uid.clone()).or_insert_with(|| {
+                        Some(request.role_id.clone())
+                            .filter(|role| data.role_defs.contains_key(role))
+                            .into_iter()
+                            .collect()
+                    });
                     if button_at(
                         ui,
                         reject,
@@ -355,7 +400,10 @@ impl Admin {
                     )
                     .clicked()
                     {
-                        actions.push(Action::Run(Op::Reject { uid: uid.clone() }));
+                        actions.push(Action::Run(Op::Reject {
+                            uid: uid.clone(),
+                            requested: request.role_id.clone(),
+                        }));
                     }
                     if button_at(
                         ui,
@@ -386,6 +434,9 @@ impl Admin {
                         actions.push(Action::Run(Op::Approve {
                             uid: uid.clone(),
                             roles: ids,
+                            requested: request.role_id.clone(),
+                            // Já é membro e só pediu mais um grupo: o resto dela não muda.
+                            member: data.approved.contains(uid),
                             message,
                         }));
                     }
@@ -463,11 +514,12 @@ impl Admin {
         ui: &mut Ui,
         data: &Snapshot,
         images: &mut Images,
+        now_ms: i64,
         actions: &mut Vec<Action>,
     ) {
         Self::note(
             ui,
-            "Só você vê os cargos. Administrador cria e organiza os canais que enxerga, mas não entra em cargo do qual não faz parte. Clique com o botão direito numa pessoa (ou em \"…\") para dar cargos, mudar o nível ou revogar o acesso.",
+            "Só você vê os cargos. Administrador cria e organiza os canais que enxerga, mas não entra em cargo do qual não faz parte. Clique com o botão direito numa pessoa (ou em \"…\") para dar cargos, mudar o nível, dar um apelido, expulsar ou banir.",
         );
         let mut members: Vec<&String> = data.approved.iter().collect();
         let name_of = |uid: &str| {
@@ -604,7 +656,84 @@ impl Admin {
                         });
                     }
                 }
+                Self::banned(ui, data, now_ms, actions);
             });
+    }
+
+    /// Quem o proprietário baniu: não entra nem consegue pedir, até ser desbanido.
+    fn banned(ui: &mut Ui, data: &Snapshot, now_ms: i64, actions: &mut Vec<Action>) {
+        if data.banned.is_empty() {
+            return;
+        }
+        let width = ui.available_width().min(760.0);
+        ui.add_space(18.0);
+        let (head, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+        let title = theme::spaced(
+            ui.painter(),
+            &format!("BANIDOS ({})", data.banned.len()),
+            theme::bold(11.0),
+            theme::MUTED,
+            width,
+            0.66,
+        );
+        ui.painter().galley(
+            pos2(head.left(), head.center().y - title.size().y / 2.0),
+            title,
+            theme::MUTED,
+        );
+        ui.add_space(4.0);
+        Self::note(
+            ui,
+            "Quem está aqui não consegue pedir para entrar. Desbanir só devolve o direito de pedir.",
+        );
+        for (uid, ban) in &data.banned {
+            let (row, _) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
+            let painter = ui.painter().clone();
+            let name = if ban.name.is_empty() {
+                "Pessoa".to_owned()
+            } else {
+                ban.name.clone()
+            };
+            crate::widgets::avatar(
+                &painter,
+                pos2(row.left() + 12.0 + 18.0, row.center().y),
+                36.0,
+                &name,
+            );
+            let left = row.left() + 12.0 + 36.0 + 12.0;
+            let unban = Rect::from_min_size(
+                pos2(row.right() - 12.0 - 104.0, row.center().y - 17.0),
+                vec2(104.0, 34.0),
+            );
+            let room = unban.left() - 12.0 - left;
+            let title = theme::line(&painter, &name, theme::bold(14.0), theme::TEXT, room);
+            painter.galley(pos2(left, row.top() + 8.0), title, theme::TEXT);
+            let when = theme::line(
+                &painter,
+                &format!("Banido {}", ago(now_ms, ban.at)),
+                theme::regular(12.5),
+                theme::MUTED,
+                room,
+            );
+            painter.galley(pos2(left, row.top() + 29.0), when, theme::MUTED);
+            if button_at(
+                ui,
+                unban,
+                ui.scope_id().with(("desbanir", uid)),
+                "Desbanir",
+                None,
+                Kind::Ghost,
+                true,
+            )
+            .clicked()
+            {
+                actions.push(Action::Run(Op::Unban {
+                    uid: uid.clone(),
+                    name,
+                }));
+            }
+        }
+        ui.add_space(12.0);
     }
 
     fn roles(
@@ -797,6 +926,7 @@ impl Admin {
                 member_roles: data.member_roles.clone(),
                 category_roles: data.category_roles.clone(),
                 channel_roles: data.channel_roles.clone(),
+                managers: data.managers.clone(),
             };
             actions.push(Action::Ask(Box::new(Dialog::confirm(
                 "Excluir cargo?",
@@ -1383,16 +1513,23 @@ impl Admin {
     }
 
     fn channels(&mut self, ui: &mut Ui, data: &Snapshot, actions: &mut Vec<Action>) {
-        if button(
-            ui,
-            "Nova categoria",
-            Some(Icon::FolderPlus),
-            Kind::Ghost,
-            true,
-        )
-        .clicked()
-        {
+        // O proprietário cria categoria aberta. Administrador só cria dentro de um grupo de que cuida
+        // (as regras do banco recusam o resto), então o botão já diz em qual grupo ela nasce.
+        let group = data
+            .managed_roles()
+            .first()
+            .map(|(_, def, _)| def.name.clone());
+        let label = match &group {
+            Some(group) if !data.owner => format!("Nova categoria em {group}"),
+            _ => "Nova categoria".to_owned(),
+        };
+        let can = data.owner || group.is_some();
+        let response = button(ui, &label, Some(Icon::FolderPlus), Kind::Ghost, can);
+        if can && response.clicked() {
             actions.push(Action::CreateCategory);
+        }
+        if !can {
+            response.on_hover_text("Só quem cuida de um grupo cria categorias");
         }
         ui.add_space(14.0);
         let width = ui.available_width().min(760.0);

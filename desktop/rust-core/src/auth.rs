@@ -18,6 +18,9 @@ const REFRESH_BEFORE: Duration = Duration::from_secs(300);
 pub struct Session {
     pub uid: String,
     pub email: String,
+    /// Nome da conta Google (vazio quando o login não informou): vai no pedido de entrada, para quem
+    /// aprova reconhecer a pessoa.
+    pub name: String,
     pub id_token: String,
     pub refresh_token: String,
     pub expires_at: Instant,
@@ -75,6 +78,10 @@ pub fn sign_in_google(
         "returnIdpCredential": true,
     });
     let reply = call(|agent| agent.post(&url).send_json(&body))?;
+    let name = ["displayName", "fullName"]
+        .iter()
+        .find_map(|key| reply[*key].as_str().filter(|name| !name.is_empty()))
+        .unwrap_or("");
     session(
         &reply,
         "localId",
@@ -82,6 +89,7 @@ pub fn sign_in_google(
         "refreshToken",
         "expiresIn",
         reply["email"].as_str().unwrap_or(""),
+        name,
     )
 }
 
@@ -100,14 +108,21 @@ pub fn refresh(project: &Project, old: &Session) -> Result<Session, AuthError> {
         "refresh_token",
         "expires_in",
         &old.email,
+        &old.name,
     )
 }
 
 /// Volta a entrar com um token de renovação guardado de uma abertura anterior.
-pub fn resume(project: &Project, refresh_token: &str, email: &str) -> Result<Session, AuthError> {
+pub fn resume(
+    project: &Project,
+    refresh_token: &str,
+    email: &str,
+    name: &str,
+) -> Result<Session, AuthError> {
     let saved = Session {
         uid: String::new(),
         email: email.to_owned(),
+        name: name.to_owned(),
         id_token: String::new(),
         refresh_token: refresh_token.to_owned(),
         expires_at: Instant::now(),
@@ -122,6 +137,7 @@ fn session(
     refresh: &str,
     expires: &str,
     email: &str,
+    name: &str,
 ) -> Result<Session, AuthError> {
     let text = |key: &str| {
         reply[key]
@@ -140,6 +156,7 @@ fn session(
     Ok(Session {
         uid,
         email: email.to_owned(),
+        name: name.to_owned(),
         id_token,
         refresh_token,
         expires_at: Instant::now() + Duration::from_secs(seconds),

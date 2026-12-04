@@ -4,8 +4,10 @@
 //! pessoas que encontram nos canais que enxergam.
 //!
 //! Cargos são segredo do proprietário (pedido do dono em 17/11/2026: "senão o pessoal vai saber que
-//! tem mais cargo"): quem não é proprietário lê só os próprios cargos (`memberRoles/{eu}`, que decide
-//! o que ele vê), nunca nome, cor nem colegas de cargo nenhum.
+//! tem mais cargo"). Desde 03/12/2026 há duas aberturas, as duas presas a um cargo: quem **tem** o
+//! cargo lê a lista de pessoas dele (`roleMembers/{id}`, só ids: é a barra de pessoas) e quem
+//! **cuida** do cargo (`managers/{eu}/{id}`) lê também o nome e a cor (`roleDefs/{id}`). Ninguém lê
+//! nada de um cargo que não é dele: um grupo não enumera o outro.
 //!
 //! Quem garante o acesso são as regras do banco. As contas daqui (`channel_allowed` etc.) só decidem
 //! o que a interface mostra.
@@ -14,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::Json;
+use crate::group::ManagerPerms;
 use crate::rtdb::{Db, Event, ListenId};
 
 pub const DEFAULT_CATEGORY: &str = "lives";
@@ -91,6 +94,78 @@ pub struct RoleDef {
 pub struct Request {
     pub email: String,
     pub created_at: f64,
+    /// Nome da conta Google de quem pediu (pode vir vazio).
+    pub name: String,
+    /// Grupo do convite pelo qual a pessoa pediu (vazio sem convite).
+    pub role_id: String,
+}
+
+/// Presença de uma pessoa na comunidade: está com o Nimbo aberto agora, e quando esteve por último
+/// (0 = nunca vista). Não é a presença num canal (`RoomPresence`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PersonPresence {
+    pub online: bool,
+    pub seen: f64,
+}
+
+/// Banido da comunidade (só o proprietário lê): quando, e o nome guardado na hora.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ban {
+    pub at: f64,
+    pub name: String,
+}
+
+/// Uma pessoa na barra da direita.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+    /// Última vez online, em ms (0 = nunca vista), para quem está offline.
+    pub seen: f64,
+    /// Canal em que a pessoa está agora (só canais que quem olha enxerga): id e nome.
+    pub channel: Option<(String, String)>,
+    pub live: bool,
+    /// Cor do cargo: só o proprietário e quem cuida do cargo recebem.
+    pub color: Option<String>,
+}
+
+/// "há 5 min", "há 3 h", "há 2 dias": o bastante para saber se a pessoa anda por aqui (`ago` de
+/// `MemberList.tsx`). Vazio para quem nunca foi visto.
+pub fn seen_ago(at_ms: f64, now_ms: i64) -> String {
+    if at_ms <= 0.0 {
+        return String::new();
+    }
+    let minutes = ((now_ms as f64 - at_ms) / 60_000.0).round().max(1.0);
+    if minutes < 60.0 {
+        return format!("há {minutes} min");
+    }
+    let hours = (minutes / 60.0).round();
+    if hours < 24.0 {
+        return format!("há {hours} h");
+    }
+    match (hours / 24.0).round() {
+        days if days <= 1.0 => "há 1 dia".to_owned(),
+        days => format!("há {days} dias"),
+    }
+}
+
+/// Chave de ordenação por nome: sem maiúsculas e sem os acentos do português, para "Álvaro" ficar
+/// junto de "Ana" (o site usa `localeCompare` em pt-BR).
+pub fn name_key(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            other => other,
+        })
+        .collect()
 }
 
 /// Lives que uma pessoa tem no ar num canal.
@@ -119,8 +194,11 @@ pub struct Snapshot {
     pub channel_access: BTreeMap<String, Level>,
     pub category_roles: BTreeMap<String, Vec<String>>,
     pub channel_roles: BTreeMap<String, Vec<String>>,
-    /// Nome de exibição por pessoa.
+    /// Nome de exibição por pessoa, já com o apelido dado pelo proprietário no lugar.
     pub profiles: BTreeMap<String, String>,
+    /// Apelidos dados pelo proprietário, e o nome que a pessoa escolheu (só de quem tem apelido).
+    pub nicks: BTreeMap<String, String>,
+    pub chosen_names: BTreeMap<String, String>,
     pub avatars: BTreeMap<String, String>,
     pub roles: BTreeMap<String, Level>,
     pub role_defs: BTreeMap<String, RoleDef>,
@@ -132,6 +210,16 @@ pub struct Snapshot {
     /// Pessoas cujo perfil ainda está sendo buscado.
     pub resolving: BTreeSet<String>,
     pub presence: BTreeMap<String, RoomPresence>,
+    /// Quem cuida de qual cargo. Proprietário: todos. Demais: só a própria entrada.
+    pub managers: BTreeMap<String, BTreeMap<String, ManagerPerms>>,
+    /// Cargo → pessoas, só dos cargos que esta conta consegue ler (os dela e os de que cuida).
+    pub role_members: BTreeMap<String, BTreeSet<String>>,
+    /// Quem aparece na barra de pessoas: todos os aprovados (proprietário) ou os colegas dos cargos
+    /// desta conta.
+    pub directory: BTreeSet<String>,
+    pub presence_of: BTreeMap<String, PersonPresence>,
+    /// Banidos da comunidade (só o proprietário recebe).
+    pub banned: BTreeMap<String, Ban>,
 }
 
 impl Snapshot {
@@ -236,8 +324,141 @@ impl Snapshot {
         list
     }
 
-    /// Todos os cargos, do mais antigo ao mais novo (vazio para quem não é proprietário).
+    /// Cor de uma pessoa na barra de pessoas: a do primeiro cargo dela cujo nome e cor esta conta
+    /// conhece (todos, para o proprietário; os de que cuida, para quem cuida de grupo; nenhum, para
+    /// os demais).
+    pub fn person_color(&self, uid: &str) -> Option<&str> {
+        let mine = self.member_roles.get(uid)?;
+        let mut known: Vec<_> = mine
+            .iter()
+            .filter_map(|id| Some((id, self.role_defs.get(id)?)))
+            .collect();
+        known.sort_by(|a, b| {
+            a.1.created_at
+                .total_cmp(&b.1.created_at)
+                .then_with(|| a.0.cmp(b.0))
+        });
+        known.first().map(|(_, def)| def.color.as_str())
+    }
+
+    /// Grupos de que esta conta cuida sem ser o proprietário (com nome e cor já lidos), do mais
+    /// antigo ao mais novo, e o que ela pode fazer em cada um.
+    pub fn managed_roles(&self) -> Vec<(&String, &RoleDef, ManagerPerms)> {
+        if self.owner {
+            return Vec::new();
+        }
+        let mut list: Vec<_> = self
+            .managers
+            .get(&self.uid)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, perms)| Some((id, self.role_defs.get(id)?, *perms)))
+            .collect();
+        list.sort_by(|a, b| {
+            a.1.created_at
+                .total_cmp(&b.1.created_at)
+                .then_with(|| a.0.cmp(b.0))
+        });
+        list
+    }
+
+    /// Grupos em que esta conta, cuidando das pessoas deles, pode tirar ou bloquear `uid`.
+    pub fn manageable_roles_of(&self, uid: &str) -> Vec<(&String, &RoleDef)> {
+        self.managed_roles()
+            .into_iter()
+            .filter(|(id, _, perms)| {
+                perms.members
+                    && self
+                        .member_roles
+                        .get(uid)
+                        .is_some_and(|set| set.contains(*id))
+            })
+            .map(|(id, def, _)| (id, def))
+            .collect()
+    }
+
+    /// Pedidos que esperam o proprietário: quem ainda não entrou, e quem já é membro mas pediu, por
+    /// convite, um grupo que ainda não tem (`pending` em `AdminPanel.tsx`).
+    pub fn pending_requests(&self) -> Vec<(&String, &Request)> {
+        self.requests
+            .iter()
+            .filter(|(uid, request)| {
+                !self.approved.contains(*uid)
+                    || (!request.role_id.is_empty()
+                        && !self
+                            .member_roles
+                            .get(*uid)
+                            .is_some_and(|set| set.contains(&request.role_id)))
+            })
+            .collect()
+    }
+
+    /// Nome que a pessoa escolheu, mesmo quando um apelido aparece no lugar.
+    pub fn chosen_name(&self, uid: &str) -> Option<&str> {
+        self.chosen_names
+            .get(uid)
+            .or_else(|| self.profiles.get(uid))
+            .map(String::as_str)
+    }
+
+    /// A barra de pessoas (`persons` em `App.tsx` + `sortPeople` em `MemberList.tsx`): quem esta
+    /// conta pode ver, com onde está agora. Ordem: quem está ao vivo, quem está num canal, o resto
+    /// dos online; depois os offline. Dentro de cada grupo, por nome.
+    pub fn people(&self) -> Vec<Person> {
+        // Em que canal cada pessoa está agora, entre os canais que esta conta enxerga.
+        let mut place: BTreeMap<&str, (&String, bool)> = BTreeMap::new();
+        for (channel, room) in &self.presence {
+            if !self.channel_allowed(channel, &self.uid) {
+                continue;
+            }
+            for member in &room.members {
+                place.entry(member.as_str()).or_insert((channel, false));
+            }
+            for member in room.streams.keys() {
+                place.insert(member.as_str(), (channel, true));
+            }
+        }
+        let mut people: Vec<Person> = self
+            .directory
+            .iter()
+            .filter_map(|id| {
+                let name = self.profiles.get(id)?;
+                let at = place.get(id.as_str());
+                let presence = self.presence_of.get(id).copied().unwrap_or_default();
+                Some(Person {
+                    id: id.clone(),
+                    name: name.clone(),
+                    // Quem está num canal está online, mesmo que a marca de presença ainda não tenha chegado.
+                    online: *id == self.uid || presence.online || at.is_some(),
+                    seen: presence.seen,
+                    channel: at.map(|(channel, _)| {
+                        let name = self
+                            .channels
+                            .get(*channel)
+                            .map_or_else(|| (*channel).clone(), |c| c.name.clone());
+                        ((*channel).clone(), name)
+                    }),
+                    live: at.is_some_and(|(_, live)| *live),
+                    color: self.person_color(id).map(str::to_owned),
+                })
+            })
+            .collect();
+        let rank = |p: &Person| match (p.online, p.live, p.channel.is_some()) {
+            (false, ..) => 3,
+            (true, true, _) => 0,
+            (true, false, true) => 1,
+            (true, false, false) => 2,
+        };
+        people.sort_by_cached_key(|p| (rank(p), name_key(&p.name), p.id.clone()));
+        people
+    }
+
+    /// Todos os cargos, do mais antigo ao mais novo (vazio para quem não é proprietário: os cargos
+    /// de que alguém cuida ficam em `managed_roles`).
     pub fn ordered_roles(&self) -> Vec<(&String, &RoleDef)> {
+        if !self.owner {
+            return Vec::new();
+        }
         let mut list: Vec<_> = self.role_defs.iter().collect();
         list.sort_by(|a, b| {
             a.1.created_at
@@ -363,6 +584,27 @@ fn sets(value: &Json) -> BTreeMap<String, BTreeSet<String>> {
         .unwrap_or_default()
 }
 
+fn person_presence(value: &Json) -> PersonPresence {
+    PersonPresence {
+        online: value["sessions"]
+            .as_object()
+            .is_some_and(|sessions| !sessions.is_empty()),
+        seen: value["seen"].as_f64().unwrap_or(0.0),
+    }
+}
+
+fn manager_perms(value: &Json) -> BTreeMap<String, ManagerPerms> {
+    value
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(role, perms)| (role.clone(), ManagerPerms::parse(perms)))
+                .filter(|(_, perms)| perms.any())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn streams(value: &Json) -> BTreeMap<String, Live> {
     let on = |live: &Json| live["streamId"].as_str().is_some_and(|id| !id.is_empty());
     value
@@ -402,6 +644,18 @@ struct Raw {
     own_roles: BTreeSet<String>,
     requests: BTreeMap<String, Request>,
     approved: BTreeSet<String>,
+    /// Só o proprietário: as listas inteiras.
+    all_managers: BTreeMap<String, BTreeMap<String, ManagerPerms>>,
+    all_role_members: BTreeMap<String, BTreeSet<String>>,
+    all_nicks: BTreeMap<String, String>,
+    all_presence: BTreeMap<String, PersonPresence>,
+    banned: BTreeMap<String, Ban>,
+    /// Os demais: de que cargos esta conta cuida, e, um a um, as pessoas dos cargos que ela tem ou
+    /// de que cuida (`None` enquanto a lista ainda não chegou ou foi recusada) e o nome e a cor só
+    /// dos cargos de que cuida.
+    own_managers: BTreeMap<String, ManagerPerms>,
+    circle: BTreeMap<String, BTreeSet<String>>,
+    managed_defs: BTreeMap<String, RoleDef>,
     category_ids: BTreeSet<String>,
     channel_ids: BTreeSet<String>,
     categories: BTreeMap<String, Category>,
@@ -409,6 +663,8 @@ struct Raw {
     /// Perfil de quem aparece nos canais: `Some(None)` é "perguntei e não tem".
     people: BTreeMap<String, Option<String>>,
     people_avatars: BTreeMap<String, String>,
+    people_nicks: BTreeMap<String, String>,
+    people_presence: BTreeMap<String, PersonPresence>,
     rooms: BTreeMap<String, RoomPresence>,
 }
 
@@ -423,6 +679,9 @@ struct Subs {
     channels: HashMap<String, ListenId>,
     people: HashMap<String, Vec<ListenId>>,
     rooms: HashMap<String, Vec<ListenId>>,
+    /// Pessoas de cada cargo que a conta tem ou de que cuida, e nome e cor dos cargos de que cuida.
+    circle: HashMap<String, ListenId>,
+    managed_defs: HashMap<String, ListenId>,
     permissions: String,
 }
 
@@ -503,7 +762,9 @@ impl Drop for Community {
             .chain(subs.categories.into_values())
             .chain(subs.channels.into_values())
             .chain(subs.people.into_values().flatten())
-            .chain(subs.rooms.into_values().flatten());
+            .chain(subs.rooms.into_values().flatten())
+            .chain(subs.circle.into_values())
+            .chain(subs.managed_defs.into_values());
         for id in ids {
             self.inner.db.unlisten(id);
         }
@@ -554,6 +815,18 @@ impl Inner {
         if subs.mode != Some(owner) {
             self.drop_all(subs.mode_subs.drain(..));
             self.drop_all(subs.people.drain().flat_map(|(_, ids)| ids));
+            self.drop_all(subs.circle.drain().map(|(_, id)| id));
+            self.drop_all(subs.managed_defs.drain().map(|(_, id)| id));
+            raw.all_managers.clear();
+            raw.all_role_members.clear();
+            raw.all_nicks.clear();
+            raw.all_presence.clear();
+            raw.banned.clear();
+            raw.own_managers.clear();
+            raw.circle.clear();
+            raw.managed_defs.clear();
+            raw.people_nicks.clear();
+            raw.people_presence.clear();
             raw.profiles = None;
             raw.avatars.clear();
             raw.net_admins.clear();
@@ -611,6 +884,8 @@ impl Inner {
                                             Request {
                                                 email: text(r, "email"),
                                                 created_at: r["createdAt"].as_f64().unwrap_or(0.0),
+                                                name: text(r, "name"),
+                                                role_id: text(r, "roleId"),
                                             },
                                         )
                                     })
@@ -625,6 +900,49 @@ impl Inner {
                                 map.iter()
                                     .filter(|(_, on)| on.as_bool() == Some(true))
                                     .map(|(k, _)| k.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }),
+                    self.hook("community/managers".into(), |raw, v| {
+                        raw.all_managers = v
+                            .and_then(Json::as_object)
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(uid, roles)| (uid.clone(), manager_perms(roles)))
+                                    .filter(|(_, roles)| !roles.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }),
+                    self.hook("community/roleMembers".into(), |raw, v| {
+                        raw.all_role_members = v.map(sets).unwrap_or_default();
+                    }),
+                    self.hook("community/nicks".into(), |raw, v| {
+                        raw.all_nicks = v.map(texts).unwrap_or_default();
+                    }),
+                    self.hook("community/presence".into(), |raw, v| {
+                        raw.all_presence = v
+                            .and_then(Json::as_object)
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(uid, node)| (uid.clone(), person_presence(node)))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }),
+                    self.hook("community/banned".into(), |raw, v| {
+                        raw.banned = v
+                            .and_then(Json::as_object)
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(uid, ban)| {
+                                        let ban = Ban {
+                                            at: ban["at"].as_f64().unwrap_or(0.0),
+                                            name: text(ban, "name"),
+                                        };
+                                        (uid.clone(), ban)
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -659,12 +977,67 @@ impl Inner {
                     self.hook(format!("community/memberRoles/{uid}"), |raw, v| {
                         raw.own_roles = v.map(keys).unwrap_or_default()
                     }),
+                    self.hook(format!("community/managers/{uid}"), |raw, v| {
+                        raw.own_managers = v.map(manager_perms).unwrap_or_default()
+                    }),
                 ]
             };
         }
 
-        // Quem não é proprietário só conhece os próprios cargos (os ids, que decidem o que ele vê);
-        // nome, cor e colegas de cargo nenhum chegam a ele.
+        // Quem não é proprietário lê, um a um: a lista de pessoas dos cargos que tem ou de que cuida
+        // (é a barra de pessoas) e o nome e a cor só dos cargos de que cuida. O resto o servidor recusa.
+        if !owner {
+            let managed: BTreeSet<String> = raw.own_managers.keys().cloned().collect();
+            let circle: BTreeSet<String> = raw.own_roles.union(&managed).cloned().collect();
+            let gone: Vec<String> = subs
+                .circle
+                .keys()
+                .filter(|id| !circle.contains(*id))
+                .cloned()
+                .collect();
+            for id in gone {
+                self.drop_all(subs.circle.remove(&id));
+                raw.circle.remove(&id);
+            }
+            for id in &circle {
+                if subs.circle.contains_key(id) {
+                    continue;
+                }
+                let key = id.clone();
+                let listen = self.hook(
+                    format!("community/roleMembers/{id}"),
+                    move |raw, v| match v {
+                        Some(members) => drop(raw.circle.insert(key.clone(), keys(members))),
+                        None => drop(raw.circle.remove(&key)),
+                    },
+                );
+                subs.circle.insert(id.clone(), listen);
+            }
+            let gone: Vec<String> = subs
+                .managed_defs
+                .keys()
+                .filter(|id| !managed.contains(*id))
+                .cloned()
+                .collect();
+            for id in gone {
+                self.drop_all(subs.managed_defs.remove(&id));
+                raw.managed_defs.remove(&id);
+            }
+            for id in &managed {
+                if subs.managed_defs.contains_key(id) {
+                    continue;
+                }
+                let key = id.clone();
+                let listen = self.hook(format!("community/roleDefs/{id}"), move |raw, v| {
+                    match v.and_then(role_def) {
+                        Some(def) => drop(raw.managed_defs.insert(key.clone(), def)),
+                        None => drop(raw.managed_defs.remove(&key)),
+                    }
+                });
+                subs.managed_defs.insert(id.clone(), listen);
+            }
+        }
+
         let roles = if owner {
             raw.all_roles.clone()
         } else {
@@ -673,14 +1046,49 @@ impl Inner {
         let role_defs = if owner {
             raw.all_defs.clone()
         } else {
-            BTreeMap::new()
+            raw.managed_defs.clone()
+        };
+        let role_members = if owner {
+            raw.all_role_members.clone()
+        } else {
+            raw.circle.clone()
         };
         let member_roles = if owner {
             raw.all_member_roles.clone()
-        } else if raw.own_roles.is_empty() {
+        } else {
+            // O que dá para saber dos outros: quem está nos cargos que esta conta lê.
+            let mut known: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (role, members) in &role_members {
+                for member in members {
+                    known
+                        .entry(member.clone())
+                        .or_default()
+                        .insert(role.clone());
+                }
+            }
+            if raw.own_roles.is_empty() {
+                known.remove(uid);
+            } else {
+                known.insert(uid.to_owned(), raw.own_roles.clone());
+            }
+            known
+        };
+        let managers = if owner {
+            raw.all_managers.clone()
+        } else if raw.own_managers.is_empty() {
             BTreeMap::new()
         } else {
-            BTreeMap::from([(uid.to_owned(), raw.own_roles.clone())])
+            BTreeMap::from([(uid.to_owned(), raw.own_managers.clone())])
+        };
+        let directory: BTreeSet<String> = if owner {
+            raw.approved.clone()
+        } else {
+            role_members
+                .values()
+                .flatten()
+                .cloned()
+                .chain([uid.to_owned()])
+                .collect()
         };
 
         // O servidor só entrega as categorias e canais que a conta pode ver, e uma leitura recusada
@@ -796,6 +1204,13 @@ impl Inner {
             approved: raw.approved.clone(),
             resolving: BTreeSet::new(),
             presence: BTreeMap::new(),
+            nicks: raw.all_nicks.clone(),
+            chosen_names: BTreeMap::new(),
+            managers,
+            role_members,
+            directory,
+            presence_of: raw.all_presence.clone(),
+            banned: raw.banned.clone(),
         };
         next.categories.insert(
             DEFAULT_CATEGORY.into(),
@@ -858,12 +1273,13 @@ impl Inner {
         next.presence = raw.rooms.clone();
 
         // Fora o proprietário, ninguém lista a comunidade: lê, uma a uma, as pessoas que aparecem
-        // nos canais visíveis.
+        // nos canais visíveis e os colegas dos cargos desta conta (a barra de pessoas).
         if !owner {
             let seen: BTreeSet<String> = if next.loaded {
                 raw.rooms
                     .values()
                     .flat_map(|room| room.members.iter().chain(room.streams.keys()))
+                    .chain(next.directory.iter())
                     .cloned()
                     .collect()
             } else {
@@ -879,12 +1295,15 @@ impl Inner {
                 self.drop_all(subs.people.remove(&id).unwrap_or_default());
                 raw.people.remove(&id);
                 raw.people_avatars.remove(&id);
+                raw.people_nicks.remove(&id);
+                raw.people_presence.remove(&id);
             }
             for id in &seen {
                 if subs.people.contains_key(id) {
                     continue;
                 }
                 let (profile_id, avatar_id) = (id.clone(), id.clone());
+                let (nick_id, presence_id) = (id.clone(), id.clone());
                 subs.people.insert(
                     id.clone(),
                     vec![
@@ -900,6 +1319,21 @@ impl Inner {
                                 ),
                                 None => drop(raw.people_avatars.remove(&avatar_id)),
                             }
+                        }),
+                        self.hook(format!("community/nicks/{id}"), move |raw, v| {
+                            match v.and_then(Json::as_str) {
+                                Some(nick) => {
+                                    drop(raw.people_nicks.insert(nick_id.clone(), nick.to_owned()))
+                                }
+                                None => drop(raw.people_nicks.remove(&nick_id)),
+                            }
+                        }),
+                        self.hook(format!("community/presence/{id}"), move |raw, v| match v {
+                            Some(node) => drop(
+                                raw.people_presence
+                                    .insert(presence_id.clone(), person_presence(node)),
+                            ),
+                            None => drop(raw.people_presence.remove(&presence_id)),
                         }),
                     ],
                 );
@@ -919,8 +1353,130 @@ impl Inner {
                         .entry(id.clone())
                         .or_insert_with(|| photo.clone());
                 }
+                if let Some(nick) = raw.people_nicks.get(id) {
+                    next.nicks.insert(id.clone(), nick.clone());
+                }
+                if let Some(presence) = raw.people_presence.get(id) {
+                    next.presence_of.insert(id.clone(), *presence);
+                }
+            }
+        }
+        // Apelido dado pelo proprietário: aparece no lugar do nome, em toda a interface.
+        for (id, nick) in &next.nicks {
+            if let Some(name) = next.profiles.get_mut(id) {
+                let chosen = std::mem::replace(name, nick.clone());
+                next.chosen_names.insert(id.clone(), chosen);
             }
         }
         *snapshot = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seen_ago_matches_the_site() {
+        let now = 1_000_000_000_000;
+        let ago = |minutes: f64| seen_ago(now as f64 - minutes * 60_000.0, now);
+        assert_eq!(seen_ago(0.0, now), "");
+        assert_eq!(ago(0.0), "há 1 min");
+        assert_eq!(ago(5.0), "há 5 min");
+        assert_eq!(ago(59.0), "há 59 min");
+        assert_eq!(ago(60.0), "há 1 h");
+        assert_eq!(ago(23.0 * 60.0), "há 23 h");
+        assert_eq!(ago(24.0 * 60.0), "há 1 dia");
+        assert_eq!(ago(3.0 * 24.0 * 60.0), "há 3 dias");
+    }
+
+    #[test]
+    fn name_key_ignores_case_and_accents() {
+        assert_eq!(name_key("Álvaro"), "alvaro");
+        assert_eq!(name_key("João Conceição"), "joao conceicao");
+        assert!(name_key("Álvaro") < name_key("Ana"));
+    }
+
+    /// Quem está ao vivo, quem está num canal, o resto dos online e os offline, cada grupo por nome;
+    /// só entra quem está no diretório desta conta.
+    #[test]
+    fn people_are_ordered_like_the_site() {
+        let me = "eu".to_owned();
+        let mut data = Snapshot {
+            loaded: true,
+            uid: me.clone(),
+            ..Snapshot::default()
+        };
+        data.channels.insert(
+            "geral".into(),
+            Channel {
+                name: "Geral".into(),
+                description: String::new(),
+                category_id: "lives".into(),
+                enabled: true,
+            },
+        );
+        data.categories.insert(
+            "lives".into(),
+            Category {
+                name: "Lives".into(),
+                order: 1.0,
+            },
+        );
+        for (id, name) in [
+            ("eu", "Zeca"),
+            ("ana", "Ana"),
+            ("bia", "Bia"),
+            ("caio", "Caio"),
+            ("dudu", "Dudu"),
+            ("fora", "Fora do grupo"),
+        ] {
+            data.profiles.insert(id.into(), name.into());
+            if id != "fora" {
+                data.directory.insert(id.into());
+            }
+        }
+        // Sem perfil: está no diretório mas não aparece.
+        data.directory.insert("sem-perfil".into());
+        data.presence_of.insert(
+            "ana".into(),
+            PersonPresence {
+                online: true,
+                seen: 5.0,
+            },
+        );
+        data.presence_of.insert(
+            "dudu".into(),
+            PersonPresence {
+                online: false,
+                seen: 7.0,
+            },
+        );
+        let mut room = RoomPresence {
+            members: vec!["bia".into(), "caio".into(), "fora".into()],
+            ..RoomPresence::default()
+        };
+        room.streams.insert(
+            "caio".into(),
+            Live {
+                screen: true,
+                camera: false,
+            },
+        );
+        data.presence.insert("geral".into(), room);
+
+        let people = data.people();
+        let order: Vec<&str> = people.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(order, ["caio", "bia", "ana", "eu", "dudu"]);
+        let by_id = |id: &str| people.iter().find(|p| p.id == id).expect("pessoa");
+        assert!(by_id("caio").live && by_id("caio").online);
+        assert_eq!(
+            by_id("bia").channel,
+            Some(("geral".to_owned(), "Geral".to_owned()))
+        );
+        assert!(by_id("bia").online && !by_id("bia").live);
+        assert!(by_id("eu").online && by_id("eu").channel.is_none());
+        assert!(!by_id("dudu").online);
+        assert_eq!(by_id("dudu").seen, 7.0);
     }
 }

@@ -10,6 +10,7 @@ use serde_json::{Map, json};
 
 use crate::Json;
 use crate::community::{DEFAULT_CATEGORY, Level, SYSTEM_CHANNELS};
+use crate::group::ManagerPerms;
 use crate::rtdb::{Db, DbError, push_id};
 
 /// Quantos cargos uma categoria ou canal aceita (as regras só olham as posições "0".."4").
@@ -76,7 +77,7 @@ pub fn set_level(db: &Db, uid: &str, level: Level) -> Result<(), DbError> {
 /// ficam (`revokeMember` no site).
 pub fn revoke_member(db: &Db, uid: &str, roles: &BTreeSet<String>) -> Result<(), DbError> {
     let mut changes = Map::new();
-    for path in ["approved", "roles", "netAdmins", "memberRoles"] {
+    for path in ["approved", "roles", "netAdmins", "managers", "memberRoles"] {
         changes.insert(format!("{path}/{uid}"), Json::Null);
     }
     for role in roles {
@@ -86,8 +87,14 @@ pub fn revoke_member(db: &Db, uid: &str, roles: &BTreeSet<String>) -> Result<(),
 }
 
 /// Aprova já nos cargos escolhidos. Quem entra começa do zero: nível e cargos de uma passagem
-/// anterior não voltam (`approveMember` no site).
-pub fn approve_member(db: &Db, uid: &str, roles: &[String]) -> Result<(), DbError> {
+/// anterior não voltam (`approveMember` no site). `requested` é o grupo do convite pelo qual a pessoa
+/// pediu (vazio sem convite): o pedido sai da fila dele na mesma gravação.
+pub fn approve_member(
+    db: &Db,
+    uid: &str,
+    roles: &[String],
+    requested: &str,
+) -> Result<(), DbError> {
     let mut changes = Map::new();
     changes.insert(format!("approved/{uid}"), json!(true));
     changes.insert(format!("roles/{uid}"), Json::Null);
@@ -103,13 +110,42 @@ pub fn approve_member(db: &Db, uid: &str, roles: &[String]) -> Result<(), DbErro
     for id in roles {
         changes.insert(format!("roleMembers/{id}/{uid}"), json!(true));
     }
+    if !requested.is_empty() {
+        changes.insert(format!("roleRequests/{requested}/{uid}"), Json::Null);
+    }
     db.update("community", Json::Object(changes))?;
     let _ = db.remove(&format!("community/requests/{uid}"));
     Ok(())
 }
 
-pub fn reject_request(db: &Db, uid: &str) -> Result<(), DbError> {
-    db.remove(&format!("community/requests/{uid}"))
+/// Quem já é membro e pediu, por convite, a entrada em outro grupo: ganha os cargos marcados e o
+/// pedido sai das duas filas, sem mexer no nível nem nos cargos que a pessoa já tinha.
+pub fn grant_requested_roles(
+    db: &Db,
+    uid: &str,
+    roles: &[String],
+    requested: &str,
+) -> Result<(), DbError> {
+    let mut changes = Map::new();
+    for id in roles {
+        changes.insert(format!("memberRoles/{uid}/{id}"), json!(true));
+        changes.insert(format!("roleMembers/{id}/{uid}"), json!(true));
+    }
+    if !requested.is_empty() {
+        changes.insert(format!("roleRequests/{requested}/{uid}"), Json::Null);
+    }
+    changes.insert(format!("requests/{uid}"), Json::Null);
+    db.update("community", Json::Object(changes))
+}
+
+/// Recusa um pedido de entrada; o que veio por convite sai também da fila do grupo.
+pub fn reject_request(db: &Db, uid: &str, requested: &str) -> Result<(), DbError> {
+    let mut changes = Map::new();
+    changes.insert(format!("requests/{uid}"), Json::Null);
+    if !requested.is_empty() {
+        changes.insert(format!("roleRequests/{requested}/{uid}"), Json::Null);
+    }
+    db.update("community", Json::Object(changes))
 }
 
 /// Cria um cargo e devolve o id.
@@ -141,17 +177,43 @@ pub fn update_role(db: &Db, id: &str, name: &str, color: &str) -> Result<(), DbE
     )
 }
 
-/// Excluir um cargo também o tira das pessoas e das categorias e canais, numa gravação só.
+/// Excluir um cargo também o tira das pessoas e das categorias e canais, numa gravação só. O convite
+/// do cargo, a fila de pedidos, os bloqueados e quem cuidava dele saem junto (`managers` é a lista de
+/// quem cuida do quê, como o proprietário lê).
 pub fn delete_role(
     db: &Db,
     id: &str,
     member_roles: &BTreeMap<String, BTreeSet<String>>,
     category_roles: &BTreeMap<String, Vec<String>>,
     channel_roles: &BTreeMap<String, Vec<String>>,
+    managers: &BTreeMap<String, BTreeMap<String, ManagerPerms>>,
 ) -> Result<(), DbError> {
     let mut changes = Map::new();
-    changes.insert(format!("roleDefs/{id}"), Json::Null);
-    changes.insert(format!("roleMembers/{id}"), Json::Null);
+    for path in ["roleDefs", "roleMembers", "roleInvites"] {
+        changes.insert(format!("{path}/{id}"), Json::Null);
+    }
+    // A fila de pedidos e os bloqueados só aceitam gravação pessoa por pessoa (as regras não têm
+    // permissão no nível do cargo: apagar `roleRequests/{id}` inteiro é recusado até para o
+    // proprietário), então cada entrada sai pelo próprio caminho.
+    for path in ["roleRequests", "roleBans"] {
+        let entries = db.get(&format!("community/{path}/{id}"))?;
+        for uid in entries.as_object().into_iter().flat_map(|map| map.keys()) {
+            changes.insert(format!("{path}/{id}/{uid}"), Json::Null);
+        }
+    }
+    let invite = db
+        .get(&format!("community/roleInvites/{id}"))
+        .ok()
+        .and_then(|code| code.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if !invite.is_empty() {
+        changes.insert(format!("invites/{invite}"), Json::Null);
+    }
+    for (uid, roles) in managers {
+        if roles.contains_key(id) {
+            changes.insert(format!("managers/{uid}/{id}"), Json::Null);
+        }
+    }
     for (uid, roles) in member_roles {
         if roles.contains(id) {
             changes.insert(format!("memberRoles/{uid}/{id}"), Json::Null);
@@ -262,19 +324,30 @@ pub fn delete_channel(db: &Db, id: &str) -> Result<(), DbError> {
     Ok(())
 }
 
-pub fn create_category(db: &Db, uid: &str, name: &str) -> Result<String, DbError> {
+/// Cria uma categoria e devolve o id. `roles` são os grupos que vão enxergá-la, gravados junto: o
+/// proprietário pode criar uma categoria aberta (sem grupo); o administrador só cria já presa a um
+/// grupo de que ele cuida, senão ela nasceria aberta a todos os grupos (as regras recusam).
+pub fn create_category(
+    db: &Db,
+    uid: &str,
+    name: &str,
+    roles: &[String],
+) -> Result<String, DbError> {
     if let Some(error) = name_error(name) {
         return Err(invalid(error));
     }
     let id = push_id(db.server_now_ms());
     let order = db.server_now_ms();
-    db.update(
-        "community",
-        json!({
-            format!("categories/{id}"): { "name": name.trim(), "createdAt": order, "createdBy": uid, "order": order },
-            format!("categoryIds/{id}"): order,
-        }),
-    )?;
+    let mut changes = Map::new();
+    changes.insert(
+        format!("categories/{id}"),
+        json!({ "name": name.trim(), "createdAt": order, "createdBy": uid, "order": order }),
+    );
+    changes.insert(format!("categoryIds/{id}"), json!(order));
+    if !roles.is_empty() {
+        changes.insert(format!("categoryRoles/{id}"), slots(roles));
+    }
+    db.update("community", Json::Object(changes))?;
     Ok(id)
 }
 

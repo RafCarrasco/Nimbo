@@ -65,6 +65,15 @@ pub enum Action {
     Ask(Box<Dialog>),
     /// Duplo clique num ladrilho: tela cheia com aquela live (ou sai dela).
     Fullscreen(String),
+    /// Mostra ou esconde a barra de pessoas.
+    TogglePeople,
+    /// Abre a caixa para colar o convite de um grupo.
+    UseInvite,
+    /// Copia um texto (o link do convite) e avisa.
+    Copy {
+        text: String,
+        message: String,
+    },
 }
 
 /// Canal em que a pessoa está, para o painel de conexão acima da conta.
@@ -93,6 +102,7 @@ pub struct Sidebar<'a> {
     pub connection: Option<Connection<'a>>,
     pub images: &'a mut Images,
     pub admin_open: bool,
+    pub people_open: bool,
     /// Sai daqui: quem está ao vivo com o mouse em cima.
     pub hover: Option<Hover>,
 }
@@ -151,31 +161,26 @@ impl Sidebar<'_> {
             theme::bold(16.0),
             theme::TEXT,
         );
-        if self.data.level.is_staff() {
-            let button = Rect::from_center_size(
-                pos2(rect.right() - 10.0 - 16.0, rect.center().y),
-                vec2(32.0, 32.0),
-            );
+        // A engrenagem é da equipe e de quem cuida de um grupo (que vê só o painel do grupo dela).
+        let staff = self.data.level.is_staff();
+        let groups = self.data.managed_roles().len();
+        let mut right = rect.right() - 10.0;
+        if staff || groups > 0 {
+            let button =
+                Rect::from_center_size(pos2(right - 16.0, rect.center().y), vec2(32.0, 32.0));
+            right = button.left() - 2.0;
             let response = ui.interact(button, ui.scope_id().with("admin"), Sense::click());
             if self.admin_open {
                 painter.rect_filled(button, 8.0, theme::SURFACE_2);
             }
-            let response = icon_button_at(
-                ui,
-                button,
-                response,
-                Icon::Settings,
-                18.0,
-                "Gerenciar comunidade",
-                false,
-            );
+            let hint = match (staff, groups) {
+                (true, _) => "Gerenciar comunidade",
+                (false, 1) => "Meu grupo",
+                (false, _) => "Meus grupos",
+            };
+            let response = icon_button_at(ui, button, response, Icon::Settings, 18.0, hint, false);
             // Solicitações esperando o proprietário: uma bolinha no canto da engrenagem.
-            let pending = self
-                .data
-                .requests
-                .keys()
-                .filter(|uid| !self.data.approved.contains(*uid))
-                .count();
+            let pending = self.data.pending_requests().len();
             if pending > 0 {
                 let dot = pos2(button.right() - 6.0, button.top() + 6.0);
                 painter.circle_filled(dot, 7.0, theme::LIVE);
@@ -194,6 +199,20 @@ impl Sidebar<'_> {
                     Action::OpenAdmin
                 });
             }
+        }
+        // Barra de pessoas, à direita da janela.
+        let button = Rect::from_center_size(pos2(right - 16.0, rect.center().y), vec2(32.0, 32.0));
+        let response = ui.interact(button, ui.scope_id().with("pessoas"), Sense::click());
+        if self.people_open {
+            painter.rect_filled(button, 8.0, theme::SURFACE_2);
+        }
+        let hint = if self.people_open {
+            "Esconder a lista de pessoas"
+        } else {
+            "Mostrar a lista de pessoas"
+        };
+        if icon_button_at(ui, button, response, Icon::Users, 18.0, hint, false).clicked() {
+            actions.push(Action::TogglePeople);
         }
     }
 

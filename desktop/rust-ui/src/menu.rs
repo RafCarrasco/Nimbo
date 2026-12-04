@@ -74,6 +74,12 @@ impl Entry {
         self
     }
 
+    /// Explicação que aparece com o mouse em cima.
+    pub fn hint(mut self, hint: &str) -> Self {
+        self.hint = hint.to_owned();
+        self
+    }
+
     pub fn enabled(mut self, enabled: bool, hint: &str) -> Self {
         self.enabled = enabled;
         if !enabled {

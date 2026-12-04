@@ -13,6 +13,8 @@ use windows::Win32::Security::Cryptography::{
 pub struct Saved {
     pub refresh_token: String,
     pub email: String,
+    /// Nome da conta Google (vai no pedido de entrada).
+    pub name: String,
 }
 
 /// Uma pasta por ambiente: a sessão dos emuladores não se mistura com a de verdade.
@@ -27,7 +29,9 @@ fn file(emulator: bool) -> Option<PathBuf> {
 
 pub fn save(emulator: bool, session: &Saved) {
     let Some(path) = file(emulator) else { return };
-    let plain = json!({ "refresh": session.refresh_token, "email": session.email }).to_string();
+    let plain =
+        json!({ "refresh": session.refresh_token, "email": session.email, "name": session.name })
+            .to_string();
     let Some(sealed) = seal(plain.as_bytes(), true) else {
         return;
     };
@@ -47,6 +51,7 @@ pub fn load(emulator: bool) -> Option<Saved> {
             .filter(|token| !token.is_empty())?
             .to_owned(),
         email: value["email"].as_str().unwrap_or("").to_owned(),
+        name: value["name"].as_str().unwrap_or("").to_owned(),
     })
 }
 

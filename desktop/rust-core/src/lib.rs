@@ -6,6 +6,8 @@ pub mod admin;
 pub mod auth;
 pub mod community;
 pub mod config;
+pub mod group;
+pub mod presence;
 pub mod room;
 pub mod rtdb;
 

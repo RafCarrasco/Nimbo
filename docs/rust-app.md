@@ -487,8 +487,13 @@ Peças novas:
   - `room.rs`: entrar e sair de um canal (presença, queda e volta, troca de sessão da mesma conta) e a
     sinalização das lives nativas, igual à do site: caixa de entrada, oferta de quem assiste, resposta de
     quem transmite, anúncio da própria live (reanunciada quando a conexão volta).
+  - `presence.rs`: marca `community/presence/{uid}/sessions/{sid}` enquanto a conta aprovada está conectada;
+    o servidor remove na queda e grava `seen`.
+  - `group.rs`: o que o site ganhou em pessoas e grupos (03/12/2026): quem cuida de cada grupo, apelido dado
+    pelo proprietário, banir e desbanir, bloquear e desbloquear num grupo, convite do grupo (criar, trocar,
+    desligar), pedido de entrada pelo convite e a fila de quem cuida.
   - Binário `nimbo-core`: `selftest` (confere tudo contra o emulador), `sidebar <conta>` (a barra lateral em
-    texto) e `watch <conta> <caminho>`.
+    texto), `people <conta> [segundos]` (a barra de pessoas em texto) e `watch <conta> <caminho>`.
 - `desktop/rust-ui` (`nimbo-native`): a janela, em egui 0.37 + wgpu. Cores e medidas copiadas de
   `src/style.css`, fonte Segoe UI lida do Windows, ícones lucide (os mesmos do site).
   - `live.rs`: quem assiste (uma conexão do player por live no palco, com as mesmas tentativas e prazos do
@@ -496,6 +501,7 @@ Peças novas:
   - `stage.rs` e `video.rs`: o palco (etiquetas das lives, ladrilhos em grade) e o desenho do vídeo. Os
     dois planos do quadro (NV12) sobem para a placa e viram cor no desenho, num shader.
   - `picker.rs`: "O que você quer compartilhar?", com a lista de telas e janelas de `desktop/rust-native`.
+  - `people.rs` e `group_panel.rs`: a barra de pessoas à direita e o painel "Meu grupo" de quem cuida.
 - `desktop/rust-media`, módulo `viewer`: o player (receber, decodificar pela placa, tocar o som).
 
 | # | Entrega | Estado |
@@ -513,6 +519,7 @@ Peças novas:
 | N11 | Apelido, perfil e foto; administração (no app ou só pelo site) | **Administração feita** (17/11/2026), igual ao site: menu do botão direito na pessoa (cargos, nível, revogar, remover sessão), no canal e na categoria; janela de configurações (Visão geral, Permissões, Excluir, barra de alterações não salvas); "Gerenciar comunidade" com Solicitações, Membros, Cargos (editor no estilo do Discord) e Canais. Fotos de perfil aparecem (data URL e Google). Clicado de verdade (roteiro `--clicks`) e conferido no banco: dar cargo pelo menu, salvar cargos e nível do canal, aprovar já num cargo, criar e renomear cargo, pôr pessoa no cargo, criar e excluir canal, remover sessão. Falta: apelido e foto (editar), aba Rede e quem pode configurar a rede |
 | N12 | Atualização automática, instalador, instância única | Falta |
 | N13 | Troca: o nativo vira o Nimbo | Falta (só com o OK do dono) |
+| N14 | Pessoas e grupos (o que o site ganhou em 03/12/2026) | **Feito no emulador** (04/12/2026): presença, barra de pessoas, menu da pessoa (apelido, expulsar, banir; tirar do grupo e bloquear no grupo), painel "Meu grupo", entrada por convite e tela de acesso bloqueado. Detalhes e o que ficou de fora logo abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -554,6 +561,43 @@ Não testado: o site lendo a plateia e as prévias gravadas pelo nativo (e o con
 cobre o monitor; som de jogo de verdade no padrão novo; escala de tela diferente de 100%; as regras
 endurecidas do site (`roleDefs` e `roleMembers` só para o proprietário), que o nativo já não lê para quem
 não é proprietário.
+
+### Pessoas e grupos no app nativo (04/12/2026)
+
+O equivalente, no nativo, do que o site ganhou nos PRs 36 e 37. Nenhuma regra do banco mudou: o app só
+espelha o que as regras deixam, e cada recusa foi conferida no `selftest` e por leitura direta com o token da
+conta.
+
+| Parte | O que faz |
+| --- | --- |
+| Presença | A conta aprovada marca `community/presence/{uid}/sessions/{sid}` ao conectar; o servidor remove na queda e grava `seen`. Conta sem aprovação ou banida não marca; ao ser banida com o app aberto, a marca some na hora |
+| Barra de pessoas (à direita) | Online e offline com "visto há X", apelido do proprietário no lugar do nome, em que canal a pessoa está e se está ao vivo. Cada conta só recebe quem divide um grupo com ela; o proprietário recebe todos os aprovados. Some em janela estreita (menos de 1040 de largura) e pelo botão ao lado da engrenagem |
+| Menu da pessoa | Proprietário: "Apelido…", "Expulsar" e "Banir" (além de cargos e nível). Quem cuida das pessoas de um grupo: "Tirar de {grupo}" e "Bloquear em {grupo}", só para os grupos de que cuida |
+| "Meu grupo" (engrenagem, para quem cuida) | Fila de pedidos (aprovar e recusar), convite do grupo (copiar, gerar novo, desligar, criar), pessoas do grupo e bloqueados (desbloquear). Com mais de um grupo, uma fileira de botões troca de grupo |
+| Entrada por convite | `--invite <link ou código>`, o campo na tela de espera e o botão "Usar convite" da barra de pessoas. O pedido vai para `requests/{uid}` e `roleRequests/{grupo}/{uid}` na mesma gravação; sem convite na sessão, um pedido que já existe não é regravado |
+| Acesso bloqueado | Conta banida vê "Acesso bloqueado" no lugar da espera e não consegue pedir acesso |
+| Para o proprietário | Solicitações mostra "pelo convite de {grupo}" com o grupo já marcado; aprovar quem já é membro só acrescenta o grupo (não mexe em nível nem nos outros cargos); Membros ganhou a lista "Banidos" com "Desbanir" |
+| Categorias | Quem cuida de um grupo e é administrador cria categoria já presa ao grupo ("Nova categoria em {grupo}"), como as regras pedem |
+
+Como foi testado, só nos emuladores (9000 e 9099) com as regras do repositório:
+
+- `nimbo-core selftest`: 26 passos (9 novos), seis contas. O `selftest` pede um banco de teste em que a
+  categoria padrão não esteja presa a um grupo: com dados de outro teste sobrando, ele para em "sala liberada".
+- Sete contas de teste (proprietário, quem cuida de "Amigos", um membro de cada grupo, a convidada, uma banida
+  e uma recusada), apps abertos fora da tela, cliques pelo roteiro `--clicks`, 30 fotos e o banco conferido
+  por leitura direta depois de cada passo.
+- A convidada (entrou pelo link, aprovada por quem cuida) viu só os canais do grupo dela e só as pessoas do
+  grupo dela: nem o proprietário, nem o outro grupo. Lendo direto com o token dela, `roleMembers` do outro
+  grupo, `memberRoles` de outra pessoa, `roleDefs`, `managers`, as filas, os bloqueados, `banned`, `approved`
+  e a categoria e o canal do outro grupo voltaram recusados.
+- Bloqueada no grupo, ela tentou o convite de novo: "Este convite não está disponível para a sua conta." e
+  nada foi gravado. Banida com o app aberto, a outra conta caiu na tela de acesso bloqueado.
+
+Ficou de fora: a edição de quem cuida de cada grupo e a caixa de convite dentro do editor de cargos do
+proprietário (o miolo tem `set_manager`, conferido no `selftest`; a tela não); lembrar entre aberturas se a
+barra de pessoas estava aberta; o conserto de `roleMembers` que o site faz (`repairRoleMembers`). Não
+testado: o botão "Copiar" (mexeria na área de transferência de quem usa a máquina), login real do Google e
+o banco de verdade, escala de tela diferente de 100%.
 
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
@@ -632,7 +676,11 @@ pedido (os testes usam fora da tela); `--stats` imprime os números a cada 2 s; 
 pela conversão na CPU. Outro par de emuladores (para dois testes não dividirem o banco) entra por
 `NIMBO_EMULATOR_DB` e `NIMBO_EMULATOR_AUTH` (`host:porta`).
 
-Telas abertas sem clicar, para fotos de teste: `--open-admin solicitacoes|membros|cargos|canais`,
+Pessoas e grupos: `--invite <link ou código>` entra com um convite, `--people` e `--no-people` forçam a barra
+de pessoas aberta ou fechada, `--open-admin grupo` abre "Meu grupo" (com `--open-role <nome>` para escolher
+o grupo) e `nimbo-core people <conta>` imprime a barra de pessoas daquela conta.
+
+Telas abertas sem clicar, para fotos de teste: `--open-admin solicitacoes|membros|cargos|canais|grupo`,
 `--open-role <nome do cargo>` com `--role-tab exibicao|acesso|membros`, `--open-settings canal:<id ou
 nome>[:permissoes]` (ou `categoria:`), `--open-menu <nome da pessoa | sem-perfil>`, `--no-auto-open`
 (para ver os cartões) e `--fullscreen-in-window`. `--clicks "1500:dir:78,173;2500:esq:297,377"` clica e
