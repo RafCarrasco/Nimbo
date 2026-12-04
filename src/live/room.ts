@@ -268,6 +268,9 @@ export async function testTurn(servers?: RTCIceServer[], timeoutMs = 8000) {
 
 const clean = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 
+// Ordem da equipe para esta conta, no canal em que ela está: sair (sem `to`) ou ir para outro canal.
+export type RoomOrder = { by: string; to?: string };
+
 export class LiveRoom {
   private peers = new Map<string, Peer>();
   private remote: Record<string, Record<string, MediaStream>> = {};
@@ -332,6 +335,8 @@ export class LiveRoom {
     private onChange: (snapshot: LiveSnapshot) => void,
     // fatal = o acesso ao canal foi perdido (permissão revogada ou canal removido).
     private onIssue: (message: string, fatal?: boolean) => void,
+    // A equipe mandou esta conta sair do canal ou ir para outro: quem troca de sala é quem criou esta.
+    private onOrder: (order: RoomOrder) => void = () => {},
   ) {}
 
   private path(suffix: string) {
@@ -388,6 +393,8 @@ export class LiveRoom {
     if (capped) console.info('[nimbo] servidor de retransmissão no limite do mês; usando só conexão direta');
     this.ice = iceWith(capped ? null : turn);
     await this.clearInbox();
+    // Ordem antiga (de uma sessão que caiu antes de cumprir) não vale para esta entrada.
+    await remove(this.path(`orders/${this.uid}`)).catch(() => {});
     await this.registerPresence();
     this.joined = true;
     this.listen();
@@ -548,6 +555,19 @@ export class LiveRoom {
         this.path('members'),
         (snap) => this.onMembers(snap.val() || {}),
         () => this.onIssue('Você perdeu o acesso a este canal', true),
+      ),
+    );
+    this.unsubs.push(
+      onValue(
+        this.path(`orders/${this.uid}`),
+        (snap) => {
+          const order = snap.val() as { by?: unknown; to?: unknown } | null;
+          if (!order || typeof order.by !== 'string') return;
+          // Cumpre uma vez só: apaga a ordem e passa adiante.
+          void remove(snap.ref).catch(() => {});
+          this.onOrder({ by: order.by, to: typeof order.to === 'string' ? order.to : undefined });
+        },
+        () => {},
       ),
     );
     this.unsubs.push(

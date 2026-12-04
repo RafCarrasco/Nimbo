@@ -5,7 +5,7 @@ Um Discord particular focado em lives, com experiência consistente Windows e We
 O mesmo React deve renderizar os canais e perfis no Electron e no navegador.
 
 ## Modelo
-- `community/profiles/{uid}`: nome e metadados de perfil. Futuramente login durável e avatares.
+- `community/profiles/{uid}`: nome e metadados de perfil, mais os opcionais cor do cartão, "sobre mim" e status personalizado.
 - `community/channels/{channelId}`: metadados dos canais gerenciáveis.
 - `community/roles/{uid}`: owner/admin/member. Apenas owner concede admin.
 - `rooms/{channelId}`: presença de sessão, ofertas, ICE e lives WebRTC.
@@ -95,6 +95,52 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   conexão é desfeito, para o "visto há…" não entregar quando a pessoa fechou o Nimbo de verdade. Para os outros é
   igual a estar offline. Não perturbe também silencia os sons do Nimbo (`useRoomSounds`).
   Quem entra num canal aparece nele para quem vê o canal, mesmo invisível (a lista do canal é outro dado).
+- **Ausente automático** (`hooks/useAutoIdle.ts`): quem está "online" e passa 10 min sem mexer no Nimbo ganha a
+  marca pública de ausente (`presence/{uid}/status`), e a perde ao mexer. A escolha em `prefs` continua "online";
+  quem escolheu ausente, não perturbe ou invisível não é tocado, e transmitindo ninguém fica ausente. Liga e desliga
+  no cartão do rodapé (fica guardado no aparelho). Com a conta aberta em dois lugares, quem está mexendo desfaz a
+  marca posta pelo que ficou parado. Limite: "mexer" é dentro da janela do Nimbo; quem só assiste, ou joga com o
+  Nimbo atrás sem transmitir, vira ausente (o tempo parado do computador inteiro só o app para Windows pode dar).
+- **Cartão das pessoas** (04/12/2026; `PersonCard` em `ProfileCard.tsx`): clicar em alguém na barra de pessoas, ou
+  "Ver perfil" no menu do botão direito, abre o cartão dela: foto, status, status personalizado, "sobre mim" e
+  "membro desde". Cargos só aparecem para o proprietário (todos os da pessoa) e para quem cuida de um cargo (só os
+  que cuida); o selo de nível (proprietário, administrador) só para quem recebe o nível: o proprietário vê o de
+  todos, cada um vê o seu. Nada disso é escondido só na tela: são dados que as regras já não entregam aos demais.
+- **Cor, "sobre mim" e status personalizado**: campos opcionais de `community/profiles/{uid}` (`accent`, `about`,
+  `custom: { text, emoji, until }`), que só a própria conta grava (`saveProfile`, `setCustomStatus`) e que lê quem
+  já lia o perfil. O prazo do status é um instante (`until`): quem mostra confere (`activeCustom`) e o app da
+  própria pessoa apaga quando vence; nada roda no servidor. A frase só é mostrada enquanto a pessoa está online.
+  Limite conhecido: ela fica gravada no perfil, então quem lê o banco direto vê a troca mesmo com a pessoa
+  invisível (como já acontecia ao trocar o nome).
+- **Mover e desconectar pessoas** (`orderMember`, `disconnectMember`): a equipe que enxerga o canal grava uma
+  ordem em `rooms/{canal}/orders/{uid}` (`{ by, at, to? }`); só a pessoa lê e apaga a própria ordem, e é o app dela
+  que obedece (`LiveRoom.onOrder` → `obey` em `App.tsx`): sai do canal ou entra em `to`, e só entra se ela mesma
+  tiver acesso ao destino (as regras não conferem isso: quem decide é o acesso de quem é movido). O proprietário
+  não recebe ordem. Ao desconectar, se o app da pessoa não sair em 3 s, a sessão dela é removida.
+- **Emoji de canais e categorias**: campo opcional `icon` em `channels/{id}` e `categories/{id}`, gravado por quem
+  já edita o lugar (Configurações → Visão geral). Os lugares que vêm com o Nimbo (Lives, Geral, Competitivo) não
+  têm nó próprio: o emoji deles fica em `community/systemIcons/{id}`, que todo aprovado lê e só o proprietário
+  grava.
+- **Ordem (arrastar)**: a equipe arrasta canais (dentro da categoria ou para outra) e categorias na barra lateral.
+  Canal: `order` opcional (sem ele vale `createdAt`); categoria: `order`, repetido em `categoryIds` quando ela é
+  aberta. Só quem foi arrastado muda, para um valor entre os dois vizinhos (`placeChannel`, `placeCategory`):
+  assim o que a conta não enxerga fica onde estava. Os canais do Nimbo e a categoria padrão ficam sempre em cima
+  (`sortChannels`, `sortCategories`). O arrasto usa eventos de ponteiro (só mouse), não o arrastar e soltar do
+  navegador, que a janela do app no Windows pode tomar para si.
+- **Configurações da pessoa** (`UserSettings.tsx`): um lugar só, aberto pela engrenagem do rodapé, por "Editar
+  perfil" e pelo botão de configurações da transmissão. Abas: Meu perfil (vai para o banco, com rascunho e barra
+  de salvar), Aparência, Avisos e status (sons e ausente automático) e Transmissão. Fora o perfil, tudo fica
+  guardado no aparelho (`localStorage`) e vale na hora.
+- **Tamanho da interface e modo compacto** (`lib/appearance.ts`): o tamanho é o `zoom` do CSS na raiz (80% a
+  150%). Ele multiplica também `vh`/`vw` e as posições em px: a folha de estilos divide essas medidas por
+  `--zoom`, e quem posiciona algo pela posição do mouse (menu do botão direito, cartão de pessoa, prévia da live,
+  linha e rótulo do arrasto, recorte da foto) passa por `px()`. Regra para código novo: medida de janela no CSS
+  leva `/ var(--zoom, 1)`; `left`/`top` calculados de `clientX` ou `getBoundingClientRect` levam `px()`. As
+  consultas de mídia não enxergam o zoom (a janela continua "larga" com tudo maior). O modo compacto é a classe
+  `compact` na raiz: linhas mais baixas nas listas de canais e de pessoas.
+- **Boas-vindas** (`Welcome.tsx`): aparece uma vez, logo depois de a pessoa aprovada escolher o nome (é o
+  primeiro perfil dela), com o mínimo para se achar e um atalho para o perfil. Não guarda nada: quem já tem
+  perfil nunca vê.
 
 Limites conhecidos: categoria ou canal restrito só por **nível** (ex.: só administradores) e sem cargo continua
 com o código visível em `categoryIds` / `categoryChannels` para quem enxerga o lugar em volta (só o código, sem

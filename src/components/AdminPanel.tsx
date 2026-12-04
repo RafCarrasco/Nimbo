@@ -39,6 +39,8 @@ import {
   type AccessRequest,
   type Ban,
   type CommunityRole,
+  sortCategories,
+  sortChannels,
 } from '../community';
 import type { CommunityData } from '../hooks/useCommunity';
 import type { SettingsTarget } from './ChannelSettings';
@@ -419,11 +421,9 @@ export function AdminPanel({
           >
             <FolderPlus size={16} /> Nova categoria{!owner && manager ? ` em ${data.roleDefs[managed[0]].name}` : ''}
           </button>
-          {Object.entries(data.categories)
-            .sort((a, b) => a[1].order - b[1].order)
-            .map(([categoryId, category]) => {
-              const channels = Object.entries(data.channels).filter(
-                ([, c]) => (c.categoryId || DEFAULT_CATEGORY_ID) === categoryId,
+          {sortCategories(Object.entries(data.categories)).map(([categoryId, category]) => {
+              const channels = sortChannels(
+                Object.entries(data.channels).filter(([, c]) => (c.categoryId || DEFAULT_CATEGORY_ID) === categoryId),
               );
               // Quem enxerga a categoria: os cargos marcados nela, ou todo mundo que foi aprovado.
               const seenBy = (data.categoryRoles[categoryId] || []).map((r) => data.roleDefs[r]?.name).filter(Boolean);

@@ -310,7 +310,7 @@ h2 {
 .app {
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
-  height: 100vh;
+  height: calc(100vh / var(--zoom, 1));
   overflow: hidden;
 }
 .content {
@@ -420,6 +420,65 @@ h2 {
 }
 .category-toggle:hover {
   color: var(--text);
+}
+/* Emoji escolhido para o canal ou a categoria, no lugar do desenho padrão. */
+.place-emoji {
+  flex: none;
+  width: 16px;
+  font-size: 15px;
+  line-height: 1;
+  text-align: center;
+}
+.category-toggle .place-emoji {
+  width: auto;
+  font-size: 12px;
+  letter-spacing: 0;
+}
+/* Arrastar canais e categorias para reordenar. */
+.channel.dragging,
+.category.dragging {
+  opacity: 0.4;
+}
+.drop-line {
+  position: fixed;
+  z-index: 40;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: 2px;
+  background: var(--primary);
+  pointer-events: none;
+}
+.drag-ghost {
+  position: fixed;
+  z-index: 41;
+  left: 0;
+  top: 0;
+  max-width: 200px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transform: translate(-999px, -999px);
+  pointer-events: none;
+}
+body.dragging-place,
+body.dragging-place * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+.place-icon {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.place-icon small {
+  flex: 1;
 }
 .channel-row {
   border-radius: 8px;
@@ -648,7 +707,7 @@ h2 {
   bottom: calc(100% + 8px);
   z-index: 60;
   /* Cabe em janela baixa mesmo com o painel do canal aberto embaixo dele. */
-  max-height: calc(100vh - 190px);
+  max-height: calc(calc(100vh / var(--zoom, 1)) - 190px);
   overflow-y: auto;
   padding-bottom: 8px;
   border: 1px solid var(--border);
@@ -709,6 +768,172 @@ h2 {
 }
 .profile-box:last-child {
   margin-bottom: 0;
+}
+.profile-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+}
+/* Selo de nível (proprietário, administrador): só para quem recebe o nível da pessoa. */
+.level-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  margin-bottom: 10px;
+  padding: 0 9px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.level-badge.level-owner svg,
+.person-badge.level-owner {
+  color: #f5b14c;
+}
+.level-badge.level-admin svg,
+.person-badge.level-admin {
+  color: #4cc3f5;
+}
+/* Status personalizado: emoji e frase, embaixo do nome. */
+.profile-custom {
+  display: flex;
+  gap: 6px;
+  margin: 7px 0 0;
+  font-size: 13px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.profile-emoji {
+  flex: none;
+}
+.custom-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.custom-row .menu-item {
+  flex: 1;
+  min-width: 0;
+}
+/* Cartão de outra pessoa (PersonCard): solto na janela, ao lado de onde foi clicado. */
+.person-card {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  width: 300px;
+  max-width: calc(calc(100vw / var(--zoom, 1)) - 16px);
+  max-height: calc(calc(100vh / var(--zoom, 1)) - 16px);
+  outline: none;
+}
+.profile-info h3 {
+  margin: 9px 8px 3px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+.profile-info h3:first-child {
+  margin-top: 5px;
+}
+.profile-info p {
+  margin: 0 8px 4px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.profile-about {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.profile-info .role-chips {
+  margin: 3px 8px 6px;
+}
+/* "Seu perfil" e "Status personalizado" (src/components/ProfileEditor.tsx). */
+.profile-editor,
+.custom-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.profile-editor .profile-banner {
+  height: 44px;
+  border-radius: 10px;
+}
+.profile-editor .avatar-picker {
+  margin-bottom: 0;
+}
+.profile-editor textarea {
+  resize: vertical;
+  min-height: 70px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.profile-editor textarea:focus {
+  border-color: var(--primary);
+}
+.field .field-count {
+  align-self: flex-end;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+/* "Outra cor": um quadrado com o arco-íris; o seletor de cor do sistema fica por cima, invisível. */
+.palette-custom {
+  position: relative;
+  overflow: hidden;
+  background: conic-gradient(#f0475a, #e0a21b, #2bb673, #3aa0ff, #6857f2, #e0489c, #f0475a);
+  cursor: pointer;
+}
+.palette-custom input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.custom-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.custom-input input {
+  flex: 1;
+}
+.custom-emoji {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 20px;
+}
+.emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 2px;
+}
+.emoji-grid button {
+  aspect-ratio: 1;
+  border-radius: 6px;
+  font-size: 17px;
+  line-height: 1;
+}
+.emoji-grid button:hover {
+  background: var(--surface-2);
+}
+.emoji-grid button.on {
+  background: var(--primary-soft);
+  box-shadow: inset 0 0 0 1px var(--primary);
 }
 .menu-item.status-choice {
   min-height: 34px;
@@ -866,8 +1091,8 @@ h2 {
   background: #05070d;
 }
 .live-tile:fullscreen {
-  width: 100vw !important;
-  height: 100vh !important;
+  width: calc(100vw / var(--zoom, 1)) !important;
+  height: calc(100vh / var(--zoom, 1)) !important;
   border-radius: 0;
 }
 .live-tile.compact {
@@ -1195,7 +1420,7 @@ h2 {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 24px clamp(16px, 4vw, 40px) 40px;
+  padding: 24px clamp(16px, calc(4vw / var(--zoom, 1)), 40px) 40px;
 }
 .admin-head {
   display: flex;
@@ -1339,7 +1564,7 @@ h2 {
 }
 .modal {
   width: min(520px, 100%);
-  max-height: calc(100vh - 32px);
+  max-height: calc(calc(100vh / var(--zoom, 1)) - 32px);
   display: flex;
   flex-direction: column;
   border-radius: 14px;
@@ -1436,7 +1661,7 @@ h2 {
 .modal.source-picker {
   width: min(920px, 100%);
   /* Altura fixa: trocar de aba, buscar ou a lista se renovar não faz o modal pular. */
-  height: min(680px, calc(100dvh - 32px));
+  height: min(680px, calc(calc(100dvh / var(--zoom, 1)) - 32px));
 }
 .source-picker .modal-body {
   flex: 1;
@@ -1639,7 +1864,7 @@ h2 {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: min(380px, calc(100vw - 32px));
+  max-width: min(380px, calc(calc(100vw / var(--zoom, 1)) - 32px));
 }
 .toast {
   display: flex;
@@ -1687,7 +1912,7 @@ h2 {
   .app,
   .app.sidebar-hidden {
     grid-template-columns: 1fr;
-    height: 100dvh;
+    height: calc(100dvh / var(--zoom, 1));
   }
   /* No celular a barra já é um menu que abre por cima: o botão de ocultar não se aplica. */
   .app.sidebar-hidden .sidebar {
@@ -1702,7 +1927,7 @@ h2 {
     position: fixed;
     inset: 0 auto 0 0;
     z-index: 30;
-    width: min(320px, 86vw);
+    width: min(320px, calc(86vw / var(--zoom, 1)));
     transform: translateX(-100%);
     transition: transform 0.2s ease-out;
     box-shadow: 20px 0 60px rgba(0, 0, 0, 0.45);
@@ -1813,7 +2038,7 @@ h2 {
   top: 16px;
   right: 16px;
   z-index: 70;
-  width: min(340px, calc(100vw - 32px));
+  width: min(340px, calc(calc(100vw / var(--zoom, 1)) - 32px));
   display: flex;
   align-items: flex-start;
   gap: 12px;
@@ -2139,7 +2364,7 @@ img.avatar.photo {
   z-index: 70;
   min-width: 220px;
   max-width: 280px;
-  max-height: calc(100vh - 16px);
+  max-height: calc(calc(100vh / var(--zoom, 1)) - 16px);
   overflow-y: auto;
   padding: 6px;
   border: 1px solid var(--border);
@@ -2253,7 +2478,7 @@ img.avatar.photo {
 /* ---------- Configurações de canal e categoria (ChannelSettings.tsx) ---------- */
 .modal.settings-modal {
   width: min(820px, 100%);
-  height: min(600px, calc(100vh - 32px));
+  height: min(600px, calc(calc(100vh / var(--zoom, 1)) - 32px));
   flex-direction: row;
   overflow: hidden;
 }
@@ -2484,6 +2709,90 @@ img.avatar.photo {
   }
 }
 
+/* ---------- Configurações da pessoa (UserSettings.tsx) ---------- */
+.modal.user-settings {
+  height: min(640px, calc(calc(100vh / var(--zoom, 1)) - 32px));
+}
+.settings-version {
+  padding: 8px 10px 0;
+  font-size: 11px;
+}
+.switch-row.plain {
+  cursor: default;
+}
+.user-settings .segmented.wide button {
+  padding-left: 4px;
+  padding-right: 4px;
+}
+
+/* Modo compacto: linhas mais baixas nas listas de canais e de pessoas. */
+.compact .category + .category {
+  margin-top: 8px;
+}
+.compact .channel-row {
+  margin-top: 1px;
+}
+.compact .channel-button {
+  height: 28px;
+}
+.compact .participants {
+  margin: 1px 0 2px;
+}
+.compact .participant {
+  height: 24px;
+}
+.compact .participant .avatar.small,
+.compact .person .avatar.small {
+  width: 18px;
+  height: 18px;
+  font-size: 9px;
+}
+.compact .person {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+.compact .person-text strong {
+  font-size: 13px;
+}
+.compact .person-text small {
+  font-size: 11px;
+}
+
+/* ---------- Boas-vindas (Welcome.tsx) ---------- */
+.welcome-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+.welcome-steps li {
+  display: flex;
+  gap: 12px;
+}
+.welcome-steps li > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+}
+.welcome-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.welcome-icon.live {
+  background: rgba(255, 59, 78, 0.15);
+  color: var(--live);
+}
+
 /* ---------- Editor de cargos (RoleEditor.tsx) ---------- */
 .role-editor {
   display: grid;
@@ -2695,7 +3004,7 @@ button.member-row:hover:not(:disabled),
 @media (max-width: 760px) {
   .modal.settings-modal {
     flex-direction: column;
-    height: calc(100vh - 32px);
+    height: calc(calc(100vh / var(--zoom, 1)) - 32px);
   }
   .settings-nav {
     flex-direction: row;
@@ -2853,11 +3162,25 @@ button.member-row:hover:not(:disabled),
   line-height: 1.25;
 }
 .person-text strong {
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   font-size: 14px;
   font-weight: 600;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.person-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.person-text strong .muted,
+.person-badge {
+  flex: none;
+  display: inline-flex;
+}
+.person-custom span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .person-text small {
   display: flex;
@@ -2895,7 +3218,7 @@ button.member-row:hover:not(:disabled),
     position: fixed;
     inset: 0 0 0 auto;
     z-index: 30;
-    width: min(280px, 86vw);
+    width: min(280px, calc(86vw / var(--zoom, 1)));
     box-shadow: -18px 0 40px rgba(0, 0, 0, 0.45);
   }
   .members-close {

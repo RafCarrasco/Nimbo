@@ -11,7 +11,7 @@ import {
   update,
 } from 'firebase/database';
 import { db } from './firebase';
-export type Category = { name: string; createdAt: number; createdBy: string; order: number };
+export type Category = { name: string; createdAt: number; createdBy: string; order: number; icon?: string };
 export const DEFAULT_CATEGORY_ID = 'lives';
 export const DEFAULT_CATEGORIES: Record<string, Category> = {
   lives: { name: 'Lives', createdAt: 0, createdBy: 'system', order: 0 },
@@ -107,8 +107,21 @@ export type Channel = {
   createdAt: number;
   visibility: 'public' | 'restricted';
   enabled: boolean;
+  // Emoji ao lado do nome e posição dentro da categoria (sem ela, vale a data de criação).
+  icon?: string;
+  order?: number;
 };
-export type Profile = { displayName: string; createdAt: number; updatedAt: number };
+// Status personalizado: frase curta e/ou emoji, com prazo opcional (instante em que deixa de valer).
+export type CustomStatus = { text?: string; emoji?: string; until?: number };
+export type Profile = {
+  displayName: string;
+  createdAt: number;
+  updatedAt: number;
+  // Escolhidos pela própria pessoa: cor do topo do cartão, "sobre mim" e o status personalizado.
+  accent?: string;
+  about?: string;
+  custom?: CustomStatus;
+};
 export type CommunityRole = 'owner' | 'admin' | 'member';
 export const SYSTEM_CHANNELS: Record<string, Channel> = {
   geral: {
@@ -204,14 +217,46 @@ export function nicknameError(name: string) {
     ? `Use de ${NICKNAME_MIN} a ${NICKNAME_MAX} caracteres.`
     : '';
 }
-export async function saveProfile(uid: string, name: string) {
+export const ABOUT_MAX = 190;
+export const CUSTOM_MAX = 60;
+// Cores do topo do cartão de perfil (a primeira é a do Nimbo, usada por quem não escolheu).
+export const ACCENTS = ['#6857f2', '#3aa0ff', '#2bb673', '#e0a21b', '#f0475a', '#e0489c', '#64748b'];
+/**
+ * Grava o nome e, quando `extra` vem, a cor e o "sobre mim" (vazio apaga). Só os campos citados mudam:
+ * o status personalizado e o que mais houver no perfil ficam como estão.
+ */
+export async function saveProfile(uid: string, name: string, extra?: { accent?: string; about?: string }) {
   const displayName = name.trim();
   const invalid = nicknameError(displayName);
   if (invalid) throw Error(invalid);
   const p = ref(db, 'community/profiles/' + uid);
   const old = await get(p);
-  await set(p, { displayName, createdAt: old.val()?.createdAt || Date.now(), updatedAt: Date.now() });
+  await update(p, {
+    displayName,
+    createdAt: old.val()?.createdAt || Date.now(),
+    updatedAt: Date.now(),
+    ...(extra
+      ? {
+          accent: /^#[0-9a-f]{6}$/.test(extra.accent || '') ? extra.accent : null,
+          about: extra.about?.trim().slice(0, ABOUT_MAX) || null,
+        }
+      : {}),
+  });
 }
+/** Status personalizado que ainda vale. O prazo é conferido por quem mostra: ninguém precisa apagar. */
+export const activeCustom = (custom?: CustomStatus | null, now = Date.now()): CustomStatus | undefined =>
+  custom && (custom.text || custom.emoji) && (!custom.until || custom.until > now) ? custom : undefined;
+/** Define ou limpa (null) o status personalizado da própria conta. */
+export const setCustomStatus = (uid: string, custom: CustomStatus | null) => {
+  const text = custom?.text?.trim().slice(0, CUSTOM_MAX);
+  const node = ref(db, `community/profiles/${uid}/custom`);
+  if (!custom || (!text && !custom.emoji)) return remove(node);
+  return set(node, {
+    ...(text ? { text } : {}),
+    ...(custom.emoji ? { emoji: custom.emoji } : {}),
+    ...(custom.until ? { until: custom.until } : {}),
+  });
+};
 export async function createChannel(
   uid: string,
   name: string,
@@ -254,6 +299,75 @@ export async function moveChannel(id: string, from: string, to: string, ownRoles
   await update(ref(db, 'community'), { [`categoryChannels/${from}/${id}`]: null }).catch(() => {});
 }
 export const isSystemChannel = (id: string) => id in SYSTEM_CHANNELS;
+/** Canais na ordem da barra: os que vêm com o Nimbo primeiro, depois pela posição (ou pela criação). */
+export const sortChannels = <T extends Pick<Channel, 'order' | 'createdAt'>>(entries: Array<[string, T]>) =>
+  [...entries].sort(
+    (a, b) =>
+      Number(isSystemChannel(b[0])) - Number(isSystemChannel(a[0])) ||
+      (a[1].order ?? a[1].createdAt) - (b[1].order ?? b[1].createdAt) ||
+      (a[0] < b[0] ? -1 : 1),
+  );
+/**
+ * Emoji de um canal ou de uma categoria (vazio tira). Os que vêm com o Nimbo não têm nó próprio: o emoji
+ * deles fica em `systemIcons`, que só o proprietário grava.
+ */
+export const setIcon = (kind: 'channel' | 'category', id: string, icon: string) => {
+  const fixed = kind === 'channel' ? isSystemChannel(id) : id === DEFAULT_CATEGORY_ID;
+  const node = ref(db, fixed ? `community/systemIcons/${id}` : `community/${kind === 'channel' ? 'channels' : 'categories'}/${id}/icon`);
+  return icon ? set(node, icon) : remove(node);
+};
+export const watchSystemIcons = (cb: (icons: Record<string, string>) => void) =>
+  onValue(
+    ref(db, 'community/systemIcons'),
+    (s) => cb(s.val() || {}),
+    () => cb({}),
+  );
+/** Categorias na ordem da barra: a padrão em cima, depois pela posição. */
+export const sortCategories = <T extends Pick<Category, 'order'>>(entries: Array<[string, T]>) =>
+  [...entries].sort(
+    (a, b) =>
+      Number(b[0] === DEFAULT_CATEGORY_ID) - Number(a[0] === DEFAULT_CATEGORY_ID) || a[1].order - b[1].order,
+  );
+/** Posição de um canal na categoria: a que foi dada ao arrastar ou, sem ela, a hora em que foi criado. */
+export const channelSlot = (channel: Pick<Channel, 'order' | 'createdAt'>) => channel.order ?? channel.createdAt;
+export type Slot = [id: string, position: number];
+/**
+ * Depois de arrastar: `others` são os vizinhos (sem quem foi arrastado), já na ordem, e `index` é onde o
+ * item caiu entre eles. Só ele muda de posição, para um valor entre os dois vizinhos: assim o que esta
+ * conta não enxerga (canal ou categoria de um cargo que ela não tem) fica onde estava. Sem espaço entre
+ * os vizinhos, todos são renumerados.
+ */
+function placed(others: Slot[], id: string, index: number): Record<string, number> {
+  const before = others[index - 1]?.[1];
+  const after = others[index]?.[1];
+  const slot =
+    before === undefined ? (after === undefined ? 1000 : after - 1000) : after === undefined ? before + 1000 : (before + after) / 2;
+  if ((before === undefined || slot > before) && (after === undefined || slot < after)) return { [id]: slot };
+  const ids = others.map(([other]) => other);
+  ids.splice(index, 0, id);
+  return Object.fromEntries(ids.map((other, i) => [other, (i + 1) * 1000]));
+}
+/** Põe o canal na posição `index` da categoria. `from`: veio de outra, e muda de categoria antes. */
+export async function placeChannel(
+  id: string,
+  categoryId: string,
+  others: Slot[],
+  index: number,
+  from?: { categoryId: string; ownRoles: boolean },
+) {
+  if (from && from.categoryId !== categoryId) await moveChannel(id, from.categoryId, categoryId, from.ownRoles);
+  const slots = Object.entries(placed(others, id, index));
+  await update(ref(db, 'community'), Object.fromEntries(slots.map(([channel, slot]) => [`channels/${channel}/order`, slot])));
+}
+/** Põe a categoria na posição `index` (a padrão fica sempre em cima). As abertas levam a ordem no índice. */
+export async function placeCategory(id: string, others: Slot[], index: number, categoryRoles: RoleLists) {
+  const changes: Changes = {};
+  for (const [category, slot] of Object.entries(placed(others, id, index))) {
+    changes[`categories/${category}/order`] = slot;
+    if (!categoryRoles[category]?.length) changes[`categoryIds/${category}`] = slot;
+  }
+  await update(ref(db, 'community'), changes);
+}
 // categoryId e roleIds: onde o canal está nos índices (a categoria dele e os cargos próprios, até onde
 // esta conta sabe).
 export async function deleteChannel(id: string, categoryId = DEFAULT_CATEGORY_ID, roleIds: string[] = []) {
@@ -547,6 +661,24 @@ export async function removeRoomSession(roomId: string, uid: string) {
   await remove(ref(db, `rooms/${roomId}/members/${uid}`));
 }
 
+/**
+ * Ordem da equipe a quem está num canal: sair dele (sem `to`) ou ir para outro. Quem cumpre é o app da
+ * própria pessoa (LiveRoom), que só entra onde ela tem acesso.
+ */
+export const orderMember = (roomId: string, uid: string, by: string, to?: string) =>
+  set(ref(db, `rooms/${roomId}/orders/${uid}`), { by, at: serverTimestamp(), ...(to ? { to } : {}) });
+/** Desconecta alguém do canal. Se o app da pessoa não sair em 3 s (sessão travada), a sessão é removida. */
+export async function disconnectMember(roomId: string, uid: string, by: string) {
+  await orderMember(roomId, uid, by);
+  await new Promise((done) => setTimeout(done, 3000));
+  const still = await get(ref(db, `rooms/${roomId}/members/${uid}`)).then(
+    (s) => s.exists(),
+    () => false,
+  );
+  if (still) await removeRoomSession(roomId, uid);
+  await remove(ref(db, `rooms/${roomId}/orders/${uid}`)).catch(() => {});
+}
+
 export const roleLabel: Record<CommunityRole, string> = {
   owner: 'Proprietário',
   admin: 'Administrador',
@@ -619,6 +751,20 @@ export const setStatus = (uid: string, status: Status) =>
     [`prefs/${uid}/status`]: status === 'online' ? null : status,
     ...(status === 'invisible' ? {} : { [`presence/${uid}/status`]: status === 'online' ? null : status }),
   });
+/**
+ * Marca de ausente posta pelo "ausente automático" (hooks/useAutoIdle): só a marca pública muda, a escolha
+ * da pessoa em `prefs` continua "online".
+ */
+export const setAutoIdle = (uid: string, idle: boolean) => {
+  const mark = ref(db, `community/presence/${uid}/status`);
+  return idle ? set(mark, 'idle') : remove(mark);
+};
+export const watchIdleMark = (uid: string, cb: (idle: boolean) => void) =>
+  onValue(
+    ref(db, `community/presence/${uid}/status`),
+    (s) => cb(s.val() === 'idle'),
+    () => cb(false),
+  );
 export const watchPresenceList = (cb: (v: Record<string, Presence>) => void) =>
   onValue(
     ref(db, 'community/presence'),

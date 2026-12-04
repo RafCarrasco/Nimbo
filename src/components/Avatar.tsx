@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ImageUp, LoaderCircle, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
 import { auth } from '../firebase';
 import { setAvatar } from '../community';
+import { px } from '../lib/appearance';
 import { errorMessage } from '../lib/errors';
 import { Modal } from '../ui/Modal';
 
@@ -132,7 +133,7 @@ function AvatarCropper({
         }}
         onPointerMove={(e) => {
           const d = drag.current;
-          if (d) setOffset(clamp({ x: d.ox + e.clientX - d.x, y: d.oy + e.clientY - d.y }));
+          if (d) setOffset(clamp({ x: d.ox + px(e.clientX - d.x), y: d.oy + px(e.clientY - d.y) }));
         }}
         onPointerUp={() => (drag.current = null)}
         onPointerCancel={() => (drag.current = null)}

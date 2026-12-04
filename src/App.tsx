@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { desktop } from './desktop';
 import {
+  activeCustom,
   banMember,
+  disconnectMember,
+  orderMember,
   blockFromRole,
   forgetInvite,
   hasRoleNow,
@@ -12,24 +15,29 @@ import {
   createChannel,
   isStaff,
   nicknameError,
+  placeCategory,
+  placeChannel,
   removeRoomSession,
   revokeMember,
   roleLabel,
   saveProfile,
   setMemberRole,
+  setCustomStatus,
   setNick,
   setStatus,
   startPresence,
   watchStatus,
+  DEFAULT_CATEGORY_ID,
   type Status,
 } from './community';
 import { useAuth } from './hooks/useAuth';
 import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
 import { Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
+import { useAutoIdle } from './hooks/useAutoIdle';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
 import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './live/capture';
-import { liveKey, parseLiveKey } from './live/room';
+import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
 import { LoadingScreen, LoginScreen, NicknameScreen, PendingScreen } from './components/AuthScreens';
@@ -37,15 +45,17 @@ import { Sidebar } from './components/Sidebar';
 import { DownloadApp } from './components/DownloadApp';
 import { MemberList, type Person } from './components/MemberList';
 import { UserPanel } from './components/UserPanel';
-import { AvatarPicker } from './components/Avatar';
+import { PersonCard, type CardAnchor } from './components/ProfileCard';
+import { CustomStatusEditor } from './components/ProfileEditor';
+import { UserSettings, type SettingsTab } from './components/UserSettings';
+import { Welcome } from './components/Welcome';
 import { UpdateBanner } from './components/UpdateBanner';
 import { Stage } from './components/Stage';
 import { AdminPanel, type AdminTab } from './components/AdminPanel';
 import { ChannelSettings, type SettingsTarget } from './components/ChannelSettings';
-import { menuItems, type MenuTarget } from './components/Menus';
+import { menuItems, type MenuActions, type MenuTarget } from './components/Menus';
 import { ContextMenu, menuAt, type MenuAt } from './ui/ContextMenu';
-import { NicknameForm, StreamSettingsModal } from './components/Modals';
-import { Modal, useDialogs } from './ui/Modal';
+import { useDialogs } from './ui/Modal';
 import { useToast } from './ui/Toast';
 
 const BROWSER_GAME_TIP = 'nimbo.browserGameTip';
@@ -97,6 +107,19 @@ function Community({ uid, email }: { uid: string; email: string }) {
     return stop;
   }, [uid, shown]);
   const chooseStatus = (next: Status) => void setStatus(uid, next).catch((e) => toast.error(e));
+  // Status personalizado (frase e emoji). Vencido o prazo, o app da própria pessoa apaga; os dos outros
+  // já deixam de mostrar sozinhos.
+  const ownCustom = community.profiles[uid]?.custom;
+  const ownUntil = ownCustom?.until || 0;
+  useEffect(() => {
+    if (!ownUntil) return;
+    const clear = () => void setCustomStatus(uid, null).catch(() => {});
+    const wait = ownUntil - Date.now();
+    if (wait <= 0) return clear();
+    if (wait > 2 ** 31 - 1) return;
+    const timer = setTimeout(clear, wait);
+    return () => clearTimeout(timer);
+  }, [uid, ownUntil]);
   // Quem já é membro e abre o convite de outro grupo: o pedido vai para a fila daquele grupo.
   const inviteSent = useRef(false);
   useEffect(() => {
@@ -117,12 +140,17 @@ function Community({ uid, email }: { uid: string; email: string }) {
       .catch(() => {});
   }, [community.loaded, uid, email, nickname, toast]);
 
+  // O que fazer quando a equipe desconecta ou move esta conta (definido mais abaixo, depois de `join`).
+  const obey = useRef<(order: RoomOrder) => void>(() => {});
   const live = useLiveRoom(uid, {
     onIssue: (message) => toast.info(message),
     onKicked: (message) => toast.error(message),
+    onOrder: (order) => obey.current(order),
   });
   const { snapshot } = live;
   useRoomSounds(snapshot, status === 'dnd');
+  // Ausente automático: só para quem está "online"; transmitindo, ninguém fica ausente.
+  useAutoIdle(uid, status === 'online', Object.keys(snapshot.local).length > 0);
   const room = snapshot.room;
 
   // Lives abertas no palco, por chave "uid:screen" / "uid:camera".
@@ -185,8 +213,16 @@ function Community({ uid, email }: { uid: string; email: string }) {
   const [settings, setSettings] = useState<SettingsTarget | null>(null);
   const [menu, setMenu] = useState<{ at: MenuAt; target: MenuTarget } | null>(null);
   const [adminTab, setAdminTab] = useState<AdminTab | undefined>(undefined);
-  const [showStreamSettings, setShowStreamSettings] = useState(false);
-  const [showProfile, setShowProfile] = useState(false);
+  // Configurações da pessoa abertas (e em qual aba), editor do status e as boas-vindas de quem acabou de
+  // escolher o nome.
+  const [userSettings, setUserSettings] = useState<SettingsTab | null>(null);
+  const [showCustom, setShowCustom] = useState(false);
+  const [welcome, setWelcome] = useState(false);
+  // Cartão de uma pessoa aberto (clique na barra de pessoas ou "Ver perfil" no menu) e onde ele abre.
+  const [card, setCard] = useState<{ memberId: string; anchor: CardAnchor } | null>(null);
+  const closeCard = useCallback(() => setCard(null), []);
+  const openCard = (memberId: string, anchor: CardAnchor) =>
+    setCard((open) => (open?.memberId === memberId ? null : { memberId, anchor }));
   const [capture, setCapture] = useState(loadCaptureSettings);
 
   const allowedChannels = useMemo(
@@ -250,44 +286,54 @@ function Community({ uid, email }: { uid: string; email: string }) {
       <Users size={18} />
     </button>
   );
-  const persons = useMemo<Person[]>(() => {
-    // Em que canal cada pessoa está agora, entre os canais que esta conta enxerga.
-    const where: Record<string, { channel: string; live: boolean }> = {};
+  // Em que canal cada pessoa está agora, entre os canais que esta conta enxerga.
+  const where = useMemo(() => {
+    const at: Record<string, { channelId: string; channel: string; live: boolean }> = {};
     for (const [channelId, room] of Object.entries(presence)) {
       const channel = data.channels[channelId]?.name || channelId;
-      for (const id of room.members) where[id] ??= { channel, live: false };
-      for (const id of Object.keys(room.streams)) where[id] = { channel, live: true };
+      for (const id of room.members) at[id] ??= { channelId, channel, live: false };
+      for (const id of Object.keys(room.streams)) at[id] = { channelId, channel, live: true };
     }
-    return data.directory
-      .filter((id) => data.profiles[id])
-      .map((id) => {
-        const role = Object.keys(data.memberRoles[id] || {}).find((r) => data.roleDefs[r]);
-        const self = id === uid;
-        // A própria conta se vê como os outros a veem: invisível aparece entre os offline.
-        const hidden = self && status === 'invisible';
-        return {
-          id,
-          name: data.profiles[id].displayName,
-          photo: data.avatars[id],
-          // Quem está num canal está online, mesmo que a marca de presença ainda não tenha chegado
-          // (e mesmo invisível: quem enxerga o canal vê a pessoa nele).
-          online: (self && !hidden) || Boolean(data.presenceOf[id]?.online) || Boolean(where[id]),
-          // A marca de ausente / não perturbe só vale com o Nimbo aberto (ela continua gravada depois).
-          status: self
-            ? status === 'idle' || status === 'dnd'
-              ? status
-              : undefined
-            : data.presenceOf[id]?.online
-              ? data.presenceOf[id]?.status
-              : undefined,
-          invisible: hidden,
-          seen: data.presenceOf[id]?.seen || 0,
-          channel: where[id]?.channel,
-          live: where[id]?.live,
-          color: role ? data.roleDefs[role].color : undefined,
-        };
-      });
-  }, [data, presence, uid, status]);
+    return at;
+  }, [presence, data.channels]);
+  // Uma pessoa como a barra e o cartão a mostram (só com o que esta conta recebe do banco).
+  const personOf = useCallback(
+    (id: string): Person => {
+      const role = Object.keys(data.memberRoles[id] || {}).find((r) => data.roleDefs[r]);
+      const self = id === uid;
+      // A própria conta se vê como os outros a veem: invisível aparece entre os offline.
+      const hidden = self && status === 'invisible';
+      return {
+        id,
+        name: data.profiles[id]?.displayName || 'Participante',
+        photo: data.avatars[id],
+        // Quem está num canal está online, mesmo que a marca de presença ainda não tenha chegado
+        // (e mesmo invisível: quem enxerga o canal vê a pessoa nele).
+        online: (self && !hidden) || Boolean(data.presenceOf[id]?.online) || Boolean(where[id]),
+        // A marca de ausente / não perturbe só vale com o Nimbo aberto (ela continua gravada depois).
+        status: self
+          ? status === 'idle' || status === 'dnd'
+            ? status
+            : undefined
+          : data.presenceOf[id]?.online
+            ? data.presenceOf[id]?.status
+            : undefined,
+        invisible: hidden,
+        seen: data.presenceOf[id]?.seen || 0,
+        channel: where[id]?.channel,
+        channelId: where[id]?.channelId,
+        live: where[id]?.live,
+        color: role ? data.roleDefs[role].color : undefined,
+        custom: data.profiles[id]?.custom,
+        level: data.roles[id],
+      };
+    },
+    [data, where, uid, status],
+  );
+  const persons = useMemo<Person[]>(
+    () => data.directory.filter((id) => data.profiles[id]).map(personOf),
+    [data.directory, data.profiles, personOf],
+  );
   const nameOf = useCallback(
     (id: string) => data.profiles[id]?.displayName || 'Participante',
     [data.profiles],
@@ -337,6 +383,19 @@ function Community({ uid, email }: { uid: string; email: string }) {
     },
     [live, room, keysOf, toast],
   );
+
+  // Desconectado ou movido pela equipe. Só entra em canal a que esta conta tem acesso: uma ordem para
+  // outro lugar é ignorada (o banco também não deixaria entrar).
+  obey.current = (order) => {
+    const who = data.profiles[order.by]?.displayName || 'A equipe';
+    if (!order.to) {
+      void live.leave();
+      toast.info(`${who} desconectou você do canal.`);
+    } else if (allowedChannels.includes(order.to)) {
+      toast.info(`${who} moveu você para ${data.channels[order.to]?.name || 'outro canal'}.`);
+      void join(order.to);
+    }
+  };
 
   // Link de convite (?room=) e reabertura da página.
   const [autoJoined, setAutoJoined] = useState(false);
@@ -422,12 +481,151 @@ function Community({ uid, email }: { uid: string; email: string }) {
       <NicknameScreen
         onSave={async (name) => {
           await saveProfile(uid, name);
-          toast.success('Perfil pronto!');
+          setWelcome(true);
         }}
       />
     );
 
+  const signOut = () => {
+    stopPresence.current();
+    void live.leave().then(() => signOutAccount());
+  };
+  // O que os itens do menu de uma pessoa, canal ou categoria fazem.
+  const actions: MenuActions = {
+    watch: (channelId, memberId) => {
+      setMenu(null);
+      void join(channelId, memberId);
+    },
+    settings: (target) => {
+      setMenu(null);
+      setSettings(target);
+    },
+    createChannel: (categoryId) => {
+      setMenu(null);
+      void createChannelIn(categoryId);
+    },
+    removeSession: (channelId, memberId) => {
+      setMenu(null);
+      void removeRoomSession(channelId, memberId).then(
+        () => toast.success('Sessão removida'),
+        (e) => toast.error(e),
+      );
+    },
+    disconnect: (channelId, memberId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'A pessoa';
+      void disconnectMember(channelId, memberId, uid).then(
+        () => toast.success(`Você desconectou ${name} do canal`),
+        (e) => toast.error(e),
+      );
+    },
+    move: (channelId, memberId, to) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'A pessoa';
+      void orderMember(channelId, memberId, uid, to).then(
+        () => toast.info(`Movendo ${name} para ${data.channels[to]?.name || 'o outro canal'}`),
+        (e) => toast.error(e),
+      );
+    },
+    revoke: async (memberId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+      const ok = await dialogs.confirm({
+        title: 'Revogar acesso?',
+        message: `${name} sai da comunidade imediatamente, perde o nível e os cargos e precisará de uma nova aprovação.`,
+        confirmLabel: 'Revogar',
+        danger: true,
+      });
+      if (ok)
+        await revokeMember(memberId, data.memberRoles[memberId]).then(
+          () => toast.success('Acesso revogado'),
+          (e) => toast.error(e),
+        );
+    },
+    manageRoles: () => {
+      setMenu(null);
+      setAdminTab('roles');
+      setAdminOpen(true);
+    },
+    rename: async (memberId) => {
+      setMenu(null);
+      const chosen = community.profiles[memberId]?.displayName || people.profiles[memberId]?.displayName || '';
+      const current = data.nicks[memberId] || '';
+      const name = await dialogs.prompt({
+        title: 'Apelido',
+        label: chosen ? `Como ${chosen} aparece para todo mundo (vazio volta ao nome que a pessoa escolheu)` : 'Apelido',
+        initial: current,
+        confirmLabel: 'Salvar',
+        validate: (v) => (v.trim() ? nicknameError(v) : ''),
+      });
+      if (name === null) return;
+      await setNick(memberId, name.trim() || null).then(
+        () => toast.success(name.trim() ? 'Apelido salvo' : 'Apelido removido'),
+        (e) => toast.error(e),
+      );
+    },
+    ban: async (memberId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+      const ok = await dialogs.confirm({
+        title: `Banir ${name}?`,
+        message: `${name} sai da comunidade agora, perde o nível e os cargos, e não consegue pedir para entrar de novo. Dá para desfazer em Gerenciar comunidade → Membros → Banidos.`,
+        confirmLabel: 'Banir',
+        danger: true,
+      });
+      if (ok)
+        await banMember(memberId, name, data.memberRoles[memberId]).then(
+          () => toast.success(`${name} foi banido`),
+          (e) => toast.error(e),
+        );
+    },
+    kick: async (memberId, roleId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+      const role = data.roleDefs[roleId]?.name || 'o grupo';
+      const ok = await dialogs.confirm({
+        title: `Tirar ${name} de ${role}?`,
+        message: `${name} deixa de ver os canais e as pessoas de ${role}. Pode pedir para entrar de novo pelo convite.`,
+        confirmLabel: 'Tirar',
+        danger: true,
+      });
+      if (ok)
+        await setMemberRole(memberId, roleId, false).then(
+          () => toast.success(`${name} saiu de ${role}`),
+          (e) => toast.error(e),
+        );
+    },
+    block: async (memberId, roleId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+      const role = data.roleDefs[roleId]?.name || 'o grupo';
+      const ok = await dialogs.confirm({
+        title: `Bloquear ${name} em ${role}?`,
+        message: `${name} sai de ${role} e não consegue pedir para entrar nele de novo.`,
+        confirmLabel: 'Bloquear',
+        danger: true,
+      });
+      if (ok)
+        await blockFromRole(memberId, roleId).then(
+          () => toast.success(`${name} foi bloqueado em ${role}`),
+          (e) => toast.error(e),
+        );
+    },
+    toast,
+  };
   const channelName = data.channels[room]?.name || room;
+  // A pessoa do cartão aberto e o menu dela ("Mais opções" só aparece se o menu tiver o que fazer além
+  // do que o cartão já oferece).
+  const cardPerson = card ? personOf(card.memberId) : null;
+  const cardTarget: MenuTarget | null =
+    card && cardPerson
+      ? { kind: 'member', memberId: card.memberId, channelId: cardPerson.channelId, live: cardPerson.live }
+      : null;
+  const cardMore =
+    cardTarget !== null &&
+    menuItems(cardTarget, uid, data, actions).some(
+      (item) => item.kind !== 'separator' && item.kind !== 'label' && item.kind !== 'custom' && item.label !== 'Assistir live' && item.label !== 'Apelido…',
+    );
   return (
     <div
       className={
@@ -468,6 +666,17 @@ function Community({ uid, email }: { uid: string; email: string }) {
             (e) => toast.error(e),
           )
         }
+        onPlace={(placement) => {
+          const { id, others, index } = placement;
+          const from = {
+            categoryId: data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID,
+            ownRoles: Boolean(data.channelRoles[id]?.length),
+          };
+          void (placement.kind === 'channel'
+            ? placeChannel(id, placement.categoryId, others, index, from)
+            : placeCategory(id, others, index, data.categoryRoles)
+          ).catch((e) => toast.error(e));
+        }}
         footer={
           <UserPanel
             channelName={channelName}
@@ -478,23 +687,24 @@ function Community({ uid, email }: { uid: string; email: string }) {
             busy={live.busy}
             nickname={nickname}
             photo={data.avatars[uid]}
+            accent={community.profiles[uid]?.accent}
+            custom={activeCustom(ownCustom)}
             roleLabel={roleLabel[role]}
             status={status}
             onStatus={chooseStatus}
+            onCustom={() => setShowCustom(true)}
+            onClearCustom={() => void setCustomStatus(uid, null).catch((e) => toast.error(e))}
             onLeave={() => void live.leave()}
             onToggle={(kind) => void toggleBroadcast(kind)}
-            onStreamSettings={() => setShowStreamSettings(true)}
+            onStreamSettings={() => setUserSettings('stream')}
             onInvite={() =>
               void navigator.clipboard.writeText(`${location.origin}/?room=${encodeURIComponent(room)}`).then(
                 () => toast.success('Convite copiado'),
                 (e) => toast.error(e),
               )
             }
-            onProfile={() => setShowProfile(true)}
-            onSignOut={() => {
-              stopPresence.current();
-              void live.leave().then(() => signOutAccount());
-            }}
+            onProfile={() => setUserSettings('profile')}
+            onSignOut={signOut}
           />
         }
       />
@@ -554,9 +764,67 @@ function Community({ uid, email }: { uid: string; email: string }) {
       <MemberList
         uid={uid}
         people={persons}
-        onMenu={(event, memberId) => setMenu({ at: menuAt(event), target: { kind: 'member', memberId } })}
+        badges={data.owner}
+        onOpen={(person, anchor) => openCard(person.id, anchor)}
+        onMenu={(event, person) => {
+          setCard(null);
+          setMenu({
+            at: menuAt(event),
+            target: { kind: 'member', memberId: person.id, channelId: person.channelId, live: person.live },
+          });
+        }}
         onClose={toggleMembers}
       />
+      {card && data.profiles[card.memberId] && (
+        <PersonCard
+          key={card.memberId}
+          anchor={card.anchor}
+          person={{ ...cardPerson!, custom: cardPerson!.online ? activeCustom(cardPerson!.custom) : undefined }}
+          accent={data.profiles[card.memberId].accent}
+          about={data.profiles[card.memberId].about}
+          createdAt={data.profiles[card.memberId].createdAt}
+          level={cardPerson!.level}
+          // Cargos: o proprietário vê todos os da pessoa; quem cuida de um cargo, só os que cuida. Para
+          // os demais nada sobre cargos aparece, como no resto do Nimbo.
+          roles={Object.keys(data.memberRoles[card.memberId] || {})
+            .filter((r) => data.roleDefs[r] && (data.owner || data.managers[uid]?.[r]))
+            .map((r) => ({ id: r, name: data.roleDefs[r].name, color: data.roleDefs[r].color }))}
+          you={card.memberId === uid}
+          onWatch={
+            cardPerson!.live && cardPerson!.channelId && card.memberId !== uid
+              ? () => {
+                  setCard(null);
+                  void join(cardPerson!.channelId!, card.memberId);
+                }
+              : undefined
+          }
+          onEdit={
+            card.memberId === uid
+              ? () => {
+                  setCard(null);
+                  setUserSettings('profile');
+                }
+              : undefined
+          }
+          onNick={
+            data.owner && card.memberId !== uid
+              ? () => {
+                  setCard(null);
+                  actions.rename(card.memberId);
+                }
+              : undefined
+          }
+          onMore={
+            cardMore
+              ? (at) => {
+                  setCard(null);
+                  setMenu({ at, target: cardTarget! });
+                }
+              : undefined
+          }
+          onClose={closeCard}
+        />
+      )}
 
       {settings && (
         <ChannelSettings
@@ -572,137 +840,55 @@ function Community({ uid, email }: { uid: string; email: string }) {
           {...menu.at}
           onClose={() => setMenu(null)}
           items={menuItems(menu.target, uid, data, {
-            watch: (channelId, memberId) => {
+            ...actions,
+            // "Ver perfil" abre o cartão onde o menu estava.
+            profile: (memberId) => {
+              const { x, y } = menu.at;
               setMenu(null);
-              void join(channelId, memberId);
+              openCard(memberId, { left: x, right: x, top: y, bottom: y });
             },
-            settings: (target) => {
-              setMenu(null);
-              setSettings(target);
-            },
-            createChannel: (categoryId) => {
-              setMenu(null);
-              void createChannelIn(categoryId);
-            },
-            removeSession: (channelId, memberId) => {
-              setMenu(null);
-              void removeRoomSession(channelId, memberId).then(
-                () => toast.success('Sessão removida'),
-                (e) => toast.error(e),
-              );
-            },
-            revoke: async (memberId) => {
-              setMenu(null);
-              const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
-              const ok = await dialogs.confirm({
-                title: 'Revogar acesso?',
-                message: `${name} sai da comunidade imediatamente, perde o nível e os cargos e precisará de uma nova aprovação.`,
-                confirmLabel: 'Revogar',
-                danger: true,
-              });
-              if (ok)
-                await revokeMember(memberId, data.memberRoles[memberId]).then(
-                  () => toast.success('Acesso revogado'),
-                  (e) => toast.error(e),
-                );
-            },
-            manageRoles: () => {
-              setMenu(null);
-              setAdminTab('roles');
-              setAdminOpen(true);
-            },
-            rename: async (memberId) => {
-              setMenu(null);
-              const chosen = community.profiles[memberId]?.displayName || people.profiles[memberId]?.displayName || '';
-              const current = data.nicks[memberId] || '';
-              const name = await dialogs.prompt({
-                title: 'Apelido',
-                label: chosen ? `Como ${chosen} aparece para todo mundo (vazio volta ao nome que a pessoa escolheu)` : 'Apelido',
-                initial: current,
-                confirmLabel: 'Salvar',
-                validate: (v) => (v.trim() ? nicknameError(v) : ''),
-              });
-              if (name === null) return;
-              await setNick(memberId, name.trim() || null).then(
-                () => toast.success(name.trim() ? 'Apelido salvo' : 'Apelido removido'),
-                (e) => toast.error(e),
-              );
-            },
-            ban: async (memberId) => {
-              setMenu(null);
-              const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
-              const ok = await dialogs.confirm({
-                title: `Banir ${name}?`,
-                message: `${name} sai da comunidade agora, perde o nível e os cargos, e não consegue pedir para entrar de novo. Dá para desfazer em Gerenciar comunidade → Membros → Banidos.`,
-                confirmLabel: 'Banir',
-                danger: true,
-              });
-              if (ok)
-                await banMember(memberId, name, data.memberRoles[memberId]).then(
-                  () => toast.success(`${name} foi banido`),
-                  (e) => toast.error(e),
-                );
-            },
-            kick: async (memberId, roleId) => {
-              setMenu(null);
-              const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
-              const role = data.roleDefs[roleId]?.name || 'o grupo';
-              const ok = await dialogs.confirm({
-                title: `Tirar ${name} de ${role}?`,
-                message: `${name} deixa de ver os canais e as pessoas de ${role}. Pode pedir para entrar de novo pelo convite.`,
-                confirmLabel: 'Tirar',
-                danger: true,
-              });
-              if (ok)
-                await setMemberRole(memberId, roleId, false).then(
-                  () => toast.success(`${name} saiu de ${role}`),
-                  (e) => toast.error(e),
-                );
-            },
-            block: async (memberId, roleId) => {
-              setMenu(null);
-              const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
-              const role = data.roleDefs[roleId]?.name || 'o grupo';
-              const ok = await dialogs.confirm({
-                title: `Bloquear ${name} em ${role}?`,
-                message: `${name} sai de ${role} e não consegue pedir para entrar nele de novo.`,
-                confirmLabel: 'Bloquear',
-                danger: true,
-              });
-              if (ok)
-                await blockFromRole(memberId, roleId).then(
-                  () => toast.success(`${name} foi bloqueado em ${role}`),
-                  (e) => toast.error(e),
-                );
-            },
-            toast,
           })}
         />
       )}
-      {showStreamSettings && (
-        <StreamSettingsModal
-          settings={capture}
+      {userSettings && community.profiles[uid] && (
+        <UserSettings
+          uid={uid}
+          profile={community.profiles[uid]}
+          photo={data.avatars[uid]}
+          custom={activeCustom(ownCustom)}
+          initial={userSettings}
+          covered={showCustom}
+          capture={capture}
           live={Object.keys(snapshot.local).length > 0}
-          onChange={(next) => {
+          onCapture={(next) => {
             setCapture(next);
             saveCaptureSettings(next);
           }}
-          onClose={() => setShowStreamSettings(false)}
+          onCustom={() => setShowCustom(true)}
+          onSignOut={signOut}
+          onClose={() => setUserSettings(null)}
         />
       )}
-      {showProfile && (
-        <Modal title="Seu perfil" kicker="CONTA" size="sm" onClose={() => setShowProfile(false)}>
-          <AvatarPicker uid={uid} name={nickname} photo={data.avatars[uid]} />
-          <NicknameForm
-            initial={nickname}
-            submitLabel="Salvar"
-            onSubmit={async (name) => {
-              await saveProfile(uid, name);
-              toast.success('Perfil atualizado');
-              setShowProfile(false);
-            }}
-          />
-        </Modal>
+      {welcome && (
+        <Welcome
+          name={nickname}
+          onProfile={() => {
+            setWelcome(false);
+            setUserSettings('profile');
+          }}
+          onClose={() => setWelcome(false)}
+        />
+      )}
+      {showCustom && (
+        <CustomStatusEditor
+          uid={uid}
+          current={activeCustom(ownCustom)}
+          onSaved={(text) => {
+            toast.success(text);
+            setShowCustom(false);
+          }}
+          onClose={() => setShowCustom(false)}
+        />
       )}
     </div>
   );

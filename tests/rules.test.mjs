@@ -216,6 +216,36 @@ describe('perfis', () => {
     await assertFails(set(ref(member(), 'community/profiles/admin'), p('Rafa')));
     await assertFails(set(ref(pending(), 'community/profiles/pending'), p('Rafa')));
   });
+  test('cor, sobre mim e status personalizado: opcionais, com limites, só no próprio perfil', async () => {
+    const p = (extra = {}) => ({ displayName: 'Rafa', createdAt: 1, updatedAt: 2, ...extra });
+    const mine = 'community/profiles/member';
+    await assertSucceeds(set(ref(member(), mine), p({ accent: '#3aa0ff', about: 'Jogo de noite.' })));
+    await assertFails(set(ref(member(), mine), p({ accent: 'red' })));
+    await assertFails(set(ref(member(), mine), p({ accent: '#3AA0FF' })));
+    await assertFails(set(ref(member(), mine), p({ accent: 'url(x)' })));
+    await assertFails(set(ref(member(), mine), p({ about: '' })));
+    await assertFails(set(ref(member(), mine), p({ about: 'x'.repeat(191) })));
+    await assertFails(set(ref(member(), mine), p({ about: 5 })));
+    // Status: frase, emoji ou os dois; o prazo é um número.
+    await assertSucceeds(set(ref(member(), mine + '/custom'), { text: 'no trabalho', emoji: '💼', until: 99 }));
+    await assertSucceeds(set(ref(member(), mine + '/custom'), { emoji: '🎮' }));
+    await assertSucceeds(set(ref(member(), mine + '/custom'), { text: 'já volto' }));
+    await assertFails(set(ref(member(), mine + '/custom'), { until: 99 }));
+    await assertFails(set(ref(member(), mine + '/custom'), { text: 'x'.repeat(61) }));
+    await assertFails(set(ref(member(), mine + '/custom'), { text: 'oi', emoji: 'x'.repeat(17) }));
+    await assertFails(set(ref(member(), mine + '/custom'), { text: 'oi', until: 'amanhã' }));
+    await assertFails(set(ref(member(), mine + '/custom'), { text: 'oi', link: 'http://x' }));
+    await assertFails(set(ref(member(), mine + '/custom'), 'oi'));
+    // Limpar o status não apaga o perfil; os outros leem, ninguém mais grava.
+    await assertSucceeds(remove(ref(member(), mine + '/custom')));
+    await assertSucceeds(get(ref(admin(), mine)));
+    await assertFails(set(ref(admin(), mine + '/custom'), { text: 'invadido' }));
+    await assertFails(set(ref(admin(), mine + '/about'), 'invadido'));
+    await assertFails(set(ref(owner(), mine + '/accent'), '#000000'));
+    await assertFails(set(ref(pending(), 'community/profiles/pending/custom'), { text: 'oi' }));
+    // Só o status, sem perfil: recusado (o perfil exige nome e datas).
+    await assertFails(set(ref(admin(), 'community/profiles/admin/custom'), { text: 'oi' }));
+  });
 });
 
 describe('servidor de retransmissão', () => {
@@ -1262,5 +1292,77 @@ describe('administrador de um grupo', () => {
     await assertFails(set(ref(admin(), 'community/channels/escondido'), { ...channel, categoryId: 'vipcat' }));
     await assertSucceeds(set(ref(admin(), 'community/channels/aberto'), { ...channel, categoryId: 'lives' }));
     await assertSucceeds(set(ref(owner(), 'community/channels/dodono'), { ...channel, categoryId: 'grupoB' }));
+  });
+});
+
+describe('mover e desconectar pessoas de um canal', () => {
+  const enter = (who, uid, room = 'geral') => set(ref(who, `rooms/${room}/members/${uid}`), { joinedAt: 1 });
+  test('a equipe ordena a quem está no canal; só o destinatário lê e apaga', async () => {
+    await assertSucceeds(enter(member(), 'member'));
+    const order = 'rooms/geral/orders/member';
+    // Desconectar (sem destino) e mover (com destino).
+    await assertSucceeds(set(ref(admin(), order), { by: 'admin', at: 1 }));
+    await assertSucceeds(set(ref(admin(), order), { by: 'admin', at: 1, to: 'competitivo' }));
+    await assertSucceeds(set(ref(owner(), order), { by: 'owner', at: 1, to: 'staff' }));
+    await assertSucceeds(get(ref(member(), order)));
+    await assertFails(get(ref(as('outro'), order)));
+    await assertFails(get(ref(admin(), order)));
+    await assertSucceeds(remove(ref(member(), order)));
+    // Quem não é da equipe não ordena, nem a si mesmo.
+    await assertFails(set(ref(as('outro'), order), { by: 'outro', at: 1 }));
+    await assertFails(set(ref(member(), order), { by: 'member', at: 1 }));
+    // Assinatura de outra pessoa, destino que não existe, desligado ou o próprio canal, campo a mais.
+    await assertFails(set(ref(admin(), order), { by: 'owner', at: 1 }));
+    await assertFails(set(ref(admin(), order), { by: 'admin', at: 1, to: 'naoexiste' }));
+    await assertFails(set(ref(admin(), order), { by: 'admin', at: 1, to: 'off' }));
+    await assertFails(set(ref(admin(), order), { by: 'admin', at: 1, to: 'geral' }));
+    await assertFails(set(ref(admin(), order), { by: 'admin', at: 1, why: 'x' }));
+    await assertFails(set(ref(admin(), order), { by: 'admin' }));
+    // Quem não está no canal não recebe ordem; o proprietário nunca; ninguém ordena a si mesmo.
+    await assertFails(set(ref(admin(), 'rooms/geral/orders/outro'), { by: 'admin', at: 1 }));
+    await assertSucceeds(enter(owner(), 'owner'));
+    await assertFails(set(ref(admin(), 'rooms/geral/orders/owner'), { by: 'admin', at: 1 }));
+    await assertSucceeds(enter(admin(), 'admin'));
+    await assertFails(set(ref(admin(), 'rooms/geral/orders/admin'), { by: 'admin', at: 1 }));
+    await assertSucceeds(set(ref(owner(), 'rooms/geral/orders/admin'), { by: 'owner', at: 1 }));
+  });
+  test('administrador não ordena em canal que não enxerga', async () => {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await set(ref(ctx.database(), 'rooms/vip/members/member'), { joinedAt: 1 });
+    });
+    await assertFails(set(ref(admin(), 'rooms/vip/orders/member'), { by: 'admin', at: 1 }));
+    await assertSucceeds(set(ref(owner(), 'rooms/vip/orders/member'), { by: 'owner', at: 1 }));
+    // Ordem que sobrou: só quem enxerga o canal limpa.
+    await assertFails(remove(ref(admin(), 'rooms/vip/orders/member')));
+    await assertSucceeds(remove(ref(owner(), 'rooms/vip/orders/member')));
+  });
+});
+
+describe('ícones e ordem de canais e categorias', () => {
+  test('emoji e posição: grava a equipe que enxerga o lugar, com limites', async () => {
+    await assertSucceeds(set(ref(admin(), 'community/channels/staff/icon'), '🎮'));
+    await assertSucceeds(set(ref(admin(), 'community/channels/staff/order'), 2000));
+    await assertFails(set(ref(admin(), 'community/channels/staff/icon'), 'x'.repeat(17)));
+    await assertFails(set(ref(admin(), 'community/channels/staff/icon'), 5));
+    await assertFails(set(ref(admin(), 'community/channels/staff/order'), 'primeiro'));
+    await assertFails(set(ref(member(), 'community/channels/staff/icon'), '🎮'));
+    await assertFails(set(ref(admin(), 'community/channels/vip/icon'), '🎮'));
+    await assertSucceeds(set(ref(owner(), 'community/categories/vipcat/icon'), '👑'));
+    await assertFails(set(ref(owner(), 'community/categories/vipcat/icon'), 'x'.repeat(17)));
+    await assertSucceeds(remove(ref(owner(), 'community/categories/vipcat/icon')));
+    // Reordenar categoria aberta: a ordem anda junto no índice que todos leem.
+    await assertSucceeds(
+      update(ref(owner(), 'community'), { 'categories/vipcat/order': 1000, 'categoryIds/vipcat': 1000 }),
+    );
+  });
+  test('canais e categoria padrão: só o proprietário escolhe o emoji', async () => {
+    for (const id of ['lives', 'geral', 'competitivo'])
+      await assertSucceeds(set(ref(owner(), 'community/systemIcons/' + id), '🎧'));
+    await assertFails(set(ref(owner(), 'community/systemIcons/staff'), '🎧'));
+    await assertFails(set(ref(owner(), 'community/systemIcons/geral'), 'x'.repeat(17)));
+    await assertFails(set(ref(admin(), 'community/systemIcons/geral'), '🎮'));
+    await assertSucceeds(remove(ref(owner(), 'community/systemIcons/geral')));
+    await assertSucceeds(get(ref(member(), 'community/systemIcons')));
+    await assertFails(get(ref(pending(), 'community/systemIcons')));
   });
 });

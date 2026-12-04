@@ -101,6 +101,8 @@ const managerGrant = (roleVar, uidVar) =>
     ),
   );
 const noOtherFields = { $other: { '.validate': false } };
+// Emoji escolhido para um canal ou uma categoria (um emoji pode ocupar vários caracteres).
+const emoji = and('newData.isString()', 'newData.val().length >= 1', 'newData.val().length <= 16');
 const str = (field, min, max) =>
   and(
     `newData.child('${field}').isString()`,
@@ -135,6 +137,36 @@ const rules = {
             app: { '.validate': 'newData.isString() && newData.val().length <= 32' },
             // Qual sessão desta conta está no canal: a mais nova fica, a antiga percebe e sai.
             sid: { '.validate': 'newData.isString() && newData.val().length <= 24' },
+            ...noOtherFields,
+          },
+        },
+        // Ordens da equipe a quem está no canal: sair dele (sem `to`) ou ir para outro canal (`to`). Quem
+        // cumpre é o app da própria pessoa, que lê só a ordem dela e a apaga. A equipe só ordena em canal
+        // que enxerga, a quem está nele, e nunca ao proprietário. O destino só precisa existir: quem
+        // decide se entra é o acesso da própria pessoa (o app dela ignora canal que ela não enxerga).
+        orders: {
+          $uid: {
+            '.read': and(approved, 'auth.uid === $uid'),
+            '.write': or(
+              and(
+                adminOver(channelVisible('$room')),
+                or('!newData.exists()', and('auth.uid !== $uid', notOwner('$uid'), member('$uid'))),
+              ),
+              and(google, 'auth.uid === $uid', '!newData.exists()'),
+            ),
+            '.validate': "newData.hasChildren(['by','at'])",
+            by: { '.validate': 'newData.val() === auth.uid' },
+            at: { '.validate': 'newData.isNumber()' },
+            to: {
+              '.validate': and(
+                'newData.isString()',
+                'newData.val() !== $room',
+                or(
+                  ...SYSTEM_CHANNELS.map((id) => `newData.val() === '${id}'`),
+                  "root.child('community/channels').child(newData.val()).child('enabled').val() === true",
+                ),
+              ),
+            },
             ...noOtherFields,
           },
         },
@@ -502,6 +534,18 @@ const rules = {
           displayName: { '.validate': 'newData.isString()' },
           createdAt: { '.validate': 'newData.isNumber()' },
           updatedAt: { '.validate': 'newData.isNumber()' },
+          // Opcionais, escolhidos pela própria pessoa: cor do topo do cartão e "sobre mim".
+          accent: { '.validate': and('newData.isString()', 'newData.val().matches(/^#[0-9a-f]{6}$/)') },
+          about: { '.validate': and('newData.isString()', 'newData.val().length >= 1', 'newData.val().length <= 190') },
+          // Status personalizado: frase curta e/ou emoji, e até quando vale. Passado o prazo os apps
+          // deixam de mostrar (e o da própria pessoa apaga): nada no servidor precisa rodar.
+          custom: {
+            '.validate': or("newData.child('text').exists()", "newData.child('emoji').exists()"),
+            text: { '.validate': and('newData.isString()', 'newData.val().length >= 1', 'newData.val().length <= 60') },
+            emoji: { '.validate': and('newData.isString()', 'newData.val().length >= 1', 'newData.val().length <= 16') },
+            until: { '.validate': 'newData.isNumber()' },
+            ...noOtherFields,
+          },
           ...noOtherFields,
         },
       },
@@ -696,6 +740,16 @@ const rules = {
             "newData.child('order').isNumber()",
             "newData.child('createdBy').isString()",
           ),
+          icon: { '.validate': emoji },
+        },
+      },
+      // Emoji dos canais e da categoria que já vêm com o Nimbo (não têm nó em channels / categories).
+      // Só o proprietário escolhe: são os lugares de todo mundo.
+      systemIcons: {
+        '.read': approved,
+        $id: {
+          '.write': approvedOwner,
+          '.validate': and(emoji, or(...[DEFAULT_CATEGORY, ...SYSTEM_CHANNELS].map((id) => `$id === '${id}'`))),
         },
       },
       channels: {
@@ -723,6 +777,9 @@ const rules = {
             "newData.child('createdAt').isNumber()",
             "(!newData.hasChild('categoryId') || newData.child('categoryId').isString())",
           ),
+          icon: { '.validate': emoji },
+          // Posição dentro da categoria (arrastar para reordenar); sem ela vale a data de criação.
+          order: { '.validate': 'newData.isNumber()' },
         },
       },
       // Nível exigido (member | admin | owner). Só a equipe lê, e só do que enxerga: o nível de um lugar
