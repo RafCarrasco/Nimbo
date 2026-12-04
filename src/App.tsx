@@ -40,6 +40,7 @@ import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './liv
 import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
+import { startShortcuts, type ShortcutAction } from './lib/shortcuts';
 import { LoadingScreen, LoginScreen, NicknameScreen, PendingScreen } from './components/AuthScreens';
 import { Sidebar } from './components/Sidebar';
 import { DownloadApp } from './components/DownloadApp';
@@ -149,6 +150,10 @@ function Community({ uid, email }: { uid: string; email: string }) {
   });
   const { snapshot } = live;
   useRoomSounds(snapshot, status === 'dnd');
+  // Atalhos globais do app (definido mais abaixo, depois de `toggleBroadcast`). Valem enquanto há conta
+  // dentro; ao sair da conta, o app solta as teclas.
+  const shortcut = useRef<(action: ShortcutAction) => void>(() => {});
+  useEffect(() => startShortcuts((action) => shortcut.current(action)), []);
   // Ausente automático: só para quem está "online"; transmitindo, ninguém fica ausente.
   useAutoIdle(uid, status === 'online', Object.keys(snapshot.local).length > 0);
   const room = snapshot.room;
@@ -457,6 +462,26 @@ function Community({ uid, email }: { uid: string; email: string }) {
     } catch (e) {
       if (!(e instanceof CaptureCancelled)) toast.error(e);
     }
+  };
+
+  // Um atalho global foi apertado, talvez com o Nimbo atrás de um jogo. O que precisa de escolha na tela
+  // (o que transmitir) ou de explicação traz a janela para a frente; o resto acontece sem tirar a
+  // pessoa do jogo.
+  const shortcutBusy = useRef(false);
+  shortcut.current = (action) => {
+    const show = () => void desktop?.shortcuts?.show();
+    if (action === 'show') return show();
+    if (!room) {
+      show();
+      toast.info('Entre em um canal para usar este atalho.');
+      return;
+    }
+    if (action === 'leave') return void live.leave();
+    // Apertado de novo enquanto o seletor está aberto ou a câmera liga: uma vez só.
+    if (shortcutBusy.current) return show();
+    if (action === 'screen' && !snapshot.local.screen) show();
+    shortcutBusy.current = true;
+    void toggleBroadcast(action).finally(() => (shortcutBusy.current = false));
   };
 
   const createChannelIn = async (categoryId: string) => {

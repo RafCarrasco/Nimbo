@@ -99,8 +99,9 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   marca pública de ausente (`presence/{uid}/status`), e a perde ao mexer. A escolha em `prefs` continua "online";
   quem escolheu ausente, não perturbe ou invisível não é tocado, e transmitindo ninguém fica ausente. Liga e desliga
   no cartão do rodapé (fica guardado no aparelho). Com a conta aberta em dois lugares, quem está mexendo desfaz a
-  marca posta pelo que ficou parado. Limite: "mexer" é dentro da janela do Nimbo; quem só assiste, ou joga com o
-  Nimbo atrás sem transmitir, vira ausente (o tempo parado do computador inteiro só o app para Windows pode dar).
+  marca posta pelo que ficou parado. No navegador, "mexer" é dentro da página. No app (0.6.0 em diante) vale o
+  computador inteiro: a página pergunta `idleSeconds` ao app (tempo sem teclado nem mouse, em qualquer programa),
+  então quem joga com o Nimbo atrás do jogo não vira ausente. Limite: controle não conta como toque para o Windows.
 - **Cartão das pessoas** (04/12/2026; `PersonCard` em `ProfileCard.tsx`): clicar em alguém na barra de pessoas, ou
   "Ver perfil" no menu do botão direito, abre o cartão dela: foto, status, status personalizado, "sobre mim" e
   "membro desde". Cargos só aparecem para o proprietário (todos os da pessoa) e para quem cuida de um cargo (só os
@@ -129,8 +130,21 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   navegador, que a janela do app no Windows pode tomar para si.
 - **Configurações da pessoa** (`UserSettings.tsx`): um lugar só, aberto pela engrenagem do rodapé, por "Editar
   perfil" e pelo botão de configurações da transmissão. Abas: Meu perfil (vai para o banco, com rascunho e barra
-  de salvar), Aparência, Avisos e status (sons e ausente automático) e Transmissão. Fora o perfil, tudo fica
+  de salvar), Aparência, Avisos e status (sons e ausente automático), Transmissão e Atalhos. Fora o perfil, tudo fica
   guardado no aparelho (`localStorage`) e vale na hora.
+- **Atalhos globais** (app 0.6.0 em diante; `lib/shortcuts.ts`, aba Atalhos de `UserSettings.tsx`,
+  `desktop/rust-app/src/shortcuts.rs`): teclas que valem com o Nimbo atrás de outro programa. Ações: transmitir
+  a tela, webcam, sair do canal e mostrar o Nimbo; nenhuma vem com atalho. A pessoa clica no botão da ação e
+  aperta a combinação (Esc desiste); a escolha fica no aparelho. A página manda todos de uma vez para o app, que
+  registra no Windows e devolve, por ação, se deu ou por que não (outro programa já usa). Cada toque volta para a
+  página, que decide o que fazer: o app não sabe o que é "sair do canal". Regras, conferidas na página e de novo
+  no app: Ctrl ou Alt junto (tecla comum sozinha viraria atalho no meio de uma frase), ou uma tecla de função
+  sozinha; nunca a tecla Windows; só teclas com o mesmo nome em qualquer teclado. A página ainda recusa as
+  combinações que quase todo programa usa (Ctrl+C, Alt+F4...), porque o Windows aceitaria e elas parariam de
+  funcionar no computador inteiro. Gravando, os atalhos ficam em pausa (senão o atalho antigo dispararia em vez
+  de ser lido). Começar a transmitir pelo atalho traz o Nimbo para a frente, porque é preciso escolher a tela;
+  o resto acontece sem tirar a pessoa do jogo. Ao sair da conta o app solta as teclas. No navegador a aba só
+  explica: uma página não enxerga o teclado fora dela.
 - **Tamanho da interface e modo compacto** (`lib/appearance.ts`): o tamanho é o `zoom` do CSS na raiz (80% a
   150%). Ele multiplica também `vh`/`vw` e as posições em px: a folha de estilos divide essas medidas por
   `--zoom`, e quem posiciona algo pela posição do mouse (menu do botão direito, cartão de pessoa, prévia da live,

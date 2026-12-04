@@ -19,6 +19,7 @@ mod login;
 mod media;
 mod network;
 mod selftest;
+mod shortcuts;
 mod sources;
 mod update;
 
@@ -78,9 +79,11 @@ fn main() -> ExitCode {
         }))
         .plugin(update::updater())
         .plugin(update::plugin())
+        .plugin(shortcuts::plugin())
         .manage(shell)
         .manage(media::Media::default())
         .manage(sources::Sources::default())
+        .manage(shortcuts::Shortcuts::default())
         .invoke_handler(tauri::generate_handler![
             bridge::sign_in,
             bridge::cancel_sign_in,
@@ -95,7 +98,10 @@ fn main() -> ExitCode {
             sources::media_icon,
             update::watch_update,
             update::install_update,
-            update::check_update
+            update::check_update,
+            shortcuts::shortcuts_set,
+            shortcuts::focus_window,
+            shortcuts::idle_seconds
         ])
         .setup(|app| {
             open_main_window(app.handle())?;
@@ -115,9 +121,9 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let shell = app.state::<Shell>();
     let origin = shell.origin.clone();
 
-    // A única permissão do app: a página do Nimbo, na janela principal, pode chamar os dois
-    // comandos de login. Nenhum comando do próprio Tauri (janela, eventos, arquivos...) é
-    // liberado, e nada vale para outra origem. Feita aqui, e não em arquivo, porque a origem
+    // A única permissão do app: a página do Nimbo, na janela principal, pode chamar os comandos
+    // da ponte. Nenhum comando do próprio Tauri nem dos plugins (janela, eventos, arquivos,
+    // atalhos...) é liberado, e nada vale para outra origem. Feita aqui, e não em arquivo, porque a origem
     // muda com NIMBO_URL.
     app.add_capability(
         CapabilityBuilder::new("nimbo-bridge")
@@ -137,7 +143,10 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
             .permission("allow-media-icon")
             .permission("allow-watch-update")
             .permission("allow-install-update")
-            .permission("allow-check-update"),
+            .permission("allow-check-update")
+            .permission("allow-shortcuts-set")
+            .permission("allow-focus-window")
+            .permission("allow-idle-seconds"),
     )?;
 
     let selftest = selftest::requested();
