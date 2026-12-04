@@ -95,6 +95,12 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   conexão é desfeito, para o "visto há…" não entregar quando a pessoa fechou o Nimbo de verdade. Para os outros é
   igual a estar offline. Não perturbe também silencia os sons do Nimbo (`useRoomSounds`).
   Quem entra num canal aparece nele para quem vê o canal, mesmo invisível (a lista do canal é outro dado).
+- **Ausente automático** (`hooks/useAutoIdle.ts`): quem está "online" e passa 10 min sem mexer no Nimbo ganha a
+  marca pública de ausente (`presence/{uid}/status`), e a perde ao mexer. A escolha em `prefs` continua "online";
+  quem escolheu ausente, não perturbe ou invisível não é tocado, e transmitindo ninguém fica ausente. Liga e desliga
+  no cartão do rodapé (fica guardado no aparelho). Com a conta aberta em dois lugares, quem está mexendo desfaz a
+  marca posta pelo que ficou parado. Limite: "mexer" é dentro da janela do Nimbo; quem só assiste, ou joga com o
+  Nimbo atrás sem transmitir, vira ausente (o tempo parado do computador inteiro só o app para Windows pode dar).
 - **Cartão das pessoas** (04/12/2026; `PersonCard` em `ProfileCard.tsx`): clicar em alguém na barra de pessoas, ou
   "Ver perfil" no menu do botão direito, abre o cartão dela: foto, status, status personalizado, "sobre mim" e
   "membro desde". Cargos só aparecem para o proprietário (todos os da pessoa) e para quem cuida de um cargo (só os

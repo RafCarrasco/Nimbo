@@ -661,6 +661,20 @@ export const setStatus = (uid: string, status: Status) =>
     [`prefs/${uid}/status`]: status === 'online' ? null : status,
     ...(status === 'invisible' ? {} : { [`presence/${uid}/status`]: status === 'online' ? null : status }),
   });
+/**
+ * Marca de ausente posta pelo "ausente automático" (hooks/useAutoIdle): só a marca pública muda, a escolha
+ * da pessoa em `prefs` continua "online".
+ */
+export const setAutoIdle = (uid: string, idle: boolean) => {
+  const mark = ref(db, `community/presence/${uid}/status`);
+  return idle ? set(mark, 'idle') : remove(mark);
+};
+export const watchIdleMark = (uid: string, cb: (idle: boolean) => void) =>
+  onValue(
+    ref(db, `community/presence/${uid}/status`),
+    (s) => cb(s.val() === 'idle'),
+    () => cb(false),
+  );
 export const watchPresenceList = (cb: (v: Record<string, Presence>) => void) =>
   onValue(
     ref(db, 'community/presence'),

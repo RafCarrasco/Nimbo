@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Check, Crown, Eye, LogOut, MoreHorizontal, Pencil, Radio, Shield, Smile, UserPen, X } from 'lucide-react';
+import { Check, Crown, Eye, LogOut, Moon, MoreHorizontal, Pencil, Radio, Shield, Smile, UserPen, X } from 'lucide-react';
 import { STATUS_LABEL, roleLabel, type CommunityRole, type CustomStatus, type Status } from '../community';
+import { autoIdleEnabled, IDLE_MINUTES, setAutoIdleEnabled } from '../hooks/useAutoIdle';
 import { Avatar } from './Avatar';
 import { ago, type Person } from './MemberList';
 import { StatusDot } from './StatusDot';
@@ -114,6 +115,7 @@ export function ProfileCard({
   onClose: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
+  const [autoIdle, setAutoIdle] = useState(autoIdleEnabled);
   useEffect(() => {
     const away = (e: Event) => {
       const target = e.target as Node;
@@ -208,6 +210,25 @@ export function ProfileCard({
             </button>
           ))}
         </div>
+        <div className="menu-separator" role="separator" />
+        <button
+          role="menuitemcheckbox"
+          aria-checked={autoIdle}
+          className="menu-item status-choice"
+          onClick={() => {
+            setAutoIdleEnabled(!autoIdle);
+            setAutoIdle(!autoIdle);
+          }}
+        >
+          <span className="menu-icon">
+            <Moon size={15} />
+          </span>
+          <span className="status-text">
+            <span>Ausente automático</span>
+            <small>Depois de {IDLE_MINUTES} min sem mexer no Nimbo.</small>
+          </span>
+          <span className={'menu-check' + (autoIdle ? ' on' : '')}>{autoIdle && <Check size={13} />}</span>
+        </button>
       </div>
       <div className="profile-box">
         <button
