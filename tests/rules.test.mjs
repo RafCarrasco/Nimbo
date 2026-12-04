@@ -607,6 +607,49 @@ describe('cargos personalizados (grupos)', () => {
     await assertFails(get(ref(admin(), 'community/roleDefs')));
     await assertSucceeds(get(ref(owner(), 'community/roleDefs')));
   });
+  // O que o dono pediu em 04/12/2026: um cargo que só ele e quem tem enxergam, "mesmo sendo admin".
+  // "trampo" é o cargo fechado (categoria grupoB, canal canalB, pessoa "outro"); "admin" não tem o cargo.
+  test('cargo fechado: administrador de fora não vê nome, pessoas, canais, sala, fila, convite nem bloqueios', async () => {
+    await env.withSecurityRulesDisabled((ctx) =>
+      update(ref(ctx.database(), '/'), {
+        'community/channelRoles/canalB': ['trampo'],
+        'community/roleRequests/trampo/alguem': { email: 'alguem@example.com', createdAt: 1 },
+        'community/roleBans/trampo/fulano': 1,
+        'rooms/canalB/members/outro': { joinedAt: 1 },
+        'rooms/canalB/streams/outro': { screen: { startedAt: 1, streamId: 's9' } },
+      }),
+    );
+    for (const who of [admin, member]) {
+      // O cargo em si: nome e cor, quem tem, e os cargos de quem tem.
+      await assertFails(get(ref(who(), 'community/roleDefs/trampo')));
+      await assertFails(get(ref(who(), 'community/roleMembers/trampo')));
+      await assertFails(get(ref(who(), 'community/memberRoles/outro')));
+      // O que é do cargo: categoria, canal e quem está (ou transmite) na sala.
+      await assertFails(get(ref(who(), 'community/categories/grupoB')));
+      await assertFails(get(ref(who(), 'community/channels/canalB')));
+      await assertFails(get(ref(who(), 'rooms/canalB/members')));
+      await assertFails(get(ref(who(), 'rooms/canalB/streams')));
+      // A entrada do cargo: fila de pedidos, convite atual, bloqueados e quem cuida dele.
+      await assertFails(get(ref(who(), 'community/roleRequests/trampo')));
+      await assertFails(get(ref(who(), 'community/roleInvites/trampo')));
+      await assertFails(get(ref(who(), 'community/roleBans/trampo')));
+      await assertFails(get(ref(who(), 'community/managers/gerente')));
+      // E não se coloca nele, nem abre o que é dele para si.
+      const self = who === admin ? 'admin' : 'member';
+      await assertFails(set(ref(who(), `community/memberRoles/${self}/trampo`), true));
+      await assertFails(set(ref(who(), `community/roleMembers/trampo/${self}`), true));
+      await assertFails(remove(ref(who(), 'community/categoryRoles/grupoB')));
+      await assertFails(remove(ref(who(), 'community/channelRoles/canalB')));
+      await assertFails(set(ref(who(), `rooms/canalB/members/${self}`), { joinedAt: 1 }));
+    }
+    // Quem tem o cargo vê os canais e os colegas, mas nem ele lê o nome do cargo. O proprietário vê tudo.
+    await assertSucceeds(get(ref(as('outro'), 'community/channels/canalB')));
+    await assertSucceeds(get(ref(as('outro'), 'rooms/canalB/members')));
+    await assertSucceeds(get(ref(as('outro'), 'community/roleMembers/trampo')));
+    await assertFails(get(ref(as('outro'), 'community/roleDefs/trampo')));
+    await assertSucceeds(get(ref(owner(), 'community/roleDefs/trampo')));
+    await assertSucceeds(get(ref(owner(), 'rooms/canalB/members')));
+  });
   test('só o proprietário lista a comunidade; os demais leem uma pessoa por vez', async () => {
     for (const path of ['profiles', 'avatars', 'roles', 'netAdmins']) {
       await assertFails(get(ref(member(), 'community/' + path)));
