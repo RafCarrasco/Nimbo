@@ -13,6 +13,8 @@ import {
   DEFAULT_CATEGORY_ID,
   ROLE_COLORS,
   ROLE_SLOTS,
+  sortCategories,
+  sortChannels,
 } from '../community';
 import type { CommunityData } from '../hooks/useCommunity';
 import { useDialogs } from '../ui/Modal';
@@ -283,7 +285,7 @@ function AccessTab({
     return { on, full, others: list.filter((r) => r !== roleId).map((r) => data.roleDefs[r]?.name).filter(Boolean) };
   };
   const dialogs = useDialogs();
-  const categories = Object.entries(data.categories).sort((a, b) => a[1].order - b[1].order);
+  const categories = sortCategories(Object.entries(data.categories));
   // Categorias que hoje qualquer membro aprovado vê, e quem ainda não tem este cargo.
   const open = categories.filter(([id]) => !data.categoryRoles[id]?.length);
   const outside = members.filter((m) => !data.memberRoles[m]?.[roleId]);
@@ -332,8 +334,8 @@ function AccessTab({
       )}
       {categories.map(([categoryId, category]) => {
         const c = box('category', categoryId);
-        const channels = Object.entries(data.channels).filter(
-          ([, ch]) => (ch.categoryId || DEFAULT_CATEGORY_ID) === categoryId,
+        const channels = sortChannels(
+          Object.entries(data.channels).filter(([, ch]) => (ch.categoryId || DEFAULT_CATEGORY_ID) === categoryId),
         );
         return (
           <div className="access-group" key={categoryId}>

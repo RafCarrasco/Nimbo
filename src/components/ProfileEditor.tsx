@@ -14,6 +14,7 @@ import {
 import { errorMessage } from '../lib/errors';
 import { Modal } from '../ui/Modal';
 import { AvatarPicker } from './Avatar';
+import { EmojiGrid, STATUS_EMOJIS } from './EmojiGrid';
 
 // "Seu perfil": foto, nome, cor do topo do cartão e "sobre mim". É o que os outros veem ao clicar em você.
 export function ProfileEditor({
@@ -131,12 +132,6 @@ export function ProfileEditor({
   );
 }
 
-const EMOJIS = [
-  ...['😀', '😂', '😎', '🥳', '😴', '🤔', '😤', '😭', '🤒', '🤫', '🔥', '❤️'],
-  ...['👍', '👀', '🎮', '🕹️', '🏆', '⚽', '🎧', '🎵', '🎬', '📺', '💻', '📚'],
-  ...['💼', '🏠', '🚗', '✈️', '🍕', '🍔', '☕', '🍺', '🌙', '☀️', '🌧️', '⏰'],
-  ...['📵', '🔕', '🛠️', '💤', '🧠', '💪', '🙏', '🎉', '⭐', '🚀', '🐶', '🐱'],
-];
 const MINUTE = 60 * 1000;
 type Expiry = 'never' | 'keep' | '30m' | '1h' | '4h' | 'today';
 // Até quando o status vale. "Hoje" é até a meia-noite daqui.
@@ -231,20 +226,7 @@ export function CustomStatusEditor({
         </div>
         <div className="option-group">
           <span className="option-label">EMOJI</span>
-          <div className="emoji-grid" role="group" aria-label="Emoji do status">
-            {EMOJIS.map((item) => (
-              <button
-                key={item}
-                type="button"
-                className={emoji === item ? 'on' : ''}
-                aria-pressed={emoji === item}
-                aria-label={'Emoji ' + item}
-                onClick={() => setEmoji(emoji === item ? '' : item)}
-              >
-                {item}
-              </button>
-            ))}
-          </div>
+          <EmojiGrid emojis={STATUS_EMOJIS} value={emoji} label="Emoji do status" onChange={setEmoji} />
         </div>
         <label className="field">
           <span>LIMPAR DEPOIS DE</span>

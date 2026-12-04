@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Hash, Lock, LoaderCircle, Settings, Shield, Trash2, Users, X } from 'lucide-react';
+import { Check, Hash, Lock, LoaderCircle, MonitorPlay, Settings, Shield, Trash2, Users, X } from 'lucide-react';
 import { Avatar } from './Avatar';
+import { EmojiGrid, PLACE_EMOJIS } from './EmojiGrid';
 import {
   categoryAllowed,
   channelAllowed,
@@ -14,6 +15,8 @@ import {
   setCategoryRoles,
   setChannelAccess,
   setChannelRoles,
+  setIcon,
+  sortCategories,
   watchApprovedMembers,
   DEFAULT_CATEGORY_ID,
   ROLE_SLOTS,
@@ -27,6 +30,7 @@ export type SettingsTarget = { kind: 'category' | 'channel'; id: string; tab?: '
 
 type Draft = {
   name: string;
+  icon: string;
   description: string;
   categoryId: string;
   level: AccessLevel;
@@ -68,6 +72,7 @@ export function ChannelSettings({
     const roles = (kind === 'channel' ? data.channelRoles : data.categoryRoles)[id] || [];
     return {
       name: channel?.name ?? category?.name ?? '',
+      icon: channel?.icon ?? category?.icon ?? '',
       description: channel?.description ?? '',
       categoryId: channel?.categoryId || DEFAULT_CATEGORY_ID,
       level: (kind === 'channel' ? data.channelAccess : data.categoryAccess)[id] || 'member',
@@ -88,6 +93,7 @@ export function ChannelSettings({
   const draftRoles = draft.private ? draft.roles : [];
   const changed =
     draft.name.trim() !== saved.name ||
+    draft.icon !== saved.icon ||
     draft.description.trim() !== saved.description ||
     draft.categoryId !== saved.categoryId ||
     draft.level !== saved.level ||
@@ -148,6 +154,7 @@ export function ChannelSettings({
           await moveChannel(id, saved.categoryId, draft.categoryId, saved.roles.length > 0);
       }
       if (kind === 'category' && !fixed && name !== saved.name) await renameCategory(id, name);
+      if (draft.icon !== saved.icon) await setIcon(kind, id, draft.icon);
       if (draft.level !== saved.level)
         await (kind === 'channel' ? setChannelAccess(id, draft.level) : setCategoryAccess(id, draft.level));
       if (owner && draftRoles.join('|') !== saved.roles.join('|'))
@@ -195,6 +202,7 @@ export function ChannelSettings({
 
   if (!channel && !category) return null;
   const levelLocked = !owner && saved.level === 'owner';
+  const iconLocked = fixed && !owner;
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && void close()}>
@@ -243,6 +251,34 @@ export function ChannelSettings({
                     nameError && <small className="field-error">{nameError}</small>
                   )}
                 </label>
+                <div className="option-group">
+                  <span className="option-label">EMOJI</span>
+                  <div className="place-icon">
+                    <span className="custom-emoji" aria-hidden>
+                      {draft.icon || (kind === 'channel' ? <MonitorPlay size={18} /> : <Hash size={18} />)}
+                    </span>
+                    <small className="muted">
+                      {!iconLocked
+                        ? draft.icon
+                          ? 'Aparece ao lado do nome, na barra de canais.'
+                          : 'Sem emoji: fica o desenho padrão.'
+                        : 'Só o proprietário escolhe o emoji dos lugares que vêm com o Nimbo.'}
+                    </small>
+                    {draft.icon && !iconLocked && (
+                      <button type="button" className="link-button" onClick={() => set('icon', '')}>
+                        Tirar
+                      </button>
+                    )}
+                  </div>
+                  {!iconLocked && (
+                    <EmojiGrid
+                      emojis={PLACE_EMOJIS}
+                      value={draft.icon}
+                      label={'Emoji d' + (kind === 'channel' ? 'o canal' : 'a categoria')}
+                      onChange={(icon) => set('icon', icon)}
+                    />
+                  )}
+                </div>
                 {kind === 'channel' && (
                   <label className="field">
                     <span>DESCRIÇÃO</span>
@@ -260,13 +296,11 @@ export function ChannelSettings({
                   <label className="field">
                     <span>CATEGORIA</span>
                     <select value={draft.categoryId} onChange={(e) => set('categoryId', e.target.value)}>
-                      {Object.entries(data.categories)
-                        .sort((a, b) => a[1].order - b[1].order)
-                        .map(([cid, cat]) => (
-                          <option key={cid} value={cid}>
-                            {cat.name}
-                          </option>
-                        ))}
+                      {sortCategories(Object.entries(data.categories)).map(([cid, cat]) => (
+                        <option key={cid} value={cid}>
+                          {cat.name}
+                        </option>
+                      ))}
                     </select>
                   </label>
                 )}

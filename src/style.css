@@ -421,6 +421,65 @@ h2 {
 .category-toggle:hover {
   color: var(--text);
 }
+/* Emoji escolhido para o canal ou a categoria, no lugar do desenho padrão. */
+.place-emoji {
+  flex: none;
+  width: 16px;
+  font-size: 15px;
+  line-height: 1;
+  text-align: center;
+}
+.category-toggle .place-emoji {
+  width: auto;
+  font-size: 12px;
+  letter-spacing: 0;
+}
+/* Arrastar canais e categorias para reordenar. */
+.channel.dragging,
+.category.dragging {
+  opacity: 0.4;
+}
+.drop-line {
+  position: fixed;
+  z-index: 40;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: 2px;
+  background: var(--primary);
+  pointer-events: none;
+}
+.drag-ghost {
+  position: fixed;
+  z-index: 41;
+  left: 0;
+  top: 0;
+  max-width: 200px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transform: translate(-999px, -999px);
+  pointer-events: none;
+}
+body.dragging-place,
+body.dragging-place * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+.place-icon {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.place-icon small {
+  flex: 1;
+}
 .channel-row {
   border-radius: 8px;
   margin-top: 2px;

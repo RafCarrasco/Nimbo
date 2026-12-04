@@ -8,6 +8,7 @@ import {
   repairIndexes,
   repairRoleMembers,
   watchAccessRev,
+  watchSystemIcons,
   watchAllCategories,
   watchAllChannels,
   watchCategoryAccess,
@@ -162,11 +163,22 @@ const patch = <T>(old: Record<string, T>, id: string, value: T | null) => {
   return next;
 };
 
+// Os lugares que vêm com o Nimbo não têm nó no banco: o emoji deles vem de `systemIcons`.
+function withIcons<T extends { icon?: string }>(items: Record<string, T>, icons: Record<string, string>) {
+  const fixed = Object.keys(icons).filter((id) => items[id]);
+  if (!fixed.length) return items;
+  const next = { ...items };
+  for (const id of fixed) next[id] = { ...next[id], icon: icons[id] };
+  return next;
+}
+
 export function useCommunity(uid: string): CommunityData {
   // Nível da própria conta: decide se o resto é lido em lista (proprietário) ou item a item.
   const [level, setLevel] = useState<CommunityRole | undefined>(undefined);
   const owner = level === 'owner';
   const [accessRev, setAccessRev] = useState<number | null>(null);
+  // Emoji dos canais e da categoria que vêm com o Nimbo: todo aprovado lê.
+  const [systemIcons, setSystemIcons] = useState<Record<string, string>>({});
   const [profiles, setProfiles] = useState<Record<string, Profile> | null>(null);
   const [avatars, setAvatars] = useState<Record<string, string>>({});
   const [netAdmins, setNetAdmins] = useState<Flags>({});
@@ -195,6 +207,7 @@ export function useCommunity(uid: string): CommunityData {
     const unsubs = [
       watchOne<CommunityRole>(`community/roles/${uid}`, (v) => setLevel(v || 'member')),
       watchAccessRev(setAccessRev),
+      watchSystemIcons(setSystemIcons),
     ];
     return () => unsubs.forEach((u) => u());
   }, [uid]);
@@ -361,12 +374,12 @@ export function useCommunity(uid: string): CommunityData {
   const channelLevels = useServed<AccessLevel>(staffOnly ? seenChannelIds : NONE, (id) => `community/channelAccess/${id}`, again);
 
   const categories = useMemo(
-    () => (owner ? { ...DEFAULT_CATEGORIES, ...allCategories } : servedCategories),
-    [owner, allCategories, servedCategories],
+    () => withIcons(owner ? { ...DEFAULT_CATEGORIES, ...allCategories } : servedCategories, systemIcons),
+    [owner, allCategories, servedCategories, systemIcons],
   );
   const channels = useMemo(
-    () => (owner ? { ...SYSTEM_CHANNELS, ...allChannels } : servedChannels),
-    [owner, allChannels, servedChannels],
+    () => withIcons(owner ? { ...SYSTEM_CHANNELS, ...allChannels } : servedChannels, systemIcons),
+    [owner, allChannels, servedChannels, systemIcons],
   );
   const categoryAccess = useMemo(
     () => (owner ? allCategoryAccess : levelsOf(seenCategoryIds, categoryLevels)),

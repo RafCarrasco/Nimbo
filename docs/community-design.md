@@ -112,6 +112,21 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   própria pessoa apaga quando vence; nada roda no servidor. A frase só é mostrada enquanto a pessoa está online.
   Limite conhecido: ela fica gravada no perfil, então quem lê o banco direto vê a troca mesmo com a pessoa
   invisível (como já acontecia ao trocar o nome).
+- **Mover e desconectar pessoas** (`orderMember`, `disconnectMember`): a equipe que enxerga o canal grava uma
+  ordem em `rooms/{canal}/orders/{uid}` (`{ by, at, to? }`); só a pessoa lê e apaga a própria ordem, e é o app dela
+  que obedece (`LiveRoom.onOrder` → `obey` em `App.tsx`): sai do canal ou entra em `to`, e só entra se ela mesma
+  tiver acesso ao destino (as regras não conferem isso: quem decide é o acesso de quem é movido). O proprietário
+  não recebe ordem. Ao desconectar, se o app da pessoa não sair em 3 s, a sessão dela é removida.
+- **Emoji de canais e categorias**: campo opcional `icon` em `channels/{id}` e `categories/{id}`, gravado por quem
+  já edita o lugar (Configurações → Visão geral). Os lugares que vêm com o Nimbo (Lives, Geral, Competitivo) não
+  têm nó próprio: o emoji deles fica em `community/systemIcons/{id}`, que todo aprovado lê e só o proprietário
+  grava.
+- **Ordem (arrastar)**: a equipe arrasta canais (dentro da categoria ou para outra) e categorias na barra lateral.
+  Canal: `order` opcional (sem ele vale `createdAt`); categoria: `order`, repetido em `categoryIds` quando ela é
+  aberta. Só quem foi arrastado muda, para um valor entre os dois vizinhos (`placeChannel`, `placeCategory`):
+  assim o que a conta não enxerga fica onde estava. Os canais do Nimbo e a categoria padrão ficam sempre em cima
+  (`sortChannels`, `sortCategories`). O arrasto usa eventos de ponteiro (só mouse), não o arrastar e soltar do
+  navegador, que a janela do app no Windows pode tomar para si.
 
 Limites conhecidos: categoria ou canal restrito só por **nível** (ex.: só administradores) e sem cargo continua
 com o código visível em `categoryIds` / `categoryChannels` para quem enxerga o lugar em volta (só o código, sem
