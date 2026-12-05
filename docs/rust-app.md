@@ -838,8 +838,11 @@ o que o Assistir faria e se a notificação iria) e não mostra notificação de
 
 ### O que a 0.6.2 do app oficial mudou, no nativo (05/12/2026)
 
-Dois defeitos achados ao testar a 0.6.1 dentro do app oficial (commit `9fbb6e8`, PR 49 do site; ainda fora
-do `main` quando isto foi escrito). Só o primeiro diz respeito ao nativo.
+Dois defeitos achados ao testar a 0.6.1 dentro do app oficial (commit `9fbb6e8`, PR 49 do site, no `main`
+pelo merge `dde573d`; 0.6.2 publicada em 05/12/2026). Só o primeiro diz respeito ao nativo. O resto do que
+entrou no `main` com esse PR é do app oficial e do site e não tem o que levar para cá: a permissão dada
+ao WebView2 (`permission.rs`, com o `network.rs` passando a usá-la), a opção de notificação desabilitada
+em app oficial anterior ao 0.6.2 e a lista de novidades (o nativo não tem uma).
 
 | Parte | No nativo |
 | --- | --- |
