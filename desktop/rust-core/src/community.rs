@@ -269,6 +269,9 @@ pub struct Live {
 pub struct RoomPresence {
     pub members: Vec<String>,
     pub streams: BTreeMap<String, Live>,
+    /// A lista de lives do canal já chegou do banco (antes disso, vazio não quer dizer "sem
+    /// lives"; o aviso de live precisa saber a diferença).
+    pub known: bool,
 }
 
 /// Retrato do que a conta enxerga agora. É o que a interface desenha.
@@ -1794,8 +1797,11 @@ impl Inner {
                             v.map(keys).unwrap_or_default().into_iter().collect();
                     }),
                     self.hook(format!("rooms/{id}/streams"), move |raw, v| {
-                        raw.rooms.entry(streams_room.clone()).or_default().streams =
-                            v.map(streams).unwrap_or_default();
+                        let room = raw.rooms.entry(streams_room.clone()).or_default();
+                        room.streams = v.map(streams).unwrap_or_default();
+                        // Leitura recusada (acesso retirado): se o canal voltar, o que estiver no
+                        // ar não é novidade.
+                        room.known = v.is_some();
                     }),
                 ],
             );

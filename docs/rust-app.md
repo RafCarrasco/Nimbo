@@ -523,6 +523,7 @@ Peças novas:
 | N14 | Pessoas e grupos (o que o site ganhou em 03/12/2026) | **Feito no emulador** (04/12/2026): presença, barra de pessoas, menu da pessoa (apelido, expulsar, banir; tirar do grupo e bloquear no grupo), painel "Meu grupo", entrada por convite, tela de acesso bloqueado e o status da pessoa (PR 39: online, ausente, não perturbe, invisível). Detalhes e o que ficou de fora logo abaixo |
 | N15 | Paridade com o site, PRs 42 a 46 (app oficial 0.6.0) | **Feito no emulador** (04/12/2026): mover e desconectar, emoji e ordem de canais e categorias, ausente automático, perfil e cartão da pessoa, configurações num lugar só (aparência, avisos, transmissão), tela do primeiro nome, boas-vindas e atalhos globais. Sem o atalho da webcam (N10). Detalhes abaixo |
 | N16 | O que a 0.6.1 do app oficial mudou | **Feito, sem teste com janela** (04/12/2026): o atalho de transmitir começa pela janela da frente, tecla que já tem dono pode ser atalho (o app só escuta) e invisível fica offline na barra de pessoas mesmo dentro de um canal. Testes unitários, `selftest` e duas contas no emulador; o que abre janela ou depende de tecla de verdade não foi testado. Detalhes abaixo |
+| N17 | Aviso de live por categoria e sino por pessoa (PR 48 do site) | **Feito, sem teste com janela** (05/12/2026): conectada num canal, a conta é avisada das lives que começam nos outros canais da mesma categoria, com Assistir; sino por pessoa no cartão e no menu; os interruptores "Aviso de live" e "Notificação do Windows". Testes unitários, `selftest` e duas e três contas no emulador, sem janela; o que é desenhado e a notificação de verdade não foram testados. Sem som (o nativo não toca sons). Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -718,8 +719,8 @@ ausente automático e a volta por um toque real; login real do Google e o banco 
 
 Defeito conhecido, anterior a esta parte: o que vive no desenho da tela (cumprir a ordem de mover ou
 desconectar, perceber que a sessão foi removida, apagar o status vencido, usar o convite) só anda quando a
-janela é desenhada, então com o Nimbo minimizado espera a janela voltar. As respostas do miolo, a presença e
-os atalhos já não esperam.
+janela é desenhada, então com o Nimbo minimizado espera a janela voltar. As respostas do miolo, a presença,
+os atalhos e (desde 05/12/2026) o aviso de live já não esperam.
 
 ### O que a 0.6.1 do app oficial mudou, no nativo (04/12/2026)
 
@@ -764,6 +765,75 @@ Com o Nimbo minimizado a live começa pelo atalho, mas quem assiste só conecta 
 entrega das ofertas de quem assiste ainda vive no desenho da tela (o defeito conhecido acima). Com o Nimbo
 só atrás do jogo, sem minimizar, o eframe continua desenhando a tela e isso não deve acontecer; não foi
 medido com um jogo em tela cheia de verdade na frente.
+
+### Aviso de live por categoria e sino por pessoa, no nativo (05/12/2026)
+
+O que o site ganhou no PR 48 (commit `f3d7743`), feito também aqui. Nada é gravado no banco e nenhuma regra
+mudou: o aviso usa os `rooms/{canal}/streams` dos canais que a conta já enxerga, e as escolhas ficam neste
+aparelho (`preferencias.json`: `liveAlerts`, `systemAlerts` e `mutedBells`).
+
+| Parte | O que faz |
+| --- | --- |
+| Aviso de live | Com a conta conectada num canal, ela é avisada quando alguém começa uma live (tela ou webcam) em outro canal da mesma categoria: "Ana começou uma live em Competitivo" (webcam: "Ana ligou a webcam em Competitivo"), com o botão Assistir, que leva a conta para o canal da live com a live daquela pessoa aberta. Fora de um canal, ou conectada em outra categoria, nada é avisado. No próprio canal continua o aviso de antes ("Ana começou uma live", Assistir abre no palco). Não é novidade: o que já estava no ar ao entrar no canal; a lista de lives de um canal chegando pela primeira vez, ou voltando depois de acesso retirado; a própria live; a mesma live de novo em menos de 30 s (queda e volta de quem transmite). Ao trocar de canal a contagem recomeça. Canal que a conta não enxerga não avisa: a lista dele nem chega |
+| Sino por pessoa | No cartão da pessoa e no menu do botão direito: "Avisar das lives" (caixa de marcar), ligado de fábrica. Desligado, as lives daquela pessoa não geram aviso nenhum para a conta, nem no próprio canal. No próprio cartão não há sino. Fica guardado no aparelho, por conta. No cartão, ligado: "Você é avisado quando esta pessoa começa uma live na categoria em que você está conectado."; desligado: "Sino desligado: as lives desta pessoa não geram aviso para você." |
+| Configurações > Avisos e status | "Aviso de live" (ligado de fábrica; desligado, some o aviso dos outros canais da categoria e o do próprio canal fica) e "Notificação do Windows" (desligada de fábrica), com os textos do site |
+| Notificação do Windows | Com o Nimbo minimizado ou atrás de outro programa, o aviso de live aparece também como notificação do Windows, sem som próprio, com "Clique para assistir no Nimbo."; clicar traz o Nimbo para a frente e faz o mesmo que Assistir. Em não perturbe não aparece. Uma notificação nova da mesma live toma o lugar da anterior |
+
+Como foi feito:
+
+- A regra mora no miolo (`desktop/rust-core/src/alerts.rs`). `started_lives` é a função do site
+  (`src/lib/liveAlerts.ts`) e `Nearby::check` junta a categoria, o sino, o interruptor e os 30 s. O retrato
+  de cada canal ganhou `known` (a lista de lives chegou; deixa de valer quando a leitura é negada), como no
+  `useRoomsPresence` do site.
+- Na janela, os avisos saem de `App::logic` (`sync_alerts`), que o eframe chama também com a janela
+  minimizada: é quando a notificação do Windows serve. O aviso do próprio canal saiu do desenho da tela e
+  foi para o mesmo lugar.
+- A notificação (`desktop/rust-ui/src/notify.rs`) é um `ToastNotification` do WinRT, mostrado por uma
+  thread só dela. O Windows só mostra notificação de programa que conhece pelo identificador, e o nativo
+  não tem instalador: ao ligar a opção (e ao abrir com ela ligada) o app grava o nome e o ícone dele em
+  `HKCU\Software\Classes\AppUserModelId\app.nimbo.nativo`. É a única coisa que o app escreve no registro, e
+  só na parte do usuário. Se o Windows recusar, a opção volta a ficar desligada com "O Windows não deixou o
+  Nimbo mostrar notificações.". O clique só chega com o app aberto (não há ativador COM registrado): com o
+  Nimbo fechado, clicar numa notificação antiga não faz nada.
+
+Diferenças do site: o nativo não toca sons, então não há o som de live nova, e em não perturbe a única
+diferença é a notificação do Windows não sair. O site pede ao navegador a permissão de notificar; aqui não
+há pergunta, ligar a opção só apresenta o app ao Windows. A webcam ainda não é enviada pelo nativo (N10),
+mas a live de webcam vinda do site é avisada do mesmo jeito.
+
+Como foi testado. O dono estava jogando em tela cheia, então nada que abre janela rodou e nenhuma
+notificação de verdade foi disparada; só o que segue:
+
+- Testes unitários (43 no miolo, 14 novos; 58 na janela, 3 novos; fmt e clippy `-D warnings` limpos). No
+  miolo, os sete do site (`tests/live-alerts.test.mjs`) e mais: aviso só na mesma categoria; nada fora de
+  canal nem em outra categoria; nada do próprio canal, da própria live nem de canal que a conta não
+  enxerga; o sino cala só aquela pessoa; o interruptor cala tudo e, ligado de novo, o que já estava no ar
+  não vira novidade; queda e volta em menos de 30 s conta uma vez; trocar de canal ou perder a lista
+  recomeça a contagem; os textos. Na janela:
+  o sino vem ligado, é guardado por conta e lido de volta; um nome com `<`, `&` ou aspas não quebra a
+  notificação, que nunca toca som; a mesma live sempre dá a mesma etiqueta.
+- `nimbo-core selftest`, 34 passos, "tudo certo" (nenhum passo novo: o banco não mudou).
+- Contas de verdade do emulador, sem janela: `nimbo-core alerts <conta> <canal>` conecta a conta e imprime
+  cada aviso que ela receberia, e `nimbo-core golive <conta> <canal>` anuncia uma live de outra conta.
+
+| Caso | Resultado |
+| --- | --- |
+| Caio conectado em Geral; Bia começa uma live em Competitivo (mesma categoria) | "Bia começou uma live em Competitivo", Assistir para Competitivo com a live da Bia |
+| Caio fora de qualquer canal | nenhum aviso |
+| Caio conectado em Resenha (outra categoria) | nenhum aviso |
+| Caio em Geral com o sino da Bia desligado; Bia e depois o proprietário começam lives em Competitivo | só "Rafa começou uma live em Competitivo" |
+| Caio em Geral com "Aviso de live" desligado | nenhum aviso |
+| A live da Bia já estava no ar quando Caio entrou em Geral | nenhum aviso |
+| Duda começa uma live em Planilhas (só o grupo Trabalho); Fabio, sem o grupo, e o proprietário conectados em Aberto, na mesma categoria | Fabio: nenhum aviso; o proprietário: "Duda começou uma live em Planilhas" |
+| A live da Bia cai e volta em menos de 30 s | um aviso só |
+
+Não testado, por depender de janela ou de notificação de verdade: o aviso desenhado com o botão Assistir e
+o clique dele levando para o outro canal no app rodando; o sino no cartão e no menu, desenhado e clicado; os
+dois interruptores desenhados; a notificação do Windows aparecer, ficar sem som e o clique nela (o registro
+em `HKCU` nunca foi gravado por este código numa máquina); a recusa do Windows; a conta de "minimizado ou
+atrás de outro programa" e o não perturbe segurando a notificação no app rodando; a live de webcam vinda do
+site. Para rodar esses testes sem pôr nada na tela de quem usa, `--log-alerts` imprime cada aviso (o texto,
+o que o Assistir faria e se a notificação iria) e não mostra notificação de verdade.
 
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
@@ -844,7 +914,11 @@ pela conversão na CPU. Outro par de emuladores (para dois testes não dividirem
 
 Pessoas e grupos: `--invite <link ou código>` entra com um convite, `--people` e `--no-people` forçam a barra
 de pessoas aberta ou fechada, `--open-admin grupo` abre "Meu grupo" (com `--open-role <nome>` para escolher
-o grupo) e `nimbo-core people <conta>` imprime a barra de pessoas daquela conta.
+o grupo) e `nimbo-core people <conta>` imprime a barra de pessoas daquela conta. `nimbo-core alerts
+<conta> <canal|-> [segundos] [--off] [--mute <uid>]` conecta a conta num canal (ou em nenhum) e imprime
+cada aviso de live que ela receberia (`--off`: "Aviso de live" desligado; `--mute`: o sino daquela
+pessoa desligado), e `nimbo-core golive <conta> <canal> [segundos]` anuncia uma live de teste naquele
+canal (só o anúncio, sem vídeo).
 
 Telas abertas sem clicar, para fotos de teste: `--open-admin solicitacoes|membros|cargos|canais|grupo`,
 `--open-role <nome do cargo>` com `--role-tab exibicao|acesso|membros`, `--open-settings canal:<id ou
@@ -857,7 +931,8 @@ digita sozinho (`esq`, `dir`, `duplo`, `mover`, `tecla:Enter`, `texto:...`, `tud
 `leave`, `show`) direto à linha dos atalhos, sem tocar no teclado; nesse modo a janela não vem para a
 frente e o app imprime uma linha por aperto com o que fez. `--front <janela>` diz qual janela esses
 apertos tratam como "a da frente" (sem isso, nenhuma: a janela da frente de verdade nunca entra num
-teste). `--idle-after <segundos>` encurta o prazo do
+teste). `--log-alerts` imprime uma linha por aviso de live (o texto, o que o Assistir faria e se a
+notificação do Windows iria) e não mostra notificação de verdade. `--idle-after <segundos>` encurta o prazo do
 ausente automático e `--idle-window` conta só o que acontece na janela de teste. As escolhas deste
 aparelho ficam em `preferencias.json` (`preferencias-emulador.json` nos emuladores), ao lado da sessão.
 

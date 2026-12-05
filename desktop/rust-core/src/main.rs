@@ -6,6 +6,12 @@
 //!   canais e quem está em cada um), para comparar com o site.
 //! - `nimbo-core people <conta> [segundos]`: imprime a barra de pessoas que essa conta enxerga (quem
 //!   está online, em que canal, quem está offline e há quanto tempo), para comparar com o site.
+//! - `nimbo-core alerts <conta> <canal|-> [segundos] [--off] [--mute <uid>]...`: entra no canal como a
+//!   conta (`-`: fica fora de qualquer canal) e imprime, uma linha de JSON por vez, cada aviso de live
+//!   que essa conta receberia (`alerts.rs`). `--off` é o interruptor "Aviso de live" desligado e
+//!   `--mute` o sino de uma pessoa desligado.
+//! - `nimbo-core golive <conta> <canal> [segundos]`: entra no canal como a conta, anuncia uma live de
+//!   tela (sem vídeo: só o anúncio) pelo tempo dado e sai. É a outra ponta do teste do aviso.
 //! - `nimbo-core probe`: abre a conexão com o banco de verdade, sem conta: confere o caminho de rede
 //!   (TLS, boas-vindas, troca de máquina) e que as regras recusam quem não entrou. Não lê nem grava nada.
 //! - `nimbo-core selftest`: confere o protocolo contra o emulador (ver `selftest.rs`).
@@ -24,9 +30,11 @@ fn main() {
         Some("watch") if args.len() >= 3 => watch(&args[1], &args[2..]),
         Some("sidebar") if args.len() >= 2 => sidebar(&args[1], args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3)),
         Some("people") if args.len() >= 2 => people(&args[1], args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3)),
+        Some("alerts") if args.len() >= 3 => alerts(&args[1], &args[2], &args[3..]),
+        Some("golive") if args.len() >= 3 => golive(&args[1], &args[2], args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5)),
         Some("probe") => probe(),
         Some("selftest") => selftest::run(),
-        _ => Err("uso: nimbo-core watch <conta> <caminho>... | nimbo-core sidebar <conta> [segundos] | nimbo-core people <conta> [segundos] | nimbo-core probe | nimbo-core selftest".into()),
+        _ => Err("uso: nimbo-core watch <conta> <caminho>... | nimbo-core sidebar <conta> [segundos] | nimbo-core people <conta> [segundos] | nimbo-core alerts <conta> <canal|-> [segundos] [--off] [--mute <uid>]... | nimbo-core golive <conta> <canal> [segundos] | nimbo-core probe | nimbo-core selftest".into()),
     };
     if let Err(e) = result {
         eprintln!("{e}");
@@ -230,6 +238,102 @@ fn people(name: &str, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+    Ok(())
+}
+
+/// Os avisos de live que a conta receberia, conectada no canal dado (ou fora de qualquer canal),
+/// pela mesma regra do app (`alerts::Nearby`). Entra no canal de verdade, como o app.
+fn alerts(name: &str, channel: &str, rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use nimbo_core::alerts::{Choices, Nearby};
+    use nimbo_core::room::Room;
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+
+    let mut seconds = 10;
+    let mut enabled = true;
+    let mut muted = BTreeSet::new();
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--off" => enabled = false,
+            "--mute" => muted.extend(rest.next().cloned()),
+            other => seconds = other.parse().map_err(|_| format!("não entendi: {other}"))?,
+        }
+    }
+    let project = Project::emulator();
+    let session = auth::sign_in_google(&project, &auth::dev_credential(name), "")?;
+    let db = Db::connect(&project);
+    db.set_token(Some(session.id_token));
+    let community = nimbo_core::community::Community::start(&db, &session.uid, || {});
+    let room = match channel {
+        "-" => None,
+        id => Some(Room::join(&db, &session.uid, id, "teste do aviso", || {})?),
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "conta": session.email,
+            "uid": session.uid,
+            "conectada_em": room.as_ref().map(Room::id),
+            "aviso_de_live": enabled,
+            "sinos_desligados": muted,
+        })
+    );
+    let mut nearby = Nearby::default();
+    let started = Instant::now();
+    let mut told = 0;
+    while started.elapsed() < Duration::from_secs(seconds) {
+        let choices = Choices {
+            enabled,
+            muted: &muted,
+        };
+        let connected = room.as_ref().map(Room::id);
+        for alert in nearby.check(
+            &community.snapshot(),
+            connected,
+            &choices,
+            db.server_now_ms(),
+        ) {
+            told += 1;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "aviso": alert.text,
+                    "assistir": { "canal": alert.channel, "pessoa": alert.uid, "tipo": alert.kind },
+                    "aos_s": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+                })
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("{}", serde_json::json!({ "avisos": told }));
+    if let Some(room) = room {
+        room.leave();
+    }
+    db.close();
+    Ok(())
+}
+
+/// A outra ponta do teste do aviso: a conta entra no canal, anuncia uma live de tela e sai.
+fn golive(name: &str, channel: &str, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
+    use nimbo_core::room::Room;
+
+    let project = Project::emulator();
+    let session = auth::sign_in_google(&project, &auth::dev_credential(name), "")?;
+    let db = Db::connect(&project);
+    db.set_token(Some(session.id_token));
+    let room = Room::join(&db, &session.uid, channel, "teste do aviso", || {})?;
+    let stream_id = format!("teste-{}", db.server_now_ms());
+    room.publish_stream("screen", &stream_id, false, "")?;
+    println!(
+        "{}",
+        serde_json::json!({ "conta": session.email, "uid": session.uid, "ao_vivo_em": channel })
+    );
+    std::thread::sleep(Duration::from_secs(seconds));
+    room.unpublish_stream("screen");
+    room.leave();
+    db.close();
+    println!("{}", serde_json::json!({ "encerrou": channel }));
     Ok(())
 }
 

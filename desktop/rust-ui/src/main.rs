@@ -40,6 +40,7 @@ mod live;
 #[path = "../../rust-app/src/login.rs"]
 mod login;
 mod menu;
+mod notify;
 mod ops;
 mod people;
 mod picker;
@@ -105,6 +106,10 @@ fn main() -> eframe::Result {
             // A janela que os toques de teste tratam como "a da frente" (o identificador dela no
             // Windows). Sem isto, nenhuma: a janela da frente de verdade nunca entra num teste.
             "--front" => args.front = list.next().and_then(|window| window.parse().ok()),
+            // Aviso de live: uma linha de JSON por aviso (o texto, o que o "Assistir" faria e se a
+            // notificação do Windows seria mostrada), e nenhuma notificação de verdade na tela de
+            // quem usa o computador.
+            "--log-alerts" => args.log_alerts = true,
             "--fullscreen-in-window" => args.windowed_fullscreen = true,
             "--site" => args.site = list.next(),
             // Convite de um grupo (o link ou o código), como abrir `?convite=` no site.

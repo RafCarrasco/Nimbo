@@ -32,11 +32,17 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 # Cifra a sessão guardada com a chave do usuário do Windows (DPAPI).
 # E o tempo sem mexer no computador (GetLastInputInfo), para o ausente automático, a hora local
 # (datas do cartão de perfil, prazo do status personalizado) e os atalhos globais (RegisterHotKey,
-# numa thread com a fila de mensagens dela).
+# numa thread com a fila de mensagens dela). E a notificação do Windows do aviso de live
+# (UI_Notifications, com o XML dela), mais o registro do usuário, onde o app se apresenta ao Windows
+# para poder mostrá-la.
 windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_Security_Cryptography",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",

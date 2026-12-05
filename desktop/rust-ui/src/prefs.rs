@@ -1,8 +1,8 @@
 //! Escolhas que ficam neste aparelho e não vão para o banco (o que o site guarda no navegador): o
-//! ausente automático, a aparência e a transmissão. Um arquivo JSON ao lado da sessão guardada, um
-//! por ambiente.
+//! ausente automático, a aparência, a transmissão, os atalhos e os avisos de live (com o sino de
+//! cada pessoa). Um arquivo JSON ao lado da sessão guardada, um por ambiente.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nimbo_media::engine::{AudioSource, Quality};
 use serde_json::{Map, Value, json};
@@ -55,6 +55,13 @@ pub struct Prefs {
     pub audio: StreamAudio,
     /// Atalhos globais: ação → "Ctrl+Shift+F9". Nenhuma ação vem com atalho.
     pub shortcuts: BTreeMap<Shortcut, String>,
+    /// Aviso de live dos outros canais da categoria em que a conta está conectada (vem ligado).
+    pub live_alerts: bool,
+    /// O aviso de live também como notificação do Windows, com o Nimbo fora da frente (vem
+    /// desligada).
+    pub system_alerts: bool,
+    /// Sinos desligados, por conta: conta → pessoas. Quem não está na lista está com o sino ligado.
+    pub muted: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for Prefs {
@@ -67,6 +74,9 @@ impl Default for Prefs {
             fps: 60,
             audio: StreamAudio::Program,
             shortcuts: BTreeMap::new(),
+            live_alerts: true,
+            system_alerts: false,
+            muted: BTreeMap::new(),
         }
     }
 }
@@ -108,6 +118,26 @@ impl Prefs {
                     }
                     chosen
                 }),
+            live_alerts: value["liveAlerts"].as_bool().unwrap_or(base.live_alerts),
+            system_alerts: value["systemAlerts"]
+                .as_bool()
+                .unwrap_or(base.system_alerts),
+            muted: value["mutedBells"]
+                .as_object()
+                .map(|accounts| {
+                    accounts
+                        .iter()
+                        .filter_map(|(account, list)| {
+                            let people: BTreeSet<String> = list
+                                .as_array()?
+                                .iter()
+                                .filter_map(|id| id.as_str().map(str::to_owned))
+                                .collect();
+                            (!people.is_empty()).then(|| (account.clone(), people))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -127,6 +157,9 @@ impl Prefs {
                 "audio": self.audio.key(),
             },
             "shortcuts": shortcuts,
+            "liveAlerts": self.live_alerts,
+            "systemAlerts": self.system_alerts,
+            "mutedBells": self.muted,
         })
         .to_string()
     }
@@ -148,6 +181,28 @@ impl Prefs {
         }
         self.shortcuts.insert(action, keys);
         taken
+    }
+
+    /// O sino de uma pessoa, para uma conta: avisar ou não das lives dela. Vem ligado.
+    pub fn bell_on(&self, account: &str, person: &str) -> bool {
+        !self
+            .muted
+            .get(account)
+            .is_some_and(|people| people.contains(person))
+    }
+
+    pub fn set_bell(&mut self, account: &str, person: &str, on: bool) {
+        if !on {
+            self.muted
+                .entry(account.to_owned())
+                .or_default()
+                .insert(person.to_owned());
+        } else if let Some(people) = self.muted.get_mut(account) {
+            people.remove(person);
+            if people.is_empty() {
+                self.muted.remove(account);
+            }
+        }
     }
 
     /// A qualidade pedida ao motor. 1080p a 60 quadros é o teto de sempre do app nativo; as outras
@@ -234,8 +289,39 @@ mod tests {
                 (Shortcut::Screen, "Ctrl+Shift+F9".to_owned()),
                 (Shortcut::Show, "F13".to_owned()),
             ]),
+            live_alerts: false,
+            system_alerts: true,
+            muted: BTreeMap::from([("eu".to_owned(), BTreeSet::from(["ana".to_owned()]))]),
         };
         assert_eq!(Prefs::parse(&chosen.render()), chosen);
+    }
+
+    #[test]
+    fn the_bell_is_on_until_turned_off_and_is_kept_per_account() {
+        // De fábrica: aviso de live ligado, notificação do Windows desligada, todos os sinos ligados.
+        let mut prefs = Prefs::default();
+        assert!(prefs.live_alerts && !prefs.system_alerts);
+        assert!(prefs.bell_on("eu", "ana"));
+        prefs.set_bell("eu", "ana", false);
+        prefs.set_bell("eu", "bia", false);
+        assert!(!prefs.bell_on("eu", "ana") && !prefs.bell_on("eu", "bia"));
+        // Outra conta no mesmo aparelho tem os sinos dela.
+        assert!(prefs.bell_on("outra", "ana"));
+        // Guardado e lido de volta.
+        let read = Prefs::parse(&prefs.render());
+        assert_eq!(read, prefs);
+        assert!(!read.bell_on("eu", "ana"));
+        // Ligar de novo tira da lista; sem ninguém, a conta some do arquivo.
+        prefs.set_bell("eu", "ana", true);
+        prefs.set_bell("eu", "bia", true);
+        prefs.set_bell("eu", "caio", true);
+        assert!(prefs.bell_on("eu", "ana") && prefs.muted.is_empty());
+        // Guardado ilegível: começa do zero.
+        let odd = Prefs::parse(
+            "{\"liveAlerts\":\"sim\",\"systemAlerts\":1,\"mutedBells\":{\"eu\":\"ana\",\"tu\":[1,\"bia\"]}}",
+        );
+        assert!(odd.live_alerts && !odd.system_alerts);
+        assert!(odd.bell_on("eu", "ana") && !odd.bell_on("tu", "bia"));
     }
 
     #[test]

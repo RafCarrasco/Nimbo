@@ -96,6 +96,11 @@ pub enum Action {
         text: String,
         message: String,
     },
+    /// Liga ou desliga o sino de uma pessoa: avisar ou não das lives dela (fica neste aparelho).
+    Bell {
+        uid: String,
+        on: bool,
+    },
 }
 
 /// Canal ou categoria que a equipe está arrastando para outro lugar da barra.

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CursorIcon, Mesh, Pos2, Rect, Sense, Shape, Ui, pos2, vec2};
 use lucide_icons::Icon;
+use nimbo_core::alerts::BELL_LABEL;
 use nimbo_core::community::{Level, Person, Snapshot, seen_ago};
 use nimbo_core::presence::PersonStatus;
 
@@ -36,6 +37,8 @@ pub enum Event {
     Close,
     /// "Assistir live", com o canal em que a pessoa está.
     Watch(String),
+    /// Clique no sino: quem chama troca o estado dele, e o cartão continua aberto.
+    Bell,
     Edit,
     Nick,
     /// "Mais opções…": o menu da pessoa, neste ponto.
@@ -227,6 +230,71 @@ fn action(ui: &mut Ui, glyph: Icon, label: &str) -> egui::Response {
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// O sino da pessoa: avisar ou não das lives dela. Mostra o estado, com a explicação em letra
+/// pequena embaixo e a caixa de marcar à direita.
+fn bell_row(ui: &mut Ui, on: bool) -> egui::Response {
+    const PAD: f32 = 7.0;
+    let width = ui.available_width();
+    let hint = if on {
+        "Você é avisado quando esta pessoa começa uma live na categoria em que você está conectado."
+    } else {
+        "Sino desligado: as lives desta pessoa não geram aviso para você."
+    };
+    let small = ui.painter().layout(
+        hint.to_owned(),
+        theme::regular(11.5),
+        theme::MUTED,
+        width - 36.0 - 34.0,
+    );
+    let height = PAD + 18.0 + 2.0 + small.size().y + PAD;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, 6.0, theme::PRIMARY.gamma_multiply(0.85));
+    }
+    let (color, soft) = if hovered {
+        (Color32::WHITE, Color32::WHITE)
+    } else {
+        (theme::TEXT, theme::MUTED)
+    };
+    let middle = rect.top() + PAD + 9.0;
+    let glyph = if on { Icon::Bell } else { Icon::BellOff };
+    icon(
+        painter,
+        pos2(rect.left() + 18.0, middle),
+        glyph,
+        15.0,
+        color,
+    );
+    painter.text(
+        pos2(rect.left() + 36.0, middle),
+        Align2::LEFT_CENTER,
+        BELL_LABEL,
+        theme::regular(13.5),
+        color,
+    );
+    painter.galley_with_override_text_color(
+        pos2(rect.left() + 36.0, rect.top() + PAD + 20.0),
+        small,
+        soft,
+    );
+    let check =
+        Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(16.0, 16.0));
+    if on {
+        let (fill, mark) = if hovered {
+            (Color32::WHITE, theme::PRIMARY)
+        } else {
+            (theme::PRIMARY, Color32::WHITE)
+        };
+        painter.rect_filled(check, 4.0, fill);
+        icon(painter, check.center(), Icon::Check, 12.0, mark);
+    } else {
+        painter.rect_stroke(check, 4.0, (1.5, soft), egui::StrokeKind::Inside);
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 /// Uma caixa do cartão (`.profile-box`): fundo mais claro, cantos redondos.
 fn boxed(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
@@ -399,6 +467,7 @@ impl Card {
     }
 
     /// Desenha o cartão. `more`: o menu da pessoa tem o que fazer além do que o cartão já oferece.
+    /// `bell`: o sino desta pessoa está ligado (no próprio cartão não há sino).
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -406,6 +475,7 @@ impl Card {
         images: &mut Images,
         now_ms: i64,
         more: bool,
+        bell: bool,
     ) -> Option<Event> {
         // A pessoa saiu do que esta conta enxerga (ou perdeu o perfil): o cartão fecha.
         let Some(person) = data
@@ -499,29 +569,31 @@ impl Card {
                             }
                         });
                     }
-                    if watch.is_some() || you || nick || more {
-                        boxed(ui, |ui| {
-                            if let Some(channel) = &watch
-                                && action(ui, Icon::Eye, "Assistir live").clicked()
-                            {
-                                event = Some(Event::Watch(channel.clone()));
+                    // Sempre há o que fazer: no próprio cartão, editar o perfil; no dos outros, o
+                    // sino.
+                    boxed(ui, |ui| {
+                        if let Some(channel) = &watch
+                            && action(ui, Icon::Eye, "Assistir live").clicked()
+                        {
+                            event = Some(Event::Watch(channel.clone()));
+                        }
+                        if !you && bell_row(ui, bell).clicked() {
+                            event = Some(Event::Bell);
+                        }
+                        if you && action(ui, Icon::Pencil, "Editar perfil").clicked() {
+                            event = Some(Event::Edit);
+                        }
+                        if nick && action(ui, Icon::UserPen, "Apelido…").clicked() {
+                            event = Some(Event::Nick);
+                        }
+                        if more {
+                            let response = action(ui, Icon::Ellipsis, "Mais opções…");
+                            if response.clicked() {
+                                event =
+                                    Some(Event::More(response.rect.left_bottom() + vec2(0.0, 4.0)));
                             }
-                            if you && action(ui, Icon::Pencil, "Editar perfil").clicked() {
-                                event = Some(Event::Edit);
-                            }
-                            if nick && action(ui, Icon::UserPen, "Apelido…").clicked() {
-                                event = Some(Event::Nick);
-                            }
-                            if more {
-                                let response = action(ui, Icon::Ellipsis, "Mais opções…");
-                                if response.clicked() {
-                                    event = Some(Event::More(
-                                        response.rect.left_bottom() + vec2(0.0, 4.0),
-                                    ));
-                                }
-                            }
-                        });
-                    }
+                        }
+                    });
                 });
             });
         let rect = area.response.rect;

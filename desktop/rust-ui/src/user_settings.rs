@@ -233,10 +233,34 @@ fn appearance(ui: &mut Ui, prefs: &mut Prefs) {
     ui.add_space(8.0);
 }
 
-/// Avisos e status: por enquanto, o ausente automático (o app nativo não toca sons).
+/// Avisos e status: o aviso de live, a notificação do Windows e o ausente automático (o app nativo
+/// não toca sons). Quem chama cuida de apresentar o app ao Windows quando a notificação é ligada.
 fn notices(ui: &mut Ui, prefs: &mut Prefs) {
     let width = ui.available_width().min(COLUMN);
     ui.set_max_width(width);
+    if switch_row(
+        ui,
+        width,
+        "Aviso de live",
+        "Conectado num canal, você é avisado quando alguém começa uma live em outro canal da mesma \
+         categoria. Sem estar conectado, o Nimbo não avisa. Para não ser avisado de uma pessoa, \
+         desligue o sino no cartão dela.",
+        prefs.live_alerts,
+    ) {
+        prefs.live_alerts = !prefs.live_alerts;
+    }
+    ui.add_space(10.0);
+    if switch_row(
+        ui,
+        width,
+        "Notificação do Windows",
+        "Com o Nimbo minimizado ou atrás de outro programa, o aviso de live aparece também como \
+         notificação do Windows. Em não perturbe, não aparece.",
+        prefs.system_alerts,
+    ) {
+        prefs.system_alerts = !prefs.system_alerts;
+    }
+    ui.add_space(10.0);
     if switch_row(
         ui,
         width,
@@ -250,7 +274,7 @@ fn notices(ui: &mut Ui, prefs: &mut Prefs) {
         prefs.auto_idle = !prefs.auto_idle;
     }
     ui.add_space(12.0);
-    note(ui, "Esta escolha fica guardada neste aparelho.");
+    note(ui, "Estas escolhas ficam guardadas neste aparelho.");
     ui.add_space(8.0);
 }
 

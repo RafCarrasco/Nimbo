@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, Ui, pos2, vec2};
 use lucide_icons::Icon;
 use nimbo_core::admin::{is_system_channel, name_error};
+use nimbo_core::alerts::{self, BELL_LABEL, Choices, Nearby};
 use nimbo_core::auth::{self, Session};
 use nimbo_core::community::{Community, CustomStatus, DEFAULT_CATEGORY, Level, Snapshot};
 use nimbo_core::config::Project;
@@ -41,6 +42,7 @@ use crate::live::{
 };
 use crate::login::{self, LoginManager, Outcome, Timing};
 use crate::menu::{self, Entry, Item, Place};
+use crate::notify::{self, Notifier};
 use crate::ops::{Done, Op};
 use crate::people::{self, People};
 use crate::picker::{self, Choice, Picker};
@@ -121,6 +123,9 @@ pub struct Args {
     pub press: Option<String>,
     /// A janela que os toques de teste tratam como "a da frente" (sem isto, nenhuma).
     pub front: Option<isize>,
+    /// Imprime cada aviso de live (uma linha de JSON) e não mostra notificação do Windows de
+    /// verdade: os testes não podem pôr nada na tela de quem usa o computador.
+    pub log_alerts: bool,
     /// A tela cheia fica só dentro da janela (os testes não podem cobrir o monitor de quem usa).
     pub windowed_fullscreen: bool,
     /// Convite de um grupo (o link ou só o código), como abrir `?convite=` no site.
@@ -179,6 +184,24 @@ enum Msg {
     Done(Done),
     /// Prévias de uma pessoa lidas para mostrar ao lado da barra (canal, pessoa, tipo → foto).
     Peek(String, String, BTreeMap<String, String>),
+}
+
+/// O que o "Assistir" de um aviso de live faz.
+#[derive(Clone, Debug, PartialEq)]
+enum Watch {
+    /// Live do próprio canal: abre no palco.
+    Stage(String),
+    /// Live de outro canal da categoria: leva a conta para lá, com a live daquela pessoa aberta.
+    Channel { channel: String, uid: String },
+}
+
+impl Watch {
+    fn action(self) -> Action {
+        match self {
+            Watch::Stage(key) => Action::OpenLive(key),
+            Watch::Channel { channel, uid } => Action::Watch(channel, uid),
+        }
+    }
 }
 
 /// Lives do canal em que a pessoa está: o que ela assiste, o que transmite e o que está no palco.
@@ -456,7 +479,7 @@ pub struct Nimbo {
     auto_broadcast: bool,
     shot_done: Arc<AtomicBool>,
     images: Images,
-    toasts: Toasts<String>,
+    toasts: Toasts<Watch>,
     /// Menu do botão direito aberto: sobre quem (ou o quê) e onde.
     menu: Option<(MenuTarget, Place)>,
     dialog: Option<Dialog>,
@@ -509,6 +532,10 @@ pub struct Nimbo {
     /// A live no ar começou pelo atalho, com a pessoa em outro programa: se ela não começar, o
     /// Nimbo vem para a frente com o motivo.
     front_live: bool,
+    /// Avisos de live dos outros canais da categoria em que a conta está conectada.
+    nearby: Nearby,
+    /// Notificações do Windows do aviso de live, e o que os cliques nelas pedem.
+    notifier: Notifier<Watch>,
     /// Última vez que alguém mexeu na janela (o relógio do ausente automático nos testes).
     last_input: Arc<Mutex<Instant>>,
 }
@@ -558,6 +585,11 @@ impl Nimbo {
         };
         let videos = Videos::new(cc.wgpu_render_state.as_ref(), args.cpu_video);
         let prefs = prefs::load(project.emulator);
+        // Com a notificação do Windows ligada, o app se apresenta de novo ao Windows ao abrir (o
+        // registro pode ter sido apagado). Nos testes, não.
+        if prefs.system_alerts && !args.log_alerts {
+            notify::register();
+        }
         let presses = args
             .press
             .as_deref()
@@ -634,6 +666,8 @@ impl Nimbo {
             presses,
             front_lookup: None,
             front_live: false,
+            nearby: Nearby::default(),
+            notifier: Notifier::new(&cc.egui_ctx),
             prefs,
             last_input: Arc::new(Mutex::new(Instant::now())),
         };
@@ -1235,6 +1269,12 @@ impl Nimbo {
                     self.prefs.auto_idle = on;
                     prefs::save(self.project.emulator, &self.prefs);
                 }
+                Action::Bell { uid, on } => {
+                    if let Some(account) = &self.account {
+                        self.prefs.set_bell(&account.session.uid, &uid, on);
+                        prefs::save(self.project.emulator, &self.prefs);
+                    }
+                }
                 Action::UseInvite => {
                     self.dialog = Some(
                         Dialog::prompt(
@@ -1483,6 +1523,95 @@ impl Nimbo {
         self.report_shortcut(action, done, forward);
     }
 
+    /// Avisos de live: a que começou no próprio canal ("Assistir" abre no palco) e as dos outros
+    /// canais da categoria em que a conta está conectada ("Assistir" leva para o canal). Anda também
+    /// com a janela minimizada, que é quando a notificação do Windows serve. O sino desligado de uma
+    /// pessoa tira os avisos dela, também no próprio canal.
+    fn sync_alerts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        // Clique numa notificação do Windows: o Nimbo vem para a frente e faz o mesmo que "Assistir".
+        while let Some(watch) = self.notifier.clicked() {
+            self.come_forward(ctx);
+            actions.push(watch.action());
+        }
+        let Some(account) = self.account.as_mut() else {
+            self.nearby.leave();
+            return;
+        };
+        let Some(room) = account.room.clone() else {
+            // Fora de um canal não há aviso; ao entrar, o que já estava no ar não é novidade.
+            self.nearby.leave();
+            return;
+        };
+        let me = account.session.uid.clone();
+        let data = account
+            .community
+            .as_ref()
+            .map(Community::snapshot)
+            .unwrap_or_default();
+        let muted = self.prefs.muted.get(&me).cloned().unwrap_or_default();
+        // Cada aviso: o texto, a live ("uid:tipo") e o que o "Assistir" faz.
+        let mut told: Vec<(String, String, Watch)> = Vec::new();
+        if let Some(lives) = account.lives.as_mut() {
+            for key in lives.fresh_lives(&room.snapshot(), &me) {
+                let (uid, kind) = parse_key(&key);
+                if muted.contains(uid) {
+                    continue;
+                }
+                let name = data
+                    .profiles
+                    .get(uid)
+                    .map_or("Participante", String::as_str);
+                told.push((
+                    alerts::text(name, kind, None),
+                    key.clone(),
+                    Watch::Stage(key.clone()),
+                ));
+            }
+        }
+        let choices = Choices {
+            enabled: self.prefs.live_alerts,
+            muted: &muted,
+        };
+        let now = account.db.server_now_ms();
+        for alert in self.nearby.check(&data, Some(room.id()), &choices, now) {
+            told.push((
+                alert.text,
+                live_key(&alert.uid, alert.kind),
+                Watch::Channel {
+                    channel: alert.channel,
+                    uid: alert.uid,
+                },
+            ));
+        }
+        if told.is_empty() {
+            return;
+        }
+        // A notificação do Windows só vai com o Nimbo minimizado ou atrás de outro programa (na
+        // frente, o aviso da tela basta) e nunca em não perturbe.
+        let quiet = data.own_status == Some(PersonStatus::Dnd);
+        let away = ctx.input(|input| {
+            let window = input.viewport();
+            window.minimized == Some(true) || window.focused != Some(true)
+        });
+        let system = self.prefs.system_alerts && !quiet && away;
+        for (text, key, watch) in told {
+            if self.args.log_alerts {
+                let opens = match &watch {
+                    Watch::Stage(key) => json!({ "palco": key }),
+                    Watch::Channel { channel, uid } => json!({ "canal": channel, "pessoa": uid }),
+                };
+                println!(
+                    "{}",
+                    json!({ "aviso": text, "assistir": opens, "notificacao": system })
+                );
+            } else if system {
+                self.notifier.show(&text, &key, watch.clone());
+            }
+            self.toasts.with_action(text, "Assistir", watch);
+        }
+        ctx.request_repaint();
+    }
+
     /// O retrato da comunidade, quando a conta já está nela.
     fn snapshot(&self) -> Option<Snapshot> {
         self.account
@@ -1659,20 +1788,6 @@ impl Nimbo {
             }
             if let Some(message) = lives.update(handle, snapshot, &data.uid, args.watch_all) {
                 *notice = message.to_owned();
-            }
-            for key in lives.fresh_lives(snapshot, &data.uid) {
-                let (uid, kind) = parse_key(&key);
-                let name = data
-                    .profiles
-                    .get(uid)
-                    .cloned()
-                    .unwrap_or_else(|| "Participante".to_owned());
-                let text = if kind == "camera" {
-                    format!("{name} ligou a webcam")
-                } else {
-                    format!("{name} começou uma live")
-                };
-                toasts.with_action(text, "Assistir", key);
             }
             for key in lives
                 .shown
@@ -2042,6 +2157,19 @@ impl Nimbo {
                         Some(Action::Watch(live, uid.clone())),
                     ));
                 }
+                // O sino da pessoa: sem ele, as lives dela não geram aviso para esta conta.
+                if profile.is_some() && uid != me {
+                    let on = self.prefs.bell_on(me, uid);
+                    items.push((
+                        Item::Action(Entry::check(BELL_LABEL, on).hint(
+                            "O sino desta pessoa: sem ele, as lives dela não geram aviso para você",
+                        )),
+                        Some(Action::Bell {
+                            uid: uid.clone(),
+                            on: !on,
+                        }),
+                    ));
+                }
                 // A pessoa está num canal que a equipe enxerga: mover para outro canal ou desconectar.
                 // O proprietário não recebe ordem (o banco recusa); o nível dele só ele mesmo conhece.
                 if data.level.is_staff()
@@ -2368,16 +2496,25 @@ impl Nimbo {
                 channel: channel.clone(),
                 uid: card.uid.clone(),
             };
-            let more =
-                self.menu_items(ctx, &data, &target, Pos2::ZERO).iter().any(
-                    |(item, _)| match item {
-                        Item::Action(entry) => !["Ver perfil", "Assistir live", "Apelido…"]
-                            .contains(&entry.label.as_str()),
-                        _ => false,
-                    },
-                );
-            match card.show(ctx, &data, &mut self.images, now_ms, more) {
+            let more = self
+                .menu_items(ctx, &data, &target, Pos2::ZERO)
+                .iter()
+                .any(|(item, _)| match item {
+                    Item::Action(entry) => !["Ver perfil", "Assistir live", "Apelido…", BELL_LABEL]
+                        .contains(&entry.label.as_str()),
+                    _ => false,
+                });
+            let bell = self.prefs.bell_on(&data.uid, &card.uid);
+            match card.show(ctx, &data, &mut self.images, now_ms, more, bell) {
                 None => self.card = Some(card),
+                // O sino troca e o cartão continua aberto.
+                Some(card::Event::Bell) => {
+                    actions.push(Action::Bell {
+                        uid: card.uid.clone(),
+                        on: !bell,
+                    });
+                    self.card = Some(card);
+                }
                 Some(card::Event::Close) => self.card_closed = Some((card.uid, Instant::now())),
                 Some(card::Event::Watch(channel)) => actions.push(Action::Watch(channel, card.uid)),
                 Some(card::Event::Edit) => actions.push(Action::EditProfile),
@@ -2417,6 +2554,19 @@ impl Nimbo {
             });
             // As escolhas do aparelho valem na hora e ficam guardadas.
             if self.prefs != before {
+                // Ligar a notificação do Windows: é nessa hora que o app se apresenta ao Windows.
+                // Se ele não deixar, a opção volta a ficar desligada.
+                if self.prefs.system_alerts
+                    && !before.system_alerts
+                    && !self.args.log_alerts
+                    && !notify::register()
+                {
+                    self.prefs.system_alerts = false;
+                    self.toasts.show_text(
+                        "O Windows não deixou o Nimbo mostrar notificações.",
+                        Tone::Info,
+                    );
+                }
                 prefs::save(self.project.emulator, &self.prefs);
                 if self.prefs.zoom != before.zoom {
                     ctx.set_zoom_factor(self.prefs.zoom as f32 / 100.0);
@@ -2561,8 +2711,8 @@ impl Nimbo {
             }
         }
         self.peek(ctx, &data);
-        if let Some(key) = self.toasts.draw(ctx) {
-            actions.push(Action::OpenLive(key));
+        if let Some(watch) = self.toasts.draw(ctx) {
+            actions.push(watch.action());
         }
         // Esc sai da tela cheia (as janelas por cima consomem o Esc antes).
         if self.fullscreen.is_some()
@@ -2834,7 +2984,8 @@ impl eframe::App for Nimbo {
         self.drain(ctx);
         // A marca de online segue a aprovação e o status que a conta escolheu.
         self.sync_presence();
-        let actions = self.sync_hotkeys(ctx);
+        let mut actions = self.sync_hotkeys(ctx);
+        self.sync_alerts(ctx, &mut actions);
         self.act(ctx, actions);
         if let Some(seconds) = self.args.exit_after {
             if self.started.elapsed() >= Duration::from_secs(seconds) {
