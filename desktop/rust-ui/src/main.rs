@@ -25,6 +25,7 @@
 
 mod admin;
 mod app;
+mod background;
 mod card;
 mod clock;
 mod custom_status;
@@ -137,7 +138,7 @@ fn main() -> eframe::Result {
             "--no-people" => args.people = Some(false),
             // Onde abrir a janela ("x,y") e de que tamanho ("largura,altura"): os testes abrem fora da
             // tela, para não aparecer para quem está usando o computador. Aberta assim a janela não
-            // recebe o foco nem o pede depois (`Args::may_take_front`).
+            // recebe o foco (`background.rs`) nem o pede depois (`Args::may_take_front`).
             "--position" => position = list.next().and_then(|text| pair(&text)),
             "--size" => size = list.next().and_then(|text| pair(&text)).unwrap_or(size),
             _ => {}
@@ -157,7 +158,11 @@ fn main() -> eframe::Result {
         .with_min_inner_size([760.0, 520.0])
         .with_icon(icon);
     if let Some(at) = position {
-        viewport = viewport.with_position(at).with_active(false);
+        // Fora da tela, sem foco e sem botão na barra de tarefas (ver `background.rs`).
+        viewport = viewport
+            .with_position(at)
+            .with_active(false)
+            .with_taskbar(false);
         args.background = true;
     }
     let options = eframe::NativeOptions {

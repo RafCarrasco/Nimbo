@@ -130,7 +130,8 @@ pub struct Args {
     /// Imprime cada aviso de live (uma linha de JSON) e não mostra notificação do Windows de
     /// verdade: os testes não podem pôr nada na tela de quem usa o computador.
     pub log_alerts: bool,
-    /// Janela de teste, aberta fora da tela e sem foco (`--position`): nunca pede a frente.
+    /// Janela de teste, aberta fora da tela e sem foco (`--position`): nunca pede a frente nem a
+    /// recebe (`background.rs`).
     pub background: bool,
     /// A tela cheia fica só dentro da janela (os testes não podem cobrir o monitor de quem usa).
     pub windowed_fullscreen: bool,
@@ -3089,6 +3090,10 @@ impl eframe::App for Nimbo {
     /// chama isto): as respostas das threads, a marca de online e os atalhos globais, que servem
     /// justamente para quando o Nimbo não está na frente.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A janela de teste fica fora do caminho de quem usa o computador (ver `background.rs`).
+        if self.args.background {
+            crate::background::keep_away();
+        }
         self.drain(ctx);
         // A marca de online segue a aprovação e o status que a conta escolheu.
         self.sync_presence();

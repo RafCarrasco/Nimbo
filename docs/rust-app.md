@@ -526,7 +526,7 @@ Peças novas:
 | N17 | Aviso de live por categoria e sino por pessoa (PR 48 do site) | **Feito** (05/12/2026): conectada num canal, a conta é avisada das lives que começam nos outros canais da mesma categoria, com Assistir; sino por pessoa no cartão e no menu; os interruptores "Aviso de live" e "Notificação do Windows". Testes unitários, `selftest`, duas e três contas no emulador e, na janela de teste, o aviso com Assistir, o sino e os interruptores; a notificação do Windows de verdade não foi testada. Sem som (o nativo não toca sons). Detalhes abaixo |
 | N18 | O que a 0.6.2 do app oficial mudou (PR 49 do site) | **Feito, sem teste com janela** (05/12/2026): atalho só escutado passa a valer também com o próprio Nimbo na frente (o app desfaz o pedido de teclado "cru" que a biblioteca de janela faz). O defeito da notificação do Windows era do WebView2 e não existe aqui. Um teste de unidade no Windows de verdade, sem janela; o caso em si (tecla de verdade com o Nimbo em foco) não foi testado nem medido no nativo. Detalhes abaixo |
 | N19 | Atalho que disparava ao ser gravado (PR 50 do site) | **Feito** (05/12/2026): depois de gravar, os atalhos só voltam a valer quando a tecla gravada é solta (teto de 4 s; perder o foco também encerra). Testes unitários e quatro casos na janela de teste, com a tecla "segurada" como evento dentro do app; com uma tecla de verdade segurada no teclado não foi testado. Detalhes abaixo |
-| N20 | A janela de teste pedia a frente ao entrar | **Corrigido** (05/12/2026): toda entrada pedia a frente para a janela, e no Windows a biblioteca de janela faz isso com um toque de ALT por software e `SetForegroundWindow`. Valia também para a conta de teste: os testes com janela feitos desde 15/11 tiravam o foco de quem usava o computador. Agora só quem volta do navegador pede a frente, e janela de teste nunca. Teste de unidade e medição por fora (212 s de amostras, nenhuma com a janela de teste na frente). Detalhes abaixo |
+| N20 | A janela de teste pedia a frente ao entrar | **Corrigido** (05/12/2026): toda entrada pedia a frente para a janela, e no Windows a biblioteca de janela faz isso com um toque de ALT por software e `SetForegroundWindow`. Valia também para a conta de teste: os testes com janela feitos desde 15/11 tiravam o foco de quem usava o computador. Agora só quem volta do navegador pede a frente, e janela de teste nunca. Depois, com o dono usando o computador, a janela de teste ainda recebeu a frente pelo próprio Windows por 7 s (ela estava no Alt+Tab e na fila de janelas): agora ela não pode mais recebê-la (`WS_EX_NOACTIVATE`). Testes de unidade e medição por fora. Detalhes abaixo |
 | N21 | Atalho de transmitir acha o jogo aberto (0.6.3 do app oficial, PR 51 do site) | **Feito** (05/12/2026): sem janela para transmitir na frente (o próprio Nimbo, a área de trabalho), a live começa pelo jogo aberto, se houver um só; sem jogo, ou com mais de um, a escolha abre com um aviso dizendo o motivo. Testes unitários (os três do app oficial e mais dois) e cinco casos na janela de teste, com um "jogo" de teste; com jogo de verdade e tecla de verdade não foi testado. Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
@@ -973,6 +973,33 @@ Como foi testado (sem jogo na frente):
 Não testado: a volta do navegador depois do login de verdade do Google (continua pedindo a frente, pelo
 mesmo comando de antes); abrir o Nimbo com sessão guardada e trocar de programa antes de a sessão voltar.
 
+**Segunda parte: a janela de teste ainda podia receber a frente.** Mesmo sem pedir, uma janela comum fora
+da tela continua na barra de tarefas, no Alt+Tab e na fila de janelas do Windows: quando a pessoa fecha ou
+minimiza a janela em que está, ou troca de janela pelo teclado, o foco pode cair nela. Aconteceu num teste
+do atalho de transmitir, com o dono usando o computador: em 70 s de amostras a janela de teste esteve na
+frente em 7, em duas vezes (nas rodadas anteriores, com ele parado, nenhuma vez). Não dá para dizer por qual
+desses caminhos foi.
+
+Correção (`desktop/rust-ui/src/background.rs`): a janela aberta com `--position` ganha `WS_EX_NOACTIVATE`.
+Com ele a janela não recebe o foco por clique, o Windows não a escolhe quando a janela da frente fecha ou é
+minimizada, e ela não entra na barra de tarefas nem no Alt+Tab. Ela também vai para o fim da fila de janelas
+e abre sem botão na barra de tarefas. Como o winit reescreve os estilos quando algo muda na janela (ao
+mostrá-la, por exemplo), o app confere isso a cada quadro. As janelas auxiliares dos testes (o "jogo" de
+teste) são criadas do mesmo jeito.
+
+Como foi testado:
+
+- Um teste de unidade com uma janela de verdade que nunca é mostrada (68 na janela; fmt e clippy limpos):
+  ela sai do caminho, e sai de novo se os estilos forem reescritos.
+- Por fora, em 74 s de amostras (quatro aberturas do app de teste e as duas janelas auxiliares, com o dono
+  trocando entre o Claude, o Chrome e o CS2): nenhuma janela de teste na frente, e nenhuma das 202 amostras
+  de janela de teste visível estava sem o estilo.
+- Três casos do atalho de transmitir e um da tecla segurada deram o mesmo resultado na janela que não
+  recebe o foco (o roteiro de cliques e as fotos não dependem dele).
+
+Não testado: provocar o caso de propósito (fechar a janela da frente, trocar pelo Alt+Tab), que seria mexer
+no computador do dono; aí vale o que a documentação do Windows diz do estilo.
+
 ### O atalho de transmitir e o jogo aberto, no nativo (05/12/2026)
 
 O que a 0.6.3 do app oficial mudou (PR 51 do site, commit `ad1b9b2`, no `main` em `a9be2cf`), feito também
@@ -1092,7 +1119,8 @@ cargo run --release --manifest-path desktop/rust-ui/Cargo.toml -- --dev-user b -
 ```
 
 `--broadcast` recebe o identificador da janela no Windows; `--position x,y` abre a janela do app onde for
-pedido (os testes usam fora da tela; aberta assim ela não recebe o foco nem pede a frente, e o roteiro
+pedido (os testes usam fora da tela; aberta assim ela não recebe o foco, não pede a frente e fica fora da
+barra de tarefas e do Alt+Tab, e o roteiro
 `--clicks` vale como janela em foco só dentro do app); `--stats` imprime os números a cada 2 s;
 `--cpu-video` troca o desenho
 pela conversão na CPU. Outro par de emuladores (para dois testes não dividirem o banco) entra por
