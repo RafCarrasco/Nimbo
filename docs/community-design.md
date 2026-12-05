@@ -149,7 +149,12 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   - **Notificação do sistema** (desligada até a pessoa ligar em Avisos e status, porque precisa da permissão):
     com o Nimbo minimizado ou atrás de outro programa, o aviso de live aparece também como notificação (API
     `Notification` da página, sem som próprio). Clicar traz o Nimbo e faz o mesmo que Assistir. Em não
-    perturbe não há som nem notificação, só o aviso da tela.
+    perturbe não há som nem notificação, só o aviso da tela. No app para Windows quem dá a permissão à página
+    é o próprio app, do 0.6.2 em diante (`desktop/rust-app/src/permission.rs`): o navegador embutido não tem
+    barra de permissão e negava sozinho, então em app mais antigo a opção fica desabilitada pedindo a
+    atualização. A notificação lá é a do WebView2 (um cartão no canto da tela, com o endereço do site no
+    topo), não a da central do Windows; com o app minimizado a página continua "visível", e quem decide é o
+    foco (`document.hasFocus()`).
 - **Atalhos globais** (app 0.6.0 em diante; `lib/shortcuts.ts`, aba Atalhos de `UserSettings.tsx`,
   `desktop/rust-app/src/shortcuts.rs`): teclas que valem com o Nimbo atrás de outro programa. Ações: transmitir
   a tela, webcam, sair do canal e mostrar o Nimbo; nenhuma vem com atalho. A pessoa clica no botão da ação e
@@ -168,7 +173,10 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
     aba mostra "vale nos dois" embaixo da ação (`shared` na resposta do `shortcuts.set`). F1, F5 e F11 sozinhas
     são sempre só escutadas. O gancho só existe enquanto há um atalho assim, compara a tecla com a lista e não
     guarda nem repassa o que foi digitado. Limite: com um programa aberto como administrador na frente, o
-    gancho não recebe as teclas (os atalhos registrados recebem).
+    gancho não recebe as teclas (os atalhos registrados recebem). Com a janela do próprio Nimbo em foco o
+    gancho só é chamado do app 0.6.2 em diante: o tao pedia ao Windows o teclado "cru" para a janela e, com
+    esse pedido de pé, o Windows não chama o gancho do processo que está em foco (medido em 05/12/2026; o
+    `device_event_filter(Always)` em `main.rs` desfaz o pedido).
   - **Transmitir a tela pelo atalho** (app 0.6.1): começa pela janela em que a pessoa está, sem trazer o Nimbo
     para a frente. O app anota a janela da frente no toque (`front_window`) e a página pede `media.front()`, que
     devolve o item do seletor para ela (jogo em tela cheia continua indo pelo monitor, com o som só dele). Sem

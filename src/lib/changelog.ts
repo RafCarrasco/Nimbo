@@ -4,6 +4,14 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.2',
+    date: '05/12/2026',
+    items: [
+      'A notificação do Windows para o aviso de live agora funciona no app: ligue em Configurações > Avisos e status. Com o Nimbo minimizado ou atrás de outro programa, o aviso aparece no canto da tela, e clicar nele abre a live. Na versão anterior a opção voltava para desligada.',
+      'Atalho com tecla dividida (o F12, ou uma combinação que outro programa já usa) passa a valer também com o próprio Nimbo na frente. Antes só valia com outro programa na frente.',
+    ],
+  },
+  {
     version: '0.6.1',
     date: '04/12/2026',
     items: [
