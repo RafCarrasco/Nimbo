@@ -7,20 +7,37 @@ import { newer } from './changelog';
 
 // O app 0.6.1 em diante sabe dizer em que janela a pessoa está: a live pelo atalho começa por ela.
 const startsInFront = Boolean(desktop?.media?.front);
+// Do 0.6.3 em diante, sem janela para transmitir na frente (o próprio Nimbo), ele responde com o jogo aberto.
+const findsOpenGame = Boolean(desktop?.appVersion && !newer('0.6.3', desktop.appVersion));
 // [ação, nome, o que faz]. O nome da ação vai para o app: só letras minúsculas.
 export const SHORTCUTS = [
   [
     'screen',
     'Transmitir a tela',
-    startsInFront
-      ? 'Começa ou encerra a sua transmissão. Começa pela janela em que você está, sem sair dela; com o próprio Nimbo na frente, abre a escolha do que mostrar.'
-      : 'Começa ou encerra a sua transmissão. Para começar, o Nimbo vem para a frente para você escolher o que mostrar.',
+    !startsInFront
+      ? 'Começa ou encerra a sua transmissão. Para começar, o Nimbo vem para a frente para você escolher o que mostrar.'
+      : findsOpenGame
+        ? 'Começa ou encerra a sua transmissão. Começa pela janela em que você está, sem sair dela. Com o próprio Nimbo na frente, começa pelo jogo que estiver aberto; sem jogo aberto, abre a escolha do que mostrar.'
+        : 'Começa ou encerra a sua transmissão. Começa pela janela em que você está, sem sair dela; com o próprio Nimbo na frente, abre a escolha do que mostrar.',
   ],
   ['camera', 'Webcam', 'Liga ou desliga a sua webcam no canal.'],
   ['leave', 'Sair do canal', 'Desconecta você do canal em que está.'],
   ['show', 'Mostrar o Nimbo', 'Traz a janela do Nimbo para a frente.'],
 ] as const;
 export type ShortcutAction = (typeof SHORTCUTS)[number][0];
+
+/**
+ * Por que o atalho de transmitir abriu a escolha em vez de começar direto, para um aviso na tela. Quem
+ * aperta o atalho espera a live, não uma lista: sem o motivo, parece defeito. `nimboFocused`: o Nimbo
+ * estava em foco no toque. "" quando o app nem sabe começar pela janela da frente (antes do 0.6.1).
+ */
+export function whyPicker(nimboFocused: boolean) {
+  if (!startsInFront) return '';
+  if (!nimboFocused) return 'O atalho não achou o que transmitir na janela em foco. Escolha aqui.';
+  return findsOpenGame
+    ? 'Atalho com o Nimbo em foco e nenhum jogo aberto: escolha o que transmitir.'
+    : 'Atalho com o Nimbo em foco: escolha o que transmitir.';
+}
 // Ação → "Ctrl+Shift+F9": Ctrl, Alt e Shift nesta ordem, e a tecla pelo nome do `KeyboardEvent.code`.
 export type Bindings = Partial<Record<ShortcutAction, string>>;
 

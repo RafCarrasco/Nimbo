@@ -4,6 +4,14 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.3',
+    date: '05/12/2026',
+    items: [
+      'O atalho de transmitir a tela acha o jogo sozinho. Com o próprio Nimbo na frente (você voltou do jogo para entrar no canal, ou o Nimbo está no outro monitor), ele começa a live pelo jogo que estiver aberto, sem abrir a escolha. Sem jogo aberto, ou com dois, a escolha abre como antes.',
+      'Gravar um atalho segurando a tecla não dispara mais o atalho na hora. Quem já tinha atalho gravado não precisa gravar de novo.',
+    ],
+  },
+  {
     version: '0.6.2',
     date: '05/12/2026',
     items: [
