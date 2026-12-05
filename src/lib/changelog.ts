@@ -10,6 +10,7 @@ export const CHANGELOG: Release[] = [
       'O atalho de transmitir a tela começa a live pela janela em que você está (o jogo), sem trazer o Nimbo para a frente. Com o próprio Nimbo na frente, ele abre a escolha como antes.',
       'Atalhos: tecla que outro programa já usa também pode, como o F12. Nesse caso ela vale no Nimbo e continua valendo no outro programa.',
       'Invisível de verdade: quem está invisível aparece offline na lista de pessoas mesmo dentro de um canal. Só quem vê o canal vê a pessoa nele.',
+      'Aviso de live: conectado num canal, você é avisado quando alguém começa uma live em outro canal da mesma categoria. O sino no cartão de cada pessoa tira os avisos dela, e em Configurações > Avisos e status dá para ligar a notificação para quando o Nimbo está minimizado.',
     ],
   },
   {
