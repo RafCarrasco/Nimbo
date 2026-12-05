@@ -4,6 +4,15 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.1',
+    date: '04/12/2026',
+    items: [
+      'O atalho de transmitir a tela começa a live pela janela em que você está (o jogo), sem trazer o Nimbo para a frente. Com o próprio Nimbo na frente, ele abre a escolha como antes.',
+      'Atalhos: tecla que outro programa já usa também pode, como o F12. Nesse caso ela vale no Nimbo e continua valendo no outro programa.',
+      'Invisível de verdade: quem está invisível aparece offline na lista de pessoas mesmo dentro de um canal. Só quem vê o canal vê a pessoa nele.',
+    ],
+  },
+  {
     version: '0.6.0',
     date: '04/12/2026',
     items: [

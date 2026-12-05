@@ -94,7 +94,10 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   ausente / não perturbe fica como estava (como quando se fecha o Nimbo) e o que estava combinado para a queda da
   conexão é desfeito, para o "visto há…" não entregar quando a pessoa fechou o Nimbo de verdade. Para os outros é
   igual a estar offline. Não perturbe também silencia os sons do Nimbo (`useRoomSounds`).
-  Quem entra num canal aparece nele para quem vê o canal, mesmo invisível (a lista do canal é outro dado).
+  Quem entra num canal aparece nele para quem vê o canal, mesmo invisível (a lista do canal é outro dado), mas
+  **continua offline na barra de pessoas e no cartão** (04/12/2026, pedido do dono: "pessoal me vê somente nas
+  calls"): online ali é só a marca de presença (`personOf` em `App.tsx`), e o canal só é mostrado para quem está
+  online. Antes, estar num canal contava como online e entregava quem estava invisível.
 - **Ausente automático** (`hooks/useAutoIdle.ts`): quem está "online" e passa 10 min sem mexer no Nimbo ganha a
   marca pública de ausente (`presence/{uid}/status`), e a perde ao mexer. A escolha em `prefs` continua "online";
   quem escolheu ausente, não perturbe ou invisível não é tocado, e transmitindo ninguém fica ausente. Liga e desliga
@@ -142,9 +145,20 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   sozinha; nunca a tecla Windows; só teclas com o mesmo nome em qualquer teclado. A página ainda recusa as
   combinações que quase todo programa usa (Ctrl+C, Alt+F4...), porque o Windows aceitaria e elas parariam de
   funcionar no computador inteiro. Gravando, os atalhos ficam em pausa (senão o atalho antigo dispararia em vez
-  de ser lido). Começar a transmitir pelo atalho traz o Nimbo para a frente, porque é preciso escolher a tela;
-  o resto acontece sem tirar a pessoa do jogo. Ao sair da conta o app solta as teclas. No navegador a aba só
-  explica: uma página não enxerga o teclado fora dela.
+  de ser lido). Ao sair da conta o app solta as teclas. No navegador a aba só explica: uma página não enxerga o
+  teclado fora dela.
+  - **Tecla que já tem dono** (app 0.6.1, pedido do dono: "tem que deixar"): quando o Windows não deixa
+    registrar (o F12, reservado ao depurador, ou uma combinação que outro programa já pegou), o app passa a só
+    escutar a tecla (`listen.rs`, gancho `WH_KEYBOARD_LL` numa thread própria) e ela vale nos dois programas; a
+    aba mostra "vale nos dois" embaixo da ação (`shared` na resposta do `shortcuts.set`). F1, F5 e F11 sozinhas
+    são sempre só escutadas. O gancho só existe enquanto há um atalho assim, compara a tecla com a lista e não
+    guarda nem repassa o que foi digitado. Limite: com um programa aberto como administrador na frente, o
+    gancho não recebe as teclas (os atalhos registrados recebem).
+  - **Transmitir a tela pelo atalho** (app 0.6.1): começa pela janela em que a pessoa está, sem trazer o Nimbo
+    para a frente. O app anota a janela da frente no toque (`front_window`) e a página pede `media.front()`, que
+    devolve o item do seletor para ela (jogo em tela cheia continua indo pelo monitor, com o som só dele). Sem
+    janela para transmitir (o próprio Nimbo ou a área de trabalho na frente), abre a escolha como antes: tela
+    inteira nunca vai ao ar sem a pessoa escolher. Se a live não começa, o Nimbo vem para a frente com o motivo.
 - **Tamanho da interface e modo compacto** (`lib/appearance.ts`): o tamanho é o `zoom` do CSS na raiz (80% a
   150%). Ele multiplica também `vh`/`vw` e as posições em px: a folha de estilos divide essas medidas por
   `--zoom`, e quem posiciona algo pela posição do mouse (menu do botão direito, cartão de pessoa, prévia da live,

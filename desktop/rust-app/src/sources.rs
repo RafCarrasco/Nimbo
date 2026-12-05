@@ -119,6 +119,31 @@ pub async fn media_sources(_caller: FromApp, app: AppHandle) -> Reply<Vec<Source
     }
 }
 
+/// A janela em que a pessoa está (a que estava na frente no toque do atalho), pronta para o
+/// `media.start`. `null` quando não é algo do seletor: o próprio Nimbo, a área de trabalho, a
+/// barra de tarefas. Aí a página abre a escolha, em vez de transmitir a tela inteira sem perguntar.
+#[tauri::command]
+pub async fn media_front(_caller: FromApp, app: AppHandle) -> Reply<Option<SourceOut>> {
+    let Some((window, pid)) = crate::shortcuts::front_window(&app) else {
+        return Reply::ok(None);
+    };
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        let sources = picker_sources(&[]);
+        front_of(&sources, window, pid).map(describe)
+    })
+    .await;
+    Reply::ok(found.ok().flatten())
+}
+
+/// O item do seletor para a janela da frente. Se a da frente é uma janela auxiliar (um diálogo, um
+/// menu), vale a primeira janela listada do mesmo programa: é a ele que a pessoa está dando atenção.
+fn front_of(sources: &[PickerSource], window: isize, pid: u32) -> Option<&PickerSource> {
+    let windows = || sources.iter().filter(|s| s.kind == SourceKind::Window);
+    windows()
+        .find(|s| s.hwnd == window)
+        .or_else(|| windows().find(|s| pid != 0 && s.pid == pid))
+}
+
 fn find(app: &AppHandle, id: &str) -> Option<PickerSource> {
     app.state::<Sources>()
         .last
@@ -217,6 +242,29 @@ mod tests {
         assert_eq!(json["kind"], "screen");
         assert_eq!(json["source"], serde_json::json!({ "monitor": 2 }));
         assert!(json.get("pid").is_none());
+    }
+
+    #[test]
+    fn the_front_window_is_the_one_listed_or_another_of_the_same_program() {
+        let mut game = source(SourceKind::Window);
+        game.hwnd = 10;
+        game.pid = 100;
+        let mut chat = source(SourceKind::Window);
+        chat.hwnd = 20;
+        chat.pid = 200;
+        let mut screen = source(SourceKind::Screen);
+        screen.hwnd = 0;
+        screen.pid = 0;
+        let listed = [screen, game, chat];
+        let hwnd_of = |window, pid| front_of(&listed, window, pid).map(|s| s.hwnd);
+        assert_eq!(hwnd_of(20, 200), Some(20));
+        // Um diálogo do jogo na frente (não está na lista): vale a janela do jogo.
+        assert_eq!(hwnd_of(11, 100), Some(10));
+        // O próprio Nimbo, a área de trabalho ou janela sem processo conhecido: nada.
+        assert_eq!(hwnd_of(30, 300), None);
+        assert_eq!(hwnd_of(30, 0), None);
+        // Tela nunca é "a janela da frente", mesmo que os números coincidam.
+        assert_eq!(hwnd_of(0, 0), None);
     }
 
     #[test]

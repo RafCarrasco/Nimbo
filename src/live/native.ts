@@ -12,6 +12,7 @@ import { CaptureCancelled } from '../lib/errors';
 import { newer } from '../lib/changelog';
 import type { Broadcasts } from './room';
 import type { AudioMode, StreamKind } from './capture';
+import type { NativeSource } from '../desktop';
 import { V6_AFTER_MS, v4First } from './iceFamily';
 import { healthLine } from './health';
 
@@ -36,6 +37,12 @@ export function nativeOutdated(app: string | undefined) {
 
 // Só existe no app em Rust; no navegador e no app antigo fica indefinido.
 export const nativeMedia = desktop?.media;
+
+/** A janela em que a pessoa está agora, para o atalho global transmitir sem abrir a escolha. */
+export async function frontSource(): Promise<NativeSource | null> {
+  const result = await nativeMedia?.front?.().catch(() => null);
+  return result?.ok ? result.value : null;
+}
 
 // Prévia local de cada live nativa: é uma conexão de espectador com o próprio motor.
 const previews = new WeakMap<MediaStream, { pc: RTCPeerConnection; id: number; sound: boolean; game: string }>();
@@ -69,14 +76,20 @@ function gathered(pc: RTCPeerConnection, maxMs: number) {
 
 // Começa a captura no motor e devolve a prévia. O MediaStream devolvido representa a live: é o que
 // o resto do app recebe no lugar do stream do getDisplayMedia.
-export async function captureScreenNative(quality: NativeQuality, audio: AudioMode = 'none'): Promise<MediaStream> {
+// `preset`: a fonte já está decidida (o atalho global transmite a janela da frente) e o seletor não abre.
+export async function captureScreenNative(
+  quality: NativeQuality,
+  audio: AudioMode = 'none',
+  preset?: NativeSource,
+): Promise<MediaStream> {
   const media = nativeMedia;
   if (!media) throw new Error('Disponível só no app.');
   // A pessoa escolhe a tela ou janela na própria página. App mais antigo, sem a lista: tela principal.
   // Fica antes de tudo: desistir aqui não pode mexer numa live que já está no ar (troca de fonte).
   let source: Parameters<typeof media.start>[0] = null;
-  let chosen: Awaited<ReturnType<typeof pickNativeSource>> = null;
-  if (media.sources) {
+  let chosen: NativeSource | null = preset ?? null;
+  if (chosen) source = chosen.source;
+  else if (media.sources) {
     chosen = await pickNativeSource(media);
     if (!chosen) throw new CaptureCancelled();
     source = chosen.source;

@@ -61,7 +61,7 @@ function Switch({
 // apertada vira o atalho (Esc ou clicar fora desiste). Vale na hora e fica guardado neste aparelho.
 function Shortcuts() {
   const toast = useToast();
-  const { bindings, problems } = useSyncExternalStore(shortcutsStore.subscribe, shortcutsStore.get);
+  const { bindings, problems, shared } = useSyncExternalStore(shortcutsStore.subscribe, shortcutsStore.get);
   const [recording, setRecording] = useState<ShortcutAction | null>(null);
   // Ctrl, Alt e Shift já apertados, e o motivo de a última combinação não servir.
   const [held, setHeld] = useState('');
@@ -139,6 +139,9 @@ function Shortcuts() {
                     {problem}
                   </small>
                 )}
+                {!on && !problem && shared[action] && (
+                  <small className="muted">Outro programa também usa essa tecla: ela vale nos dois.</small>
+                )}
               </span>
               <button
                 className={'shortcut-key' + (on ? ' recording' : '') + (!on && problem ? ' bad' : '')}
@@ -163,7 +166,8 @@ function Shortcuts() {
       })}
       <small className="muted">
         A combinação escolhida deixa de chegar aos outros programas enquanto o Nimbo estiver aberto: escolha uma
-        que você não use no jogo. Os atalhos ficam guardados neste aparelho.
+        que você não use no jogo. Quando o Windows não deixa o Nimbo ficar com ela (o F12, ou uma que outro
+        programa já pegou), ela vale nos dois. Os atalhos ficam guardados neste aparelho.
       </small>
     </>
   );

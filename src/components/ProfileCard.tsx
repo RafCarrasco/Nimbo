@@ -11,7 +11,7 @@ const CHOICES: Array<{ id: Status; hint?: string }> = [
   { id: 'online' },
   { id: 'idle' },
   { id: 'dnd', hint: 'Sem os sons do Nimbo.' },
-  { id: 'invisible', hint: 'Você aparece offline para todos.' },
+  { id: 'invisible', hint: 'Você aparece offline para todos. Num canal, só quem vê o canal vê você nele.' },
 ];
 
 // Topo de um cartão de perfil (o da própria conta e o das outras pessoas): faixa com a cor que a pessoa
@@ -323,7 +323,7 @@ export function PersonCard({
     (box.current?.querySelector<HTMLButtonElement>('button') || box.current)?.focus({ preventScroll: true });
   }, [person.id]);
 
-  const where = person.channel ? (
+  const where = person.online && person.channel ? (
     <span className={person.live ? 'person-live' : undefined}>
       {person.live && <Radio size={11} aria-hidden />}
       {person.live ? 'ao vivo em ' : 'em '}
