@@ -49,11 +49,13 @@ type DesktopBridge = {
   // App em Rust 0.6.0+: atalhos que valem com o Nimbo atrás de outro programa (lib/shortcuts.ts).
   shortcuts?: {
     // Troca todos os atalhos de uma vez: ação → "Ctrl+Shift+F9" (teclas pelo `KeyboardEvent.code`).
-    // Devolve, por ação, null (registrado) ou o motivo de não ter dado. `onPressed` recebe cada toque.
+    // Devolve, por ação, null (valendo) ou o motivo de não ter dado. `onPressed` recebe cada toque.
+    // `shared` (app 0.6.1+): ações cujo atalho o app só escuta, porque o Windows não deixa registrar
+    // (o F12, ou uma combinação que outro programa já pegou); a tecla vale nos dois programas.
     set(
       bindings: Record<string, string>,
       onPressed: (action: string) => void,
-    ): Promise<Result<Record<string, string | null>>>;
+    ): Promise<Result<Record<string, string | null>> & { shared?: string[] }>;
     // Traz a janela do Nimbo para a frente.
     show(): Promise<Result<null>>;
   };
@@ -96,6 +98,9 @@ type DesktopBridge = {
     // Imagens em data URL, pedidas uma a uma. Miniatura nula = não deu para capturar (minimizada etc.).
     thumbnail?(id: string): Promise<Result<string | null>>;
     icon?(id: string): Promise<Result<string | null>>;
+    // App 0.6.1+: a janela em que a pessoa está (a da frente no toque de um atalho global). Null
+    // quando é o próprio Nimbo ou a área de trabalho.
+    front?(): Promise<Result<NativeSource | null>>;
   };
 };
 export type NativeMedia = NonNullable<DesktopBridge['media']>;

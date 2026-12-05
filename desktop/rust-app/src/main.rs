@@ -15,6 +15,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod listen;
 mod login;
 mod media;
 mod network;
@@ -96,6 +97,7 @@ fn main() -> ExitCode {
             sources::media_sources,
             sources::media_thumbnail,
             sources::media_icon,
+            sources::media_front,
             update::watch_update,
             update::install_update,
             update::check_update,
@@ -141,6 +143,7 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
             .permission("allow-media-sources")
             .permission("allow-media-thumbnail")
             .permission("allow-media-icon")
+            .permission("allow-media-front")
             .permission("allow-watch-update")
             .permission("allow-install-update")
             .permission("allow-check-update")

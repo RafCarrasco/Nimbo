@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { gameWatchOf } from '../desktop';
+import { gameWatchOf, type NativeSource } from '../desktop';
 import { db, useEmulators } from '../firebase';
 import { LiveRoom, testTurn, type LiveSnapshot, type RoomOrder } from '../live/room';
 import { isNativeLive, stopNative } from '../live/native';
@@ -88,7 +88,8 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
   );
 
   // replace = trocar a tela/janela de uma live que já está no ar, sem encerrá-la.
-  const start = useCallback(async (kind: StreamKind, settings: CaptureSettings, replace = false) => {
+  // source = no app, a tela ou janela já decidida (atalho global): o seletor não abre.
+  const start = useCallback(async (kind: StreamKind, settings: CaptureSettings, replace = false, source?: NativeSource) => {
     const room = current.current;
     if (!room) return;
     setBusy('starting');
@@ -102,7 +103,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
             )
           : kind === 'camera'
             ? await captureCamera(settings)
-            : await captureScreen(settings);
+            : await captureScreen(settings, source);
       if (current.current !== room) {
         // Saiu do canal enquanto a captura abria: no app em Rust é preciso parar o motor também.
         if (isNativeLive(stream)) stopNative(stream);

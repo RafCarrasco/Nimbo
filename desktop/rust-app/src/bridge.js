@@ -57,14 +57,17 @@
     onGameEnded: neverFires,
     onAudio: neverFires,
     // Atalhos que valem com o Nimbo atrás de outro programa. `set` troca todos de uma vez e
-    // devolve, por ação, null (registrado) ou o motivo; `show` traz a janela para a frente.
+    // devolve, por ação, null (valendo) ou o motivo; `show` traz a janela para a frente.
     shortcuts: Object.freeze({
       set: (bindings, onPressed) => {
         shortcuts.channel ||= '__CHANNEL__:' + window.__TAURI_INTERNALS__.transformCallback(onShortcut);
         return invoke('shortcuts_set', { bindings, events: shortcuts.channel }).then((reply) => {
           // Pedido recusado: os atalhos de antes continuam valendo, com quem já os recebia.
-          if (reply && reply.ok) shortcuts.pressed = onPressed;
-          return reply;
+          if (!reply || !reply.ok) return reply;
+          shortcuts.pressed = onPressed;
+          // Para a página, `value` continua sendo ação → motivo (como no app 0.6.0); ao lado vai
+          // `shared`: as ações cujo atalho o app só escuta, porque outro programa também o usa.
+          return { ok: true, value: reply.value.problems, shared: reply.value.shared };
         });
       },
       show: () => invoke('focus_window'),
@@ -83,6 +86,8 @@
       sources: () => invoke('media_sources'),
       thumbnail: (id) => invoke('media_thumbnail', { id }),
       icon: (id) => invoke('media_icon', { id }),
+      // A janela em que a pessoa está (a da frente no toque do atalho), no formato de `sources`.
+      front: () => invoke('media_front'),
     }),
   };
 

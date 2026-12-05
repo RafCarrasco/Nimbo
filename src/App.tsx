@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { desktop } from './desktop';
+import { desktop, type NativeSource } from './desktop';
 import {
   activeCustom,
   banMember,
@@ -37,6 +37,7 @@ import { useAutoIdle } from './hooks/useAutoIdle';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
 import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './live/capture';
+import { frontSource } from './live/native';
 import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
@@ -312,9 +313,9 @@ function Community({ uid, email }: { uid: string; email: string }) {
         id,
         name: data.profiles[id]?.displayName || 'Participante',
         photo: data.avatars[id],
-        // Quem está num canal está online, mesmo que a marca de presença ainda não tenha chegado
-        // (e mesmo invisível: quem enxerga o canal vê a pessoa nele).
-        online: (self && !hidden) || Boolean(data.presenceOf[id]?.online) || Boolean(where[id]),
+        // Online é quem está com o Nimbo aberto e não está invisível. Estar num canal não conta:
+        // quem está invisível aparece no canal, para quem vê o canal, e continua offline aqui.
+        online: self ? !hidden : Boolean(data.presenceOf[id]?.online),
         // A marca de ausente / não perturbe só vale com o Nimbo aberto (ela continua gravada depois).
         status: self
           ? status === 'idle' || status === 'dnd'
@@ -425,7 +426,8 @@ function Community({ uid, email }: { uid: string; email: string }) {
     return () => clearTimeout(timer);
   }, [roomAllowed, live, toast]);
 
-  const toggleBroadcast = async (kind: StreamKind) => {
+  // `front`: no app, a janela que o atalho global mandou transmitir (sem abrir a escolha).
+  const toggleBroadcast = async (kind: StreamKind, front?: NativeSource) => {
     try {
       if (snapshot.local[kind]) {
         await live.stop(kind);
@@ -444,13 +446,16 @@ function Community({ uid, email }: { uid: string; email: string }) {
         writeFlag(BROWSER_GAME_TIP);
         if (!ok) return;
       }
-      await live.start(kind, capture);
+      await live.start(kind, capture, false, front);
       const key = liveKey(uid, kind);
       setVisible((ids) => (ids.includes(key) ? ids : [...ids, key]));
-      toast.success(kind === 'camera' ? 'Webcam ao vivo' : 'Transmissão iniciada');
+      toast.success(kind === 'camera' ? 'Webcam ao vivo' : front ? `Transmitindo ${front.title.slice(0, 60)}` : 'Transmissão iniciada');
     } catch (e) {
       // Fechar o seletor do app sem escolher não é erro.
-      if (!(e instanceof CaptureCancelled)) toast.error(e);
+      if (e instanceof CaptureCancelled) return;
+      toast.error(e);
+      // A live pelo atalho não começou e a pessoa está em outro programa: o Nimbo vem mostrar o motivo.
+      if (front) void desktop?.shortcuts?.show();
     }
   };
 
@@ -464,9 +469,9 @@ function Community({ uid, email }: { uid: string; email: string }) {
     }
   };
 
-  // Um atalho global foi apertado, talvez com o Nimbo atrás de um jogo. O que precisa de escolha na tela
-  // (o que transmitir) ou de explicação traz a janela para a frente; o resto acontece sem tirar a
-  // pessoa do jogo.
+  // Um atalho global foi apertado, talvez com o Nimbo atrás de um jogo. Nada tira a pessoa do jogo: a
+  // live começa pela janela em que ela está. O Nimbo só vem para a frente quando precisa de uma escolha
+  // (não há janela para transmitir: o próprio Nimbo ou a área de trabalho na frente) ou de explicação.
   const shortcutBusy = useRef(false);
   shortcut.current = (action) => {
     const show = () => void desktop?.shortcuts?.show();
@@ -477,12 +482,15 @@ function Community({ uid, email }: { uid: string; email: string }) {
       return;
     }
     if (action === 'leave') return void live.leave();
-    // Começar a transmitir a tela pede uma escolha na janela (o que mostrar).
-    if (action === 'screen' && !snapshot.local.screen) show();
-    // Apertado de novo enquanto o seletor está aberto ou a câmera liga: uma vez só.
+    // Apertado de novo enquanto a live começa, o seletor está aberto ou a câmera liga: uma vez só.
     if (shortcutBusy.current) return;
     shortcutBusy.current = true;
-    void toggleBroadcast(action).finally(() => (shortcutBusy.current = false));
+    const starting = action === 'screen' && !snapshot.local.screen;
+    void (async () => {
+      const front = starting ? await frontSource() : null;
+      if (starting && !front) show();
+      await toggleBroadcast(action, front ?? undefined);
+    })().finally(() => (shortcutBusy.current = false));
   };
 
   const createChannelIn = async (categoryId: string) => {

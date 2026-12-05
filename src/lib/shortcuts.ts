@@ -3,10 +3,19 @@
 // ficam as ações, a escolha da pessoa (guardada neste aparelho) e a leitura das teclas. No navegador
 // não existem: uma página não enxerga o teclado fora dela.
 import { desktop } from '../desktop';
+import { newer } from './changelog';
 
+// O app 0.6.1 em diante sabe dizer em que janela a pessoa está: a live pelo atalho começa por ela.
+const startsInFront = Boolean(desktop?.media?.front);
 // [ação, nome, o que faz]. O nome da ação vai para o app: só letras minúsculas.
 export const SHORTCUTS = [
-  ['screen', 'Transmitir a tela', 'Começa ou encerra a sua transmissão. Para começar, o Nimbo vem para a frente para você escolher o que mostrar.'],
+  [
+    'screen',
+    'Transmitir a tela',
+    startsInFront
+      ? 'Começa ou encerra a sua transmissão. Começa pela janela em que você está, sem sair dela; com o próprio Nimbo na frente, abre a escolha do que mostrar.'
+      : 'Começa ou encerra a sua transmissão. Para começar, o Nimbo vem para a frente para você escolher o que mostrar.',
+  ],
   ['camera', 'Webcam', 'Liga ou desliga a sua webcam no canal.'],
   ['leave', 'Sair do canal', 'Desconecta você do canal em que está.'],
   ['show', 'Mostrar o Nimbo', 'Traz a janela do Nimbo para a frente.'],
@@ -54,8 +63,12 @@ const COMMON = new Set([
   ...'ACFNOPRSTVWXYZ'.split('').map((letter) => 'Ctrl+Key' + letter),
   ...['Ctrl+Shift+KeyZ', 'Ctrl+Shift+KeyT', 'Ctrl+Shift+KeyN', 'Alt+F4', 'Alt+Space', 'Ctrl+Alt+Delete'],
   ...['Alt+ArrowLeft', 'Alt+ArrowRight', 'Ctrl+Home', 'Ctrl+End', 'Ctrl+Delete', 'Ctrl+Insert', 'Shift+Insert'],
-  ...['Ctrl+ArrowLeft', 'Ctrl+ArrowRight', 'Ctrl+ArrowUp', 'Ctrl+ArrowDown', 'F1', 'F5', 'F11'],
+  ...['Ctrl+ArrowLeft', 'Ctrl+ArrowRight', 'Ctrl+ArrowUp', 'Ctrl+ArrowDown'],
 ]);
+// Ajuda, atualizar e tela cheia: do app 0.6.1 em diante podem ser atalho, porque ele só escuta essas
+// teclas e elas continuam valendo no programa da frente. No app 0.6.0 o Nimbo ficaria com elas só para si.
+const SHARED_KEYS = new Set(['F1', 'F5', 'F11']);
+const sharesKeys = Boolean(desktop?.appVersion && !newer('0.6.1', desktop.appVersion));
 
 /** "" quando a combinação serve de atalho; senão, o motivo. O app confere de novo ao registrar. */
 function problemWith(accelerator: string) {
@@ -65,6 +78,8 @@ function problemWith(accelerator: string) {
   if (!keyName(code) || order.some((at, i) => at < 0 || (i > 0 && at <= order[i - 1]))) return 'Atalho inválido.';
   if (!isFunctionKey(code) && !parts.includes('Ctrl') && !parts.includes('Alt')) return NEEDS_MODIFIER;
   if (COMMON.has(accelerator)) return 'Essa combinação já tem uso em quase todo programa (copiar, colar, fechar…). Escolha outra.';
+  if (SHARED_KEYS.has(accelerator) && !sharesKeys)
+    return 'Essa tecla já tem uso em quase todo programa. Feche o Nimbo e abra de novo para atualizar, ou escolha outra.';
   return '';
 }
 
@@ -107,10 +122,13 @@ function stored(): Bindings {
 
 export type ShortcutsState = {
   bindings: Bindings;
-  // Atalhos que o Windows não registrou (outro programa já usa a combinação), com o motivo.
+  // Atalhos que o app não conseguiu pôr para valer, com o motivo.
   problems: Partial<Record<ShortcutAction, string>>;
+  // Atalhos que o app só escuta, porque o Windows não deixa registrar (o F12, ou uma combinação que
+  // outro programa já pegou): a tecla vale no Nimbo e continua valendo no outro programa.
+  shared: Partial<Record<ShortcutAction, true>>;
 };
-let state: ShortcutsState = { bindings: stored(), problems: {} };
+let state: ShortcutsState = { bindings: stored(), problems: {}, shared: {} };
 const listeners = new Set<() => void>();
 function change(next: Partial<ShortcutsState>) {
   state = { ...state, ...next };
@@ -147,7 +165,9 @@ function apply() {
       const problem = result?.ok ? result.value[action] : (result?.error ?? 'O app não respondeu.');
       if (problem) problems[action] = problem;
     }
-    change({ problems });
+    const shared: ShortcutsState['shared'] = {};
+    for (const action of (result?.ok && result.shared) || []) if (isAction(action)) shared[action] = true;
+    change({ problems, shared });
   });
 }
 

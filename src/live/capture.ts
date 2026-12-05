@@ -1,4 +1,4 @@
-import { desktop, desktopAudioTrack, watchGameFor } from '../desktop';
+import { desktop, desktopAudioTrack, watchGameFor, type NativeSource } from '../desktop';
 import { captureScreenNative, nativeMedia } from './native';
 import { defaultAudio, migrateAudio } from './audioDefault';
 
@@ -70,7 +70,8 @@ type DisplayOptions = DisplayMediaStreamOptions & {
   monitorTypeSurfaces?: 'include' | 'exclude';
 };
 
-export async function captureScreen(settings: CaptureSettings): Promise<MediaStream> {
+// `source`: fonte já decidida no app (a janela da frente, pelo atalho global); sem ela, a pessoa escolhe.
+export async function captureScreen(settings: CaptureSettings, source?: NativeSource): Promise<MediaStream> {
   const wantsAudio = settings.audio !== 'none';
   // App em Rust: o motor nativo captura e envia; aqui só chega a prévia.
   if (nativeMedia)
@@ -81,6 +82,7 @@ export async function captureScreen(settings: CaptureSettings): Promise<MediaStr
         maxHeight: settings.quality,
       },
       settings.audio,
+      source,
     );
   if (desktop) return captureScreenDesktop(settings, wantsAudio);
   const options: DisplayOptions = {

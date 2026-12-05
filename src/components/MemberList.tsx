@@ -17,6 +17,8 @@ export type Person = {
   // Última vez online (0 = nunca visto), para quem está offline.
   seen: number;
   // Canal em que a pessoa está agora (só canais que quem olha enxerga) e se ela está ao vivo nele.
+  // A barra e o cartão só mostram o canal de quem está online: quem está invisível aparece no canal
+  // (para quem vê o canal) e continua offline aqui.
   channel?: string;
   channelId?: string;
   live?: boolean;
@@ -104,7 +106,7 @@ export function MemberList({
                 </span>
               )}
             </strong>
-            {person.channel ? (
+            {person.online && person.channel ? (
               <small className={person.live ? 'person-live' : 'muted'}>
                 {person.live && <Radio size={11} aria-hidden />}
                 {person.live ? 'ao vivo em ' : 'em '}
