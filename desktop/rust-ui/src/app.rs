@@ -8,7 +8,7 @@
 //! grupo tem o painel dele (`group_panel.rs`) e quem recebeu um convite pede a entrada por ele. O
 //! que ainda falta está em `docs/rust-app.md`, seção "App full Rust".
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -48,6 +48,7 @@ use crate::prefs::{self, Prefs};
 use crate::script::Script;
 use crate::session_store;
 use crate::settings::{self, Settings};
+use crate::shortcuts::{Hotkeys, Shortcut};
 use crate::sidebar::{Action, Connection, Drag, Hover, Sidebar};
 use crate::stage::{Stage, notice_bar};
 use crate::theme;
@@ -116,6 +117,8 @@ pub struct Args {
     pub no_auto_open: bool,
     /// Roteiro de cliques e teclas (`script.rs`), para testar as telas sem mão humana.
     pub clicks: Option<String>,
+    /// Toques de atalho global para testar ("ms:ação;..."), sem tocar no teclado de verdade.
+    pub press: Option<String>,
     /// A tela cheia fica só dentro da janela (os testes não podem cobrir o monitor de quem usa).
     pub windowed_fullscreen: bool,
     /// Convite de um grupo (o link ou só o código), como abrir `?convite=` no site.
@@ -494,6 +497,10 @@ pub struct Nimbo {
     naming: Option<Instant>,
     /// As boas-vindas, que aparecem uma vez, depois de a pessoa escolher o primeiro nome.
     greeting: Greeting,
+    /// Atalhos globais registrados no Windows, e os toques de teste que ainda vão acontecer
+    /// (`--press`).
+    hotkeys: Hotkeys,
+    presses: VecDeque<(Duration, Shortcut)>,
     /// Última vez que alguém mexeu na janela (o relógio do ausente automático nos testes).
     last_input: Arc<Mutex<Instant>>,
 }
@@ -543,6 +550,19 @@ impl Nimbo {
         };
         let videos = Videos::new(cc.wgpu_render_state.as_ref(), args.cpu_video);
         let prefs = prefs::load(project.emulator);
+        let presses = args
+            .press
+            .as_deref()
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|step| {
+                let (at, action) = step.trim().split_once(':')?;
+                Some((
+                    Duration::from_millis(at.trim().parse().ok()?),
+                    Shortcut::from_key(action.trim())?,
+                ))
+            })
+            .collect();
         // O tamanho da interface é o das configurações: o atalho de zoom do teclado fica desligado
         // para não haver dois lugares mandando nele.
         cc.egui_ctx
@@ -602,6 +622,8 @@ impl Nimbo {
             first_name_focused: false,
             naming: None,
             greeting: Greeting::No,
+            hotkeys: Hotkeys::start(cc.egui_ctx.clone()),
+            presses,
             prefs,
             last_input: Arc::new(Mutex::new(Instant::now())),
         };
@@ -1238,7 +1260,7 @@ impl Nimbo {
                         .as_ref()
                         .is_some_and(|account| account.room.is_some());
                     if in_room && self.picker.is_none() {
-                        self.picker = Some(Picker::open(ctx));
+                        self.picker = Some(Picker::open(ctx, self.prefs.audio));
                     }
                 }
                 Action::StopBroadcast => {
@@ -1257,6 +1279,90 @@ impl Nimbo {
                     }
                 }
             }
+        }
+    }
+
+    /// Atalhos globais: valem enquanto há conta dentro e ficam em pausa enquanto a pessoa grava um
+    /// (sem a pausa, o atalho antigo dispararia a ação em vez de ser lido). Devolve o que os atalhos
+    /// apertados pedem.
+    fn sync_hotkeys(&mut self, ctx: &egui::Context) -> Vec<Action> {
+        let inside = self
+            .account
+            .as_ref()
+            .is_some_and(|account| account.approved == Some(true));
+        let recording = self
+            .user_settings
+            .as_ref()
+            .is_some_and(UserSettings::recording);
+        if inside && !recording {
+            self.hotkeys.set(&self.prefs.shortcuts);
+        } else {
+            self.hotkeys.set(&BTreeMap::new());
+        }
+        // Toques de teste: entram pela mesma thread que recebe os do Windows.
+        while let Some((at, action)) = self.presses.front().copied() {
+            if self.started.elapsed() < at {
+                ctx.request_repaint_after(at - self.started.elapsed());
+                break;
+            }
+            self.presses.pop_front();
+            self.hotkeys.press_for_test(action);
+        }
+        let mut actions = Vec::new();
+        while let Some(action) = self.hotkeys.pressed() {
+            self.shortcut(ctx, action, &mut actions);
+        }
+        actions
+    }
+
+    /// Um atalho global foi apertado, talvez com o Nimbo atrás de um jogo. O que precisa de escolha
+    /// na tela (o que transmitir) ou de explicação traz a janela para a frente; o resto acontece sem
+    /// tirar a pessoa do jogo.
+    fn shortcut(&mut self, ctx: &egui::Context, action: Shortcut, actions: &mut Vec<Action>) {
+        let account = self.account.as_ref();
+        let in_room = account.is_some_and(|account| account.room.is_some());
+        let broadcasting = account
+            .and_then(|account| account.lives.as_ref())
+            .is_some_and(|lives| lives.broadcasting.is_some());
+        let mut forward = false;
+        let done = match action {
+            Shortcut::Show => {
+                forward = true;
+                "janela"
+            }
+            _ if !in_room => {
+                forward = true;
+                self.toasts.show_text(
+                    "Entre em um canal para usar este atalho.".to_owned(),
+                    Tone::Info,
+                );
+                "fora de um canal"
+            }
+            Shortcut::Leave => {
+                actions.push(Action::Leave);
+                "saiu do canal"
+            }
+            Shortcut::Screen if broadcasting => {
+                actions.push(Action::StopBroadcast);
+                "encerrou a transmissão"
+            }
+            // Começar a transmitir pede uma escolha na janela (o que mostrar). Apertado de novo com
+            // o seletor aberto, não abre outro.
+            Shortcut::Screen => {
+                forward = true;
+                actions.push(Action::PickSource);
+                "abriu o seletor"
+            }
+        };
+        if self.args.press.is_some() {
+            // Nos testes a janela não vem para a frente: tiraria o foco de quem usa o computador.
+            println!(
+                "{}",
+                json!({ "atalho": action.key(), "fez": done, "janela_para_a_frente": forward })
+            );
+        } else if forward {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 
@@ -2173,6 +2279,7 @@ impl Nimbo {
                 .and_then(|account| account.lives.as_ref())
                 .is_some_and(|lives| lives.broadcasting.is_some());
             let before = self.prefs.clone();
+            let problems = self.hotkeys.problems();
             let event = self.user_settings.as_mut().and_then(|window| {
                 window.show(
                     ctx,
@@ -2180,8 +2287,11 @@ impl Nimbo {
                     &mut self.images,
                     custom.as_ref(),
                     APP_LABEL,
-                    &mut self.prefs,
-                    live,
+                    user_settings::Device {
+                        prefs: &mut self.prefs,
+                        live,
+                        problems: &problems,
+                    },
                 )
             });
             // As escolhas do aparelho valem na hora e ficam guardadas.
@@ -2207,6 +2317,9 @@ impl Nimbo {
                 Some(user_settings::Event::SignOut) => {
                     self.user_settings = None;
                     actions.push(Action::SignOut);
+                }
+                Some(user_settings::Event::Notice(text)) => {
+                    self.toasts.show_text(text, Tone::Info);
                 }
                 _ => {}
             }
@@ -2593,11 +2706,27 @@ impl eframe::App for Nimbo {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.drain(&ctx);
+    /// O que anda mesmo com a janela minimizada ou escondida (aí o eframe não desenha nada e só
+    /// chama isto): as respostas das threads, a marca de online e os atalhos globais, que servem
+    /// justamente para quando o Nimbo não está na frente.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain(ctx);
         // A marca de online segue a aprovação e o status que a conta escolheu.
         self.sync_presence();
+        let actions = self.sync_hotkeys(ctx);
+        self.act(ctx, actions);
+        if let Some(seconds) = self.args.exit_after {
+            if self.started.elapsed() >= Duration::from_secs(seconds) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // Sem nada na tela mudando, não haveria um quadro para ver que a hora chegou.
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
         let mut ready = false;
         match &self.account {
@@ -2803,14 +2932,6 @@ impl eframe::App for Nimbo {
         // Com roteiro de cliques, a foto espera o roteiro acabar.
         let ready = ready && self.script.as_ref().is_none_or(Script::done);
         self.screenshot(ui, ready);
-        if let Some(seconds) = self.args.exit_after {
-            if self.started.elapsed() >= Duration::from_secs(seconds) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                // Sem nada na tela mudando, não haveria um quadro para ver que a hora chegou.
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
-        }
         // O roteiro anda de quadro em quadro: pedir daqui, de dentro do quadro, não se perde.
         if self.script.as_ref().is_some_and(|script| !script.done()) {
             ctx.request_repaint_after(Duration::from_millis(30));

@@ -10,6 +10,7 @@ use nimbo_media::engine::{AudioSource, Quality, Source};
 use sources::{PickerSource, SourceKind, list_monitors, picker_sources, window_info};
 
 use crate::live::Capture;
+use crate::prefs::StreamAudio;
 use crate::theme;
 use crate::widgets::icon;
 
@@ -33,6 +34,8 @@ pub enum Choice {
 pub struct Picker {
     items: Option<Vec<Item>>,
     loading: Receiver<Vec<Item>>,
+    /// O som escolhido em Configurações > Transmissão, para a frase do alto.
+    audio: StreamAudio,
 }
 
 fn primary_monitor() -> usize {
@@ -78,7 +81,7 @@ fn default_audio(source: &PickerSource) -> AudioSource {
 
 impl Picker {
     /// Abre o seletor; a lista é levantada fora da thread que desenha.
-    pub fn open(ctx: &egui::Context) -> Self {
+    pub fn open(ctx: &egui::Context, audio: StreamAudio) -> Self {
         let (tx, loading) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -115,6 +118,7 @@ impl Picker {
         Self {
             items: None,
             loading,
+            audio,
         }
     }
 
@@ -133,7 +137,11 @@ impl Picker {
             ui.label(egui::RichText::new("O que você quer compartilhar?").font(theme::bold(17.0)));
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new("A live leva junto só o som do programa escolhido; na tela inteira, o som do computador (menos o do Nimbo).")
+                egui::RichText::new(match self.audio {
+                    StreamAudio::Program => "A live leva junto só o som do programa escolhido; na tela inteira, o som do computador (menos o do Nimbo).",
+                    StreamAudio::Computer => "A live leva junto o som do computador, menos o do Nimbo e o das chamadas de voz (escolhido em Configurações > Transmissão).",
+                    StreamAudio::Silent => "A live vai sem som (escolhido em Configurações > Transmissão).",
+                })
                     .font(theme::regular(12.0))
                     .color(theme::MUTED),
             );

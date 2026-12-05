@@ -2,9 +2,10 @@
 //! para o banco (é o que os outros veem), com barra de "alterações não salvas"; o resto fica guardado
 //! neste aparelho e vale na hora.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
-use egui::{Align2, Color32, CursorIcon, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, Key, Rect, Sense, Ui, pos2, vec2};
 use lucide_icons::Icon;
 use nimbo_core::community::{CustomStatus, Snapshot};
 use nimbo_core::presence::IDLE_MINUTES;
@@ -14,8 +15,11 @@ use crate::card;
 use crate::images::Images;
 use crate::ops::Op;
 use crate::prefs::{Prefs, StreamAudio, ZOOMS};
+use crate::shortcuts::{self, Shortcut};
 use crate::theme;
-use crate::widgets::{Kind, button_at, button_width, icon, photo, switch, text_field};
+use crate::widgets::{
+    Kind, button_at, button_width, icon, icon_button_at, photo, switch, text_field,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -23,13 +27,15 @@ pub enum Tab {
     Appearance,
     Notices,
     Stream,
+    Shortcuts,
 }
 
-const TABS: [(Tab, &str, Icon); 4] = [
+const TABS: [(Tab, &str, Icon); 5] = [
     (Tab::Profile, "Meu perfil", Icon::User),
     (Tab::Appearance, "Aparência", Icon::Palette),
     (Tab::Notices, "Avisos e status", Icon::Bell),
     (Tab::Stream, "Transmissão", Icon::MonitorPlay),
+    (Tab::Shortcuts, "Atalhos", Icon::Keyboard),
 ];
 
 /// Largura do que se lê e se escolhe em cada aba.
@@ -54,6 +60,18 @@ pub enum Event {
     /// Abrir a caixa do status personalizado.
     Custom,
     SignOut,
+    /// Um aviso para mostrar (uma ação ficou sem atalho).
+    Notice(String),
+}
+
+/// O que é deste aparelho.
+pub struct Device<'a> {
+    /// As escolhas guardadas: mudam aqui mesmo, e quem chama guarda e aplica.
+    pub prefs: &'a mut Prefs,
+    /// Há uma transmissão no ar.
+    pub live: bool,
+    /// Atalhos que o Windows não registrou, com o motivo.
+    pub problems: &'a BTreeMap<Shortcut, &'static str>,
 }
 
 pub struct UserSettings {
@@ -64,6 +82,12 @@ pub struct UserSettings {
     saved: Option<Instant>,
     /// O seletor de "outra cor" está aberto.
     picking: bool,
+    /// Ação cujo atalho está sendo gravado: a próxima combinação apertada vira o atalho.
+    recording: Option<Shortcut>,
+    /// Por que a última combinação apertada não serviu.
+    refused: &'static str,
+    /// Um clique fora acabou de desistir da gravação: ele não fecha a janela.
+    gave_up: bool,
 }
 
 /// Título pequeno de um campo.
@@ -308,7 +332,16 @@ impl UserSettings {
             draft,
             saved: None,
             picking: false,
+            recording: None,
+            refused: "",
+            gave_up: false,
         }
+    }
+
+    /// A pessoa está gravando um atalho: os atalhos ficam em pausa (sem isso, o atalho antigo
+    /// dispararia a ação em vez de ser lido).
+    pub fn recording(&self) -> bool {
+        self.recording.is_some()
     }
 
     /// O perfil como a pessoa gravou (sem o apelido dado pelo proprietário).
@@ -337,9 +370,6 @@ impl UserSettings {
     }
 
     /// `custom`: o status personalizado em vigor. `version`: o que aparece no pé da navegação.
-    /// `prefs`: as escolhas deste aparelho, que mudam aqui mesmo (quem chama guarda e aplica).
-    /// `live`: há uma transmissão no ar.
-    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -347,8 +377,7 @@ impl UserSettings {
         images: &mut Images,
         custom: Option<&CustomStatus>,
         version: &str,
-        prefs: &mut Prefs,
-        live: bool,
+        mut device: Device<'_>,
     ) -> Option<Event> {
         // Sem alteração pendente, a janela acompanha o banco (acabou de salvar, ou mudou em outro
         // aparelho).
@@ -386,10 +415,14 @@ impl UserSettings {
                 );
                 self.nav(ui, nav, version, &mut event);
                 let body = Rect::from_min_max(pos2(nav.right(), rect.top()), rect.max);
-                self.body(ui, body, data, images, custom, prefs, live, &mut event);
+                self.body(ui, body, data, images, custom, &mut device, &mut event);
             });
-        if event.is_none() && modal.should_close() {
+        // O clique que desistiu de gravar um atalho não fecha a janela.
+        if event.is_none() && modal.should_close() && !self.gave_up {
             event = Some(self.close());
+        }
+        if ctx.input(|input| input.pointer.any_released() || !input.pointer.any_down()) {
+            self.gave_up = false;
         }
         event
     }
@@ -429,6 +462,7 @@ impl UserSettings {
             );
             if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 self.tab = tab;
+                self.recording = None;
             }
             y += 38.0;
         }
@@ -475,8 +509,7 @@ impl UserSettings {
         data: &Snapshot,
         images: &mut Images,
         custom: Option<&CustomStatus>,
-        prefs: &mut Prefs,
-        live: bool,
+        device: &mut Device<'_>,
         event: &mut Option<Event>,
     ) {
         let painter = ui.painter().clone();
@@ -532,9 +565,10 @@ impl UserSettings {
             .auto_shrink([false, false])
             .show(&mut inner, |ui| match self.tab {
                 Tab::Profile => self.profile(ui, data, images, custom, event),
-                Tab::Appearance => appearance(ui, prefs),
-                Tab::Notices => notices(ui, prefs),
-                Tab::Stream => stream(ui, prefs, live),
+                Tab::Appearance => appearance(ui, device.prefs),
+                Tab::Notices => notices(ui, device.prefs),
+                Tab::Stream => stream(ui, device.prefs, device.live),
+                Tab::Shortcuts => self.shortcuts(ui, device, event),
             });
         if unsaved {
             let bar = Rect::from_min_max(
@@ -699,6 +733,218 @@ impl UserSettings {
         note(
             ui,
             "O perfil é o que as pessoas veem ao clicar em você na lista de pessoas.",
+        );
+        ui.add_space(8.0);
+    }
+
+    /// Atalhos globais: cada ação com a sua combinação. Clicar no botão começa a gravar; a próxima
+    /// combinação apertada vira o atalho (Esc ou clicar fora desiste). Vale na hora.
+    fn shortcuts(&mut self, ui: &mut Ui, device: &mut Device<'_>, event: &mut Option<Event>) {
+        const PAD: f32 = 14.0;
+        const KEY: egui::Vec2 = vec2(168.0, 34.0);
+        const CLEAR: f32 = 32.0;
+        let width = ui.available_width().min(COLUMN);
+        ui.set_max_width(width);
+        note(
+            ui,
+            "Valem com o Nimbo atrás de outro programa, até de um jogo em tela cheia. Clique no botão \
+             de uma ação e aperte a combinação: Ctrl ou Alt (com Shift, se quiser) e uma tecla, ou uma \
+             tecla de função sozinha.",
+        );
+        ui.add_space(12.0);
+        // Gravando: as teclas são do atalho, não da janela (Esc não fecha, Tab não muda o foco).
+        let mut modifiers = egui::Modifiers::NONE;
+        if let Some(action) = self.recording {
+            let (focused, pressed) = ui.input_mut(|input| {
+                let mut pressed = Vec::new();
+                input.events.retain(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: held,
+                        ..
+                    } => {
+                        pressed.push((*key, *held));
+                        false
+                    }
+                    egui::Event::Key { .. } => false,
+                    _ => true,
+                });
+                modifiers = input.modifiers;
+                (input.focused, pressed)
+            });
+            for (key, held) in pressed {
+                if key == Key::Escape {
+                    self.recording = None;
+                    break;
+                }
+                match shortcuts::read_key(key, held) {
+                    Ok(keys) => {
+                        if let Some(other) = device.prefs.set_shortcut(action, Some(keys)) {
+                            *event = Some(Event::Notice(format!(
+                                "{} ficou sem atalho: a combinação agora é de {}.",
+                                other.title(),
+                                action.title()
+                            )));
+                        }
+                        self.recording = None;
+                        break;
+                    }
+                    Err(reason) => self.refused = reason,
+                }
+            }
+            // A janela perdeu o foco: desiste.
+            if !focused {
+                self.recording = None;
+            }
+        }
+        // O botão da ação que está gravando, para saber se um clique foi fora dele.
+        let mut recording_button = None;
+        for action in Shortcut::ALL {
+            let on = self.recording == Some(action);
+            let keys = device.prefs.shortcuts.get(&action).cloned();
+            let problem = if on {
+                self.refused
+            } else {
+                device.problems.get(&action).copied().unwrap_or("")
+            };
+            let painter = ui.painter().clone();
+            let room = width - PAD * 2.0 - 14.0 - KEY.x - 6.0 - CLEAR;
+            let title = painter.layout_no_wrap(
+                action.title().to_owned(),
+                theme::semibold(13.5),
+                theme::TEXT,
+            );
+            let hint = painter.layout(
+                action.hint().to_owned(),
+                theme::regular(12.5),
+                theme::MUTED,
+                room,
+            );
+            let problem = (!problem.is_empty()).then(|| {
+                painter.layout(
+                    problem.to_owned(),
+                    theme::regular(12.5),
+                    theme::DANGER,
+                    room,
+                )
+            });
+            let text = title.size().y
+                + 3.0
+                + hint.size().y
+                + problem.as_ref().map_or(0.0, |line| 3.0 + line.size().y);
+            let (row, _) =
+                ui.allocate_exact_size(vec2(width, (PAD * 2.0 + text).max(62.0)), Sense::hover());
+            painter.rect_filled(row, 10.0, theme::SURFACE);
+            let top = row.center().y - text / 2.0;
+            let below = top + title.size().y + 3.0;
+            let after = below + hint.size().y + 3.0;
+            painter.galley(pos2(row.left() + PAD, top), title, theme::TEXT);
+            painter.galley(pos2(row.left() + PAD, below), hint, theme::MUTED);
+            let bad = problem.is_some();
+            if let Some(line) = problem {
+                painter.galley(pos2(row.left() + PAD, after), line, theme::DANGER);
+            }
+            let clear = Rect::from_min_size(
+                pos2(row.right() - PAD - CLEAR, row.center().y - CLEAR / 2.0),
+                vec2(CLEAR, CLEAR),
+            );
+            let button = Rect::from_min_size(
+                pos2(clear.left() - 6.0 - KEY.x, row.center().y - KEY.y / 2.0),
+                KEY,
+            );
+            let response = ui
+                .interact(
+                    button,
+                    ui.scope_id().with(("atalho", action.key())),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let (fill, border) = match (on, response.hovered(), bad) {
+                (true, ..) => (theme::PRIMARY.gamma_multiply(0.25), theme::PRIMARY),
+                (false, hovered, bad) => (
+                    if hovered {
+                        theme::SURFACE_3
+                    } else {
+                        theme::SURFACE_2
+                    },
+                    if bad { theme::DANGER } else { theme::BORDER },
+                ),
+            };
+            if on {
+                painter.rect_filled(
+                    button.expand(3.0),
+                    11.0,
+                    theme::PRIMARY.gamma_multiply(0.25),
+                );
+                recording_button = Some(button);
+            }
+            painter.rect_filled(button, 8.0, fill);
+            painter.rect_stroke(button, 8.0, (1.0, border), egui::StrokeKind::Inside);
+            let held = shortcuts::held(modifiers);
+            let label = match (on, &keys) {
+                (true, _) if !held.is_empty() => format!("{held} + …"),
+                (true, _) => "Aperte as teclas…".to_owned(),
+                (false, Some(keys)) => shortcuts::label(keys),
+                (false, None) => "Definir atalho".to_owned(),
+            };
+            let label = theme::line(
+                &painter,
+                &label,
+                theme::semibold(13.0),
+                theme::TEXT,
+                KEY.x - 16.0,
+            );
+            painter.galley(button.center() - label.size() / 2.0, label, theme::TEXT);
+            if response.clicked() {
+                self.refused = "";
+                self.recording = if on { None } else { Some(action) };
+            }
+            // "Tirar o atalho": só quando há um, e não durante a gravação.
+            if keys.is_some() && !on {
+                let response = ui.interact(
+                    clear,
+                    ui.scope_id().with(("tirar-atalho", action.key())),
+                    Sense::click(),
+                );
+                if icon_button_at(ui, clear, response, Icon::X, 15.0, "Tirar o atalho", false)
+                    .clicked()
+                {
+                    device.prefs.set_shortcut(action, None);
+                }
+            } else {
+                icon(
+                    &painter,
+                    clear.center(),
+                    Icon::X,
+                    15.0,
+                    theme::MUTED.gamma_multiply(0.4),
+                );
+            }
+            ui.add_space(8.0);
+        }
+        // Um clique fora do botão desiste da gravação (e não fecha a janela).
+        if let Some(button) = recording_button {
+            let outside = ui.input(|input| {
+                input.pointer.any_pressed()
+                    && input
+                        .pointer
+                        .interact_pos()
+                        .is_none_or(|at| !button.contains(at))
+            });
+            if outside {
+                self.recording = None;
+                self.gave_up = true;
+            }
+            // O "Ctrl + …" acompanha as teclas apertadas.
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(4.0);
+        note(
+            ui,
+            "A combinação escolhida deixa de chegar aos outros programas enquanto o Nimbo estiver \
+             aberto: escolha uma que você não use no jogo. Os atalhos ficam guardados neste aparelho.",
         );
         ui.add_space(8.0);
     }

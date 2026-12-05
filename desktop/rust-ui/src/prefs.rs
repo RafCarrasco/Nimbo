@@ -2,10 +2,13 @@
 //! ausente automático, a aparência e a transmissão. Um arquivo JSON ao lado da sessão guardada, um
 //! por ambiente.
 
+use std::collections::BTreeMap;
+
 use nimbo_media::engine::{AudioSource, Quality};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::session_store;
+use crate::shortcuts::{self, Shortcut};
 
 /// Tamanhos da interface, em % (`ZOOMS` em `src/lib/appearance.ts` do site).
 pub const ZOOMS: [u32; 6] = [80, 90, 100, 110, 125, 150];
@@ -50,6 +53,8 @@ pub struct Prefs {
     /// Quadros por segundo da live: 30 ou 60.
     pub fps: u32,
     pub audio: StreamAudio,
+    /// Atalhos globais: ação → "Ctrl+Shift+F9". Nenhuma ação vem com atalho.
+    pub shortcuts: BTreeMap<Shortcut, String>,
 }
 
 impl Default for Prefs {
@@ -61,6 +66,7 @@ impl Default for Prefs {
             height: 1080,
             fps: 60,
             audio: StreamAudio::Program,
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -87,10 +93,30 @@ impl Prefs {
                 .as_str()
                 .and_then(StreamAudio::parse)
                 .unwrap_or(base.audio),
+            // Só entra o que ainda serve de atalho, e uma combinação vale para uma ação só.
+            shortcuts: Shortcut::ALL
+                .into_iter()
+                .filter_map(|action| {
+                    let keys = value["shortcuts"][action.key()].as_str()?;
+                    shortcuts::problem_with(keys)
+                        .is_none()
+                        .then(|| (action, keys.to_owned()))
+                })
+                .fold(BTreeMap::new(), |mut chosen, (action, keys)| {
+                    if !chosen.values().any(|other| *other == keys) {
+                        chosen.insert(action, keys);
+                    }
+                    chosen
+                }),
         }
     }
 
     fn render(&self) -> String {
+        let shortcuts: Map<String, Value> = self
+            .shortcuts
+            .iter()
+            .map(|(action, keys)| (action.key().to_owned(), json!(keys)))
+            .collect();
         json!({
             "autoIdle": self.auto_idle,
             "zoom": self.zoom,
@@ -100,8 +126,28 @@ impl Prefs {
                 "frameRate": self.fps,
                 "audio": self.audio.key(),
             },
+            "shortcuts": shortcuts,
         })
         .to_string()
+    }
+
+    /// Dá (ou tira, com `None`) o atalho de uma ação. Uma combinação vale para uma ação só: se já
+    /// era de outra, a outra fica sem atalho, e ela volta para quem chamou avisar.
+    pub fn set_shortcut(&mut self, action: Shortcut, keys: Option<String>) -> Option<Shortcut> {
+        let Some(keys) = keys else {
+            self.shortcuts.remove(&action);
+            return None;
+        };
+        let taken = self
+            .shortcuts
+            .iter()
+            .find(|(other, used)| **other != action && **used == keys)
+            .map(|(other, _)| *other);
+        if let Some(other) = taken {
+            self.shortcuts.remove(&other);
+        }
+        self.shortcuts.insert(action, keys);
+        taken
     }
 
     /// A qualidade pedida ao motor. 1080p a 60 quadros é o teto de sempre do app nativo; as outras
@@ -184,8 +230,45 @@ mod tests {
             height: 720,
             fps: 30,
             audio: StreamAudio::Silent,
+            shortcuts: BTreeMap::from([
+                (Shortcut::Screen, "Ctrl+Shift+F9".to_owned()),
+                (Shortcut::Show, "F13".to_owned()),
+            ]),
         };
         assert_eq!(Prefs::parse(&chosen.render()), chosen);
+    }
+
+    #[test]
+    fn shortcuts_are_one_per_action_and_only_usable_ones_are_kept() {
+        assert!(Prefs::default().shortcuts.is_empty());
+        // A tecla sozinha, a combinação de copiar e uma ação que não existe aqui não entram; a
+        // combinação repetida fica com a primeira ação.
+        let read = Prefs::parse(
+            "{\"shortcuts\":{\"screen\":\"Alt+F9\",\"leave\":\"Alt+F9\",\"show\":\"KeyA\",\"camera\":\"Alt+F8\"}}",
+        );
+        assert_eq!(
+            read.shortcuts,
+            BTreeMap::from([(Shortcut::Screen, "Alt+F9".to_owned())])
+        );
+        let copy = Prefs::parse("{\"shortcuts\":{\"leave\":\"Ctrl+KeyC\"}}");
+        assert!(copy.shortcuts.is_empty());
+
+        let mut prefs = Prefs::default();
+        assert_eq!(
+            prefs.set_shortcut(Shortcut::Screen, Some("Alt+F9".into())),
+            None
+        );
+        // A mesma combinação em outra ação: a primeira fica sem atalho.
+        assert_eq!(
+            prefs.set_shortcut(Shortcut::Leave, Some("Alt+F9".into())),
+            Some(Shortcut::Screen)
+        );
+        assert_eq!(
+            prefs.shortcuts,
+            BTreeMap::from([(Shortcut::Leave, "Alt+F9".to_owned())])
+        );
+        assert_eq!(prefs.set_shortcut(Shortcut::Leave, None), None);
+        assert!(prefs.shortcuts.is_empty());
     }
 
     #[test]

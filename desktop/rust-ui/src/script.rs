@@ -4,9 +4,10 @@
 //!
 //! Formato: passos separados por `;`, cada um `ms:tipo:valor`, com `ms` contado da abertura do app:
 //! `1500:dir:120,173` (botão direito), `2500:esq:390,360` (esquerdo), `3000:duplo:700,400`,
-//! `3500:tecla:Escape`, `4000:texto:Novo nome`, `4500:tudo` (Ctrl+A), `5000:mover:120,143` (só passa o mouse),
-//! `5500:arrastar:60,150>60,300` (aperta, leva e solta), `6000:segurar:60,150>60,300` (aperta e leva,
-//! sem soltar: a foto pega o arrasto no meio) e `7000:soltar:60,300`.
+//! `3500:tecla:Escape` (ou com Ctrl, Alt e Shift: `3500:tecla:Ctrl+Shift+L`), `4000:texto:Novo nome`,
+//! `4500:tudo` (Ctrl+A), `5000:mover:120,143` (só passa o mouse), `5500:arrastar:60,150>60,300`
+//! (aperta, leva e solta), `6000:segurar:60,150>60,300` (aperta e leva, sem soltar: a foto pega o
+//! arrasto no meio) e `7000:soltar:60,300`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -68,7 +69,20 @@ impl Script {
                     Step::Drag(from, to, false)
                 }
                 "soltar" => Step::Release(point(value)?),
-                "tecla" => Step::Key(Key::from_name(value.trim())?, Modifiers::NONE),
+                "tecla" => {
+                    let mut parts: Vec<&str> = value.split('+').map(str::trim).collect();
+                    let key = Key::from_name(parts.pop()?)?;
+                    let mut modifiers = Modifiers::NONE;
+                    for part in parts {
+                        modifiers |= match part {
+                            "Ctrl" => Modifiers::CTRL,
+                            "Alt" => Modifiers::ALT,
+                            "Shift" => Modifiers::SHIFT,
+                            _ => return None,
+                        };
+                    }
+                    Step::Key(key, modifiers)
+                }
                 "tudo" => Step::Key(Key::A, Modifiers::COMMAND),
                 "texto" => Step::Text(value.to_owned()),
                 _ => return None,

@@ -46,6 +46,7 @@ mod prefs;
 mod script;
 mod session_store;
 mod settings;
+mod shortcuts;
 mod sidebar;
 mod stage;
 mod theme;
@@ -97,6 +98,9 @@ fn main() -> eframe::Result {
             "--open-menu" => args.open_menu = list.next(),
             "--no-auto-open" => args.no_auto_open = true,
             "--clicks" => args.clicks = list.next(),
+            // Toques de atalho global sem tocar no teclado: "ms:ação" separados por `;` (as ações são
+            // `screen`, `leave` e `show`). A janela não vem para a frente de verdade nesses testes.
+            "--press" => args.press = list.next(),
             "--fullscreen-in-window" => args.windowed_fullscreen = true,
             "--site" => args.site = list.next(),
             // Convite de um grupo (o link ou o código), como abrir `?convite=` no site.

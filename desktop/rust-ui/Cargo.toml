@@ -30,14 +30,17 @@ url = "2"
 # Abre links no navegador padrão pelo ShellExecute (sem a feature, a crate chama o PowerShell).
 open = { version = "5", features = ["shellexecute-on-windows"] }
 # Cifra a sessão guardada com a chave do usuário do Windows (DPAPI).
-# E o tempo sem mexer no computador (GetLastInputInfo), para o ausente automático, e a hora local
-# (datas do cartão de perfil, prazo do status personalizado).
+# E o tempo sem mexer no computador (GetLastInputInfo), para o ausente automático, a hora local
+# (datas do cartão de perfil, prazo do status personalizado) e os atalhos globais (RegisterHotKey,
+# numa thread com a fila de mensagens dela).
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # Logo, fotos de perfil e prévias das lives (PNG, WebP e JPEG; a prévia própria sai em JPEG).
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }

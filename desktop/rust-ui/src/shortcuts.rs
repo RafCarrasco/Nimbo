@@ -1,0 +1,540 @@
+//! Atalhos globais (`src/lib/shortcuts.ts` do site e `desktop/rust-app/src/shortcuts.rs` do app
+//! oficial): teclas que valem com o Nimbo atrás de outro programa, até de um jogo em tela cheia.
+//! Aqui ficam as ações, a leitura da combinação e o registro no Windows. Nenhuma ação vem com
+//! atalho; a pessoa escolhe em Configurações > Atalhos, e a escolha fica neste aparelho.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use egui::{Key, Modifiers};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    UnregisterHotKey,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP, WM_HOTKEY, WM_QUIT,
+    WM_USER,
+};
+
+const INVALID: &str = "Atalho inválido.";
+const NO_WINDOWS_KEY: &str = "A tecla Windows não pode fazer parte do atalho.";
+const NEEDS_MODIFIER: &str =
+    "Use Ctrl ou Alt junto com a tecla, ou uma tecla de função (F1 a F24).";
+const COMMON_USE: &str =
+    "Essa combinação já tem uso em quase todo programa (copiar, colar, fechar…). Escolha outra.";
+const UNUSABLE: &str = "Essa tecla não serve para atalho. Use letras, números, F1 a F24 ou setas.";
+const TAKEN: &str = "Esse atalho já está em uso por outro programa ou pelo Windows.";
+
+/// Ctrl, Alt e Shift, na ordem em que entram no atalho.
+const MODIFIERS: [&str; 3] = ["Ctrl", "Alt", "Shift"];
+
+/// O que um atalho faz. A webcam do site fica de fora: o app nativo ainda não transmite a câmera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Shortcut {
+    Screen,
+    Leave,
+    Show,
+}
+
+impl Shortcut {
+    pub const ALL: [Self; 3] = [Self::Screen, Self::Leave, Self::Show];
+
+    /// O nome que o site dá à ação (é o que fica guardado).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::Leave => "leave",
+            Self::Show => "show",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.key() == key)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Screen => "Transmitir a tela",
+            Self::Leave => "Sair do canal",
+            Self::Show => "Mostrar o Nimbo",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Screen => {
+                "Começa ou encerra a sua transmissão. Para começar, o Nimbo vem para a frente para \
+                 você escolher o que mostrar."
+            }
+            Self::Leave => "Desconecta você do canal em que está.",
+            Self::Show => "Traz a janela do Nimbo para a frente.",
+        }
+    }
+
+    /// O número do atalho no registro do Windows.
+    fn id(self) -> i32 {
+        match self {
+            Self::Screen => 1,
+            Self::Leave => 2,
+            Self::Show => 3,
+        }
+    }
+
+    fn from_id(id: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.id() == id)
+    }
+}
+
+/// "9" de "F9", quando é uma tecla de função (F1 a F24).
+fn function_number(code: &str) -> Option<u32> {
+    let digits = code.strip_prefix('F')?;
+    let number: u32 = digits.parse().ok()?;
+    ((1..=24).contains(&number) && number.to_string() == digits).then_some(number)
+}
+
+/// O único caractere depois do prefixo ("L" de "KeyL").
+fn one_after(code: &str, prefix: &str) -> Option<char> {
+    let mut rest = code.strip_prefix(prefix)?.chars();
+    let only = rest.next()?;
+    rest.next().is_none().then_some(only)
+}
+
+/// O código da tecla no Windows. A tecla vem pelo nome do `KeyboardEvent.code`, como o site guarda:
+/// "KeyL", "Digit1", "F9", "ArrowUp".
+fn virtual_key(code: &str) -> Option<u32> {
+    if let Some(letter) = one_after(code, "Key").filter(char::is_ascii_uppercase) {
+        return Some(letter as u32);
+    }
+    if let Some(digit) = one_after(code, "Digit").and_then(|digit| digit.to_digit(10)) {
+        return Some(0x30 + digit);
+    }
+    if let Some(digit) = one_after(code, "Numpad").and_then(|digit| digit.to_digit(10)) {
+        return Some(0x60 + digit);
+    }
+    if let Some(number) = function_number(code) {
+        return Some(0x70 + number - 1);
+    }
+    Some(match code {
+        "Pause" => 0x13,
+        "Space" => 0x20,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "End" => 0x23,
+        "Home" => 0x24,
+        "ArrowLeft" => 0x25,
+        "ArrowUp" => 0x26,
+        "ArrowRight" => 0x27,
+        "ArrowDown" => 0x28,
+        "Insert" => 0x2d,
+        "Delete" => 0x2e,
+        "NumpadMultiply" => 0x6a,
+        "NumpadAdd" => 0x6b,
+        "NumpadSubtract" => 0x6d,
+        "NumpadDivide" => 0x6f,
+        _ => return None,
+    })
+}
+
+/// Como a tecla aparece para a pessoa.
+fn key_name(code: &str) -> Option<String> {
+    virtual_key(code)?;
+    if let Some(letter) = one_after(code, "Key") {
+        return Some(letter.to_string());
+    }
+    if let Some(digit) = one_after(code, "Digit") {
+        return Some(digit.to_string());
+    }
+    if let Some(digit) = one_after(code, "Numpad").filter(char::is_ascii_digit) {
+        return Some(format!("Num {digit}"));
+    }
+    Some(
+        match code {
+            "Space" => "Espaço",
+            "PageUp" => "Page Up",
+            "PageDown" => "Page Down",
+            "ArrowUp" => "Seta para cima",
+            "ArrowDown" => "Seta para baixo",
+            "ArrowLeft" => "Seta para a esquerda",
+            "ArrowRight" => "Seta para a direita",
+            "NumpadAdd" => "Num +",
+            "NumpadSubtract" => "Num -",
+            "NumpadMultiply" => "Num *",
+            "NumpadDivide" => "Num /",
+            other => other,
+        }
+        .to_owned(),
+    )
+}
+
+/// Combinações que quase todo programa já usa. O Windows aceitaria registrar, e aí copiar, colar ou
+/// fechar janela deixariam de funcionar no computador inteiro enquanto o Nimbo estivesse aberto.
+fn common(accelerator: &str) -> bool {
+    if let Some(letter) = one_after(accelerator, "Ctrl+Key") {
+        return "ACFNOPRSTVWXYZ".contains(letter);
+    }
+    [
+        "Ctrl+Shift+KeyZ",
+        "Ctrl+Shift+KeyT",
+        "Ctrl+Shift+KeyN",
+        "Alt+F4",
+        "Alt+Space",
+        "Ctrl+Alt+Delete",
+        "Alt+ArrowLeft",
+        "Alt+ArrowRight",
+        "Ctrl+Home",
+        "Ctrl+End",
+        "Ctrl+Delete",
+        "Ctrl+Insert",
+        "Ctrl+ArrowLeft",
+        "Ctrl+ArrowRight",
+        "Ctrl+ArrowUp",
+        "Ctrl+ArrowDown",
+        "F1",
+        "F5",
+        "F11",
+    ]
+    .contains(&accelerator)
+}
+
+/// `None` quando a combinação serve de atalho ("Ctrl+Shift+KeyL": Ctrl, Alt e Shift nesta ordem, e
+/// a tecla); senão, o motivo. Tecla comum sem Ctrl nem Alt viraria atalho no meio de uma frase.
+pub fn problem_with(accelerator: &str) -> Option<&'static str> {
+    if accelerator.len() > 48 {
+        return Some(INVALID);
+    }
+    let mut parts: Vec<&str> = accelerator.split('+').collect();
+    let code = parts.pop().unwrap_or_default();
+    if parts
+        .iter()
+        .any(|part| ["Super", "Win", "Meta", "Cmd"].contains(part))
+    {
+        return Some(NO_WINDOWS_KEY);
+    }
+    let order: Option<Vec<usize>> = parts
+        .iter()
+        .map(|part| MODIFIERS.iter().position(|known| known == part))
+        .collect();
+    let in_order = order.is_some_and(|order| order.windows(2).all(|pair| pair[0] < pair[1]));
+    if virtual_key(code).is_none() || !in_order {
+        return Some(INVALID);
+    }
+    if function_number(code).is_none() && !parts.contains(&"Ctrl") && !parts.contains(&"Alt") {
+        return Some(NEEDS_MODIFIER);
+    }
+    common(accelerator).then_some(COMMON_USE)
+}
+
+/// "Ctrl+Shift+KeyL" → "Ctrl + Shift + L".
+pub fn label(accelerator: &str) -> String {
+    let mut parts: Vec<String> = accelerator.split('+').map(str::to_owned).collect();
+    if let Some(code) = parts.pop() {
+        parts.push(key_name(&code).unwrap_or(code));
+    }
+    parts.join(" + ")
+}
+
+/// Ctrl, Alt e Shift que estão apertados agora.
+fn held_parts(modifiers: Modifiers) -> Vec<&'static str> {
+    [modifiers.ctrl, modifiers.alt, modifiers.shift]
+        .into_iter()
+        .zip(MODIFIERS)
+        .filter_map(|(down, name)| down.then_some(name))
+        .collect()
+}
+
+/// "Ctrl + Shift", enquanto falta a tecla.
+pub fn held(modifiers: Modifiers) -> String {
+    held_parts(modifiers).join(" + ")
+}
+
+/// A tecla do egui com o nome que o atalho guarda.
+fn code_of(key: Key) -> Option<String> {
+    let named = match key {
+        Key::Space => "Space",
+        Key::Insert => "Insert",
+        Key::Delete => "Delete",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::ArrowUp => "ArrowUp",
+        Key::ArrowDown => "ArrowDown",
+        Key::ArrowLeft => "ArrowLeft",
+        Key::ArrowRight => "ArrowRight",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.to_owned());
+    }
+    let name = key.name();
+    if function_number(name).is_some() {
+        return Some(name.to_owned());
+    }
+    let mut letters = name.chars();
+    match (letters.next(), letters.next()) {
+        (Some(letter), None) if letter.is_ascii_uppercase() => Some(format!("Key{letter}")),
+        (Some(digit), None) if digit.is_ascii_digit() => Some(format!("Digit{digit}")),
+        _ => None,
+    }
+}
+
+/// Lê uma tecla apertada enquanto a pessoa grava um atalho: a combinação, ou por que ela não serve.
+pub fn read_key(key: Key, modifiers: Modifiers) -> Result<String, &'static str> {
+    let code = code_of(key).ok_or(UNUSABLE)?;
+    let mut parts = held_parts(modifiers);
+    parts.push(&code);
+    let accelerator = parts.join("+");
+    match problem_with(&accelerator) {
+        Some(problem) => Err(problem),
+        None => Ok(accelerator),
+    }
+}
+
+/// A combinação do jeito que o Windows registra.
+fn hot_key(accelerator: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+    if problem_with(accelerator).is_some() {
+        return None;
+    }
+    let mut parts: Vec<&str> = accelerator.split('+').collect();
+    let code = parts.pop()?;
+    // Tecla segurada não repete o atalho.
+    let mut modifiers = MOD_NOREPEAT;
+    for part in parts {
+        modifiers |= match part {
+            "Ctrl" => MOD_CONTROL,
+            "Alt" => MOD_ALT,
+            "Shift" => MOD_SHIFT,
+            _ => return None,
+        };
+    }
+    Some((modifiers, virtual_key(code)?))
+}
+
+type Problems = BTreeMap<Shortcut, &'static str>;
+type Wanted = Vec<(Shortcut, Option<(HOT_KEY_MODIFIERS, u32)>)>;
+
+/// O registro dos atalhos no Windows. Eles pertencem a uma thread própria, que só espera as
+/// mensagens do sistema: cada toque volta por `pressed()`.
+pub struct Hotkeys {
+    /// A thread que registra e recebe os atalhos (`None`: não deu para criar).
+    thread: Option<u32>,
+    orders: Sender<Wanted>,
+    presses: Receiver<Shortcut>,
+    /// Atalhos que o Windows não registrou (outro programa já usa a combinação), com o motivo.
+    problems: Arc<Mutex<Problems>>,
+    /// O que está pedido agora, para não registrar de novo a cada quadro.
+    current: BTreeMap<Shortcut, String>,
+}
+
+impl Hotkeys {
+    /// `repaint`: acorda a tela quando um atalho é apertado ou o registro muda.
+    pub fn start(repaint: egui::Context) -> Self {
+        let (orders, inbox) = channel::<Wanted>();
+        let (pressed, presses) = channel();
+        let (ready, started) = channel();
+        let problems = Arc::new(Mutex::new(Problems::new()));
+        let shared = problems.clone();
+        std::thread::spawn(move || {
+            let mut message = MSG::default();
+            // SAFETY: `message` vive até o fim da thread; as funções só leem a fila de mensagens
+            // desta thread e registram atalhos em nome dela (sem janela).
+            unsafe {
+                // Cria a fila de mensagens antes de dizer que a thread existe.
+                let _ = PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE);
+                let _ = ready.send(GetCurrentThreadId());
+                let mut registered: Vec<i32> = Vec::new();
+                while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                    match message.message {
+                        WM_HOTKEY => {
+                            let id = i32::try_from(message.wParam.0).unwrap_or(0);
+                            if let Some(action) = Shortcut::from_id(id) {
+                                let _ = pressed.send(action);
+                                repaint.request_repaint();
+                            }
+                        }
+                        WM_APP => {
+                            // Só o último pedido interessa.
+                            let Some(wanted) = inbox.try_iter().last() else {
+                                continue;
+                            };
+                            for id in registered.drain(..) {
+                                let _ = UnregisterHotKey(None, id);
+                            }
+                            let mut problems = Problems::new();
+                            for (action, keys) in wanted {
+                                let done = keys.is_some_and(|(modifiers, key)| {
+                                    RegisterHotKey(None, action.id(), modifiers, key).is_ok()
+                                });
+                                if done {
+                                    registered.push(action.id());
+                                } else {
+                                    let reason = if keys.is_some() { TAKEN } else { INVALID };
+                                    problems.insert(action, reason);
+                                }
+                            }
+                            *shared.lock().unwrap_or_else(PoisonError::into_inner) = problems;
+                            repaint.request_repaint();
+                        }
+                        _ => {}
+                    }
+                }
+                for id in registered {
+                    let _ = UnregisterHotKey(None, id);
+                }
+            }
+        });
+        Self {
+            thread: started.recv_timeout(Duration::from_secs(2)).ok(),
+            orders,
+            presses,
+            problems,
+            current: BTreeMap::new(),
+        }
+    }
+
+    fn post(&self, message: u32, value: usize) {
+        if let Some(thread) = self.thread {
+            // SAFETY: só entrega uma mensagem à fila da thread dos atalhos.
+            let _ = unsafe { PostThreadMessageW(thread, message, WPARAM(value), LPARAM(0)) };
+        }
+    }
+
+    /// Troca todos os atalhos pelos pedidos (ação → "Ctrl+Shift+F9"). Vazio solta todas as teclas.
+    pub fn set(&mut self, wanted: &BTreeMap<Shortcut, String>) {
+        if *wanted == self.current {
+            return;
+        }
+        self.current = wanted.clone();
+        let list = wanted
+            .iter()
+            .map(|(action, accelerator)| (*action, hot_key(accelerator)))
+            .collect();
+        let _ = self.orders.send(list);
+        self.post(WM_APP, 0);
+    }
+
+    /// Um atalho apertado desde a última pergunta.
+    pub fn pressed(&self) -> Option<Shortcut> {
+        self.presses.try_recv().ok()
+    }
+
+    pub fn problems(&self) -> Problems {
+        self.problems
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Para os testes sem mão humana (`--press`): entrega o toque à thread dos atalhos como o
+    /// Windows entregaria, sem mexer no teclado de quem está usando o computador.
+    pub fn press_for_test(&self, action: Shortcut) {
+        self.post(WM_HOTKEY, action.id() as usize);
+    }
+}
+
+impl Drop for Hotkeys {
+    fn drop(&mut self) {
+        // A thread solta as teclas e termina.
+        self.post(WM_QUIT, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_combinations_that_do_not_get_in_the_way_of_typing() {
+        for good in [
+            "Ctrl+Shift+KeyL",
+            "Alt+F9",
+            "Ctrl+Alt+Digit1",
+            "F13",
+            "Shift+F10",
+            "Ctrl+Numpad5",
+            "Alt+PageUp",
+            "Ctrl+Alt+Shift+F24",
+        ] {
+            assert_eq!(problem_with(good), None, "{good}");
+            assert!(hot_key(good).is_some(), "{good}");
+        }
+    }
+
+    #[test]
+    fn refuses_plain_keys_the_windows_key_common_ones_and_nonsense() {
+        assert_eq!(problem_with("KeyA"), Some(NEEDS_MODIFIER));
+        assert_eq!(problem_with("Shift+KeyA"), Some(NEEDS_MODIFIER));
+        assert_eq!(problem_with("Space"), Some(NEEDS_MODIFIER));
+        assert_eq!(problem_with("Super+F9"), Some(NO_WINDOWS_KEY));
+        assert_eq!(problem_with("Ctrl+Super+KeyL"), Some(NO_WINDOWS_KEY));
+        for common in ["Ctrl+KeyC", "Ctrl+KeyV", "Alt+F4", "F5", "Ctrl+Shift+KeyT"] {
+            assert_eq!(problem_with(common), Some(COMMON_USE), "{common}");
+        }
+        for bad in [
+            "",
+            "Ctrl",
+            "Ctrl+",
+            "Ctrl+KeyA+KeyB",
+            "Ctrl+Nada",
+            "Shift+Ctrl+KeyL",
+            "Ctrl+Ctrl+KeyL",
+            "Ctrl+Keyl",
+            "F0",
+            "F25",
+            "F09",
+            &"F1+".repeat(20),
+        ] {
+            assert_eq!(problem_with(bad), Some(INVALID), "{bad}");
+            assert!(hot_key(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn keys_reach_windows_with_the_right_codes() {
+        let (modifiers, key) = hot_key("Ctrl+Shift+KeyL").expect("atalho");
+        assert_eq!(modifiers, MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT);
+        assert_eq!(key, 0x4c);
+        assert_eq!(hot_key("Alt+F9").map(|(_, key)| key), Some(0x78));
+        assert_eq!(hot_key("F24").map(|(_, key)| key), Some(0x87));
+        assert_eq!(hot_key("Ctrl+Digit0").map(|(_, key)| key), Some(0x30));
+        assert_eq!(hot_key("Ctrl+Numpad9").map(|(_, key)| key), Some(0x69));
+    }
+
+    #[test]
+    fn a_pressed_key_becomes_the_stored_combination() {
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(
+            read_key(Key::L, ctrl_shift),
+            Ok("Ctrl+Shift+KeyL".to_owned())
+        );
+        assert_eq!(read_key(Key::F9, Modifiers::NONE), Ok("F9".to_owned()));
+        assert_eq!(
+            read_key(Key::ArrowUp, Modifiers::ALT | Modifiers::SHIFT),
+            Ok("Alt+Shift+ArrowUp".to_owned())
+        );
+        assert_eq!(
+            read_key(Key::Num7, Modifiers::ALT),
+            Ok("Alt+Digit7".to_owned())
+        );
+        assert_eq!(read_key(Key::L, Modifiers::NONE), Err(NEEDS_MODIFIER));
+        assert_eq!(read_key(Key::C, Modifiers::CTRL), Err(COMMON_USE));
+        assert_eq!(read_key(Key::Comma, Modifiers::CTRL), Err(UNUSABLE));
+        assert_eq!(held(ctrl_shift), "Ctrl + Shift");
+        assert_eq!(label("Ctrl+Shift+KeyL"), "Ctrl + Shift + L");
+        assert_eq!(label("Alt+PageUp"), "Alt + Page Up");
+        assert_eq!(label("Ctrl+Numpad5"), "Ctrl + Num 5");
+    }
+
+    #[test]
+    fn actions_keep_the_names_the_site_uses() {
+        for action in Shortcut::ALL {
+            assert_eq!(Shortcut::from_key(action.key()), Some(action));
+            assert_eq!(Shortcut::from_id(action.id()), Some(action));
+        }
+        assert_eq!(Shortcut::from_key("camera"), None);
+    }
+}
