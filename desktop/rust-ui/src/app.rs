@@ -45,12 +45,12 @@ use crate::menu::{self, Entry, Item, Place};
 use crate::notify::{self, Notifier};
 use crate::ops::{Done, Op};
 use crate::people::{self, People};
-use crate::picker::{self, Choice, Picker};
+use crate::picker::{self, Choice, Front, Picker};
 use crate::prefs::{self, Prefs};
 use crate::script::Script;
 use crate::session_store;
 use crate::settings::{self, Settings};
-use crate::shortcuts::{Hold, Hotkeys, Press, Shortcut};
+use crate::shortcuts::{self, Hold, Hotkeys, Press, Shortcut};
 use crate::sidebar::{Action, Connection, Drag, Hover, Sidebar};
 use crate::stage::{Stage, notice_bar};
 use crate::theme;
@@ -121,8 +121,12 @@ pub struct Args {
     pub clicks: Option<String>,
     /// Toques de atalho global para testar ("ms:ação;..."), sem tocar no teclado de verdade.
     pub press: Option<String>,
-    /// A janela que os toques de teste tratam como "a da frente" (sem isto, nenhuma).
+    /// A janela que os toques de teste tratam como "a da frente" (sem isto, nenhuma);
+    /// `shortcuts::OWN_WINDOW` para a do próprio Nimbo.
     pub front: Option<isize>,
+    /// As janelas que os toques de teste podem achar como "o jogo aberto". Num teste de atalho só
+    /// entram na conta a janela da frente e estas: as de verdade de quem usa o computador, nunca.
+    pub games: Vec<isize>,
     /// Imprime cada aviso de live (uma linha de JSON) e não mostra notificação do Windows de
     /// verdade: os testes não podem pôr nada na tela de quem usa o computador.
     pub log_alerts: bool,
@@ -142,6 +146,19 @@ pub struct Args {
 }
 
 impl Args {
+    /// Num teste de atalho (`--press`), as únicas janelas que o atalho de transmitir e a escolha
+    /// enxergam: as que o teste indicou. `None` fora de teste: vale a lista de verdade.
+    pub fn test_windows(&self) -> Option<Vec<isize>> {
+        self.press.as_ref()?;
+        let front = self.front.filter(|window| *window != shortcuts::OWN_WINDOW);
+        Some(
+            front
+                .into_iter()
+                .chain(self.games.iter().copied())
+                .collect(),
+        )
+    }
+
     /// Se a janela pode pedir a frente. Num teste nunca: nem na janela aberta fora da tela
     /// (`--position`), nem com toques de atalho de teste (`--press`).
     pub fn may_take_front(&self) -> bool {
@@ -536,9 +553,10 @@ pub struct Nimbo {
     /// (`--press`).
     hotkeys: Hotkeys,
     presses: VecDeque<(Duration, Shortcut)>,
-    /// O atalho de transmitir foi apertado e a janela da frente está sendo procurada entre as
-    /// fontes (fora da thread que desenha): o nome dela e o que capturar, ou nada.
-    front_lookup: Option<Receiver<Option<(String, Capture)>>>,
+    /// O atalho de transmitir foi apertado e o que pôr no ar (a janela da frente ou o jogo aberto)
+    /// está sendo procurado entre as fontes, fora da thread que desenha. Junto, se o próprio Nimbo
+    /// estava na frente no toque (para dizer por que a escolha abriu).
+    front_lookup: Option<(Receiver<Front>, bool)>,
     /// A live no ar começou pelo atalho, com a pessoa em outro programa: se ela não começar, o
     /// Nimbo vem para a frente com o motivo.
     front_live: bool,
@@ -1333,7 +1351,8 @@ impl Nimbo {
                         .as_ref()
                         .is_some_and(|account| account.room.is_some());
                     if in_room && self.picker.is_none() {
-                        self.picker = Some(Picker::open(ctx, self.prefs.audio));
+                        let only = self.args.test_windows();
+                        self.picker = Some(Picker::open(ctx, self.prefs.audio, only));
                     }
                 }
                 Action::StopBroadcast => {
@@ -1449,19 +1468,20 @@ impl Nimbo {
         }
     }
 
-    /// O atalho de transmitir, depois de procurada a janela da frente: a live começa por ela, sem
-    /// tirar a pessoa de onde está. Sem janela para transmitir (o próprio Nimbo ou a área de
-    /// trabalho na frente), o Nimbo vem para a frente e abre a escolha: a tela inteira nunca vai
-    /// ao ar sem a pessoa escolher. Se a live não começa, o Nimbo vem para a frente com o motivo.
+    /// O atalho de transmitir, depois de procurado o que pôr no ar: a live começa pela janela da
+    /// frente, sem tirar a pessoa de onde está, ou, sem janela para transmitir na frente (o próprio
+    /// Nimbo ou a área de trabalho), pelo jogo aberto. Sem nenhum dos dois, o Nimbo vem para a
+    /// frente e abre a escolha, dizendo o motivo: a tela inteira nunca vai ao ar sem a pessoa
+    /// escolher. Se a live não começa, o Nimbo vem para a frente com o motivo.
     fn sync_front(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if let Some(found) = self
-            .front_lookup
-            .as_ref()
-            .and_then(|lookup| match lookup.try_recv() {
-                Ok(found) => Some(found),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(None),
-            })
+        if let Some((found, own)) =
+            self.front_lookup
+                .as_ref()
+                .and_then(|(lookup, own)| match lookup.try_recv() {
+                    Ok(found) => Some((found, *own)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some((Front::Pick { games: 0 }, *own)),
+                })
         {
             self.front_lookup = None;
             let ready = self.account.as_mut().and_then(|account| {
@@ -1474,7 +1494,14 @@ impl Nimbo {
                     .then_some((room, lives, account.session.uid.clone()))
             });
             match (found, ready) {
-                (Some((title, mut capture)), Some((room, lives, uid))) => {
+                (
+                    Front::Live {
+                        title,
+                        mut capture,
+                        open_game,
+                    },
+                    Some((room, lives, uid)),
+                ) => {
                     // A qualidade e o som são os escolhidos em Configurações > Transmissão.
                     capture.quality = self.prefs.quality();
                     capture.audio = self.prefs.sound(capture.audio);
@@ -1483,12 +1510,24 @@ impl Nimbo {
                     let title: String = title.chars().take(60).collect();
                     self.toasts
                         .show_text(format!("Transmitindo {title}"), Tone::Success);
-                    self.report_shortcut(Shortcut::Screen, "começou pela janela da frente", false);
+                    let done = if open_game {
+                        "começou pelo jogo aberto"
+                    } else {
+                        "começou pela janela da frente"
+                    };
+                    self.report_shortcut(Shortcut::Screen, done, false);
                 }
-                (None, Some(_)) => {
+                (Front::Pick { games }, Some(_)) => {
                     actions.push(Action::PickSource);
                     self.come_forward(ctx);
-                    self.report_shortcut(Shortcut::Screen, "abriu o seletor", true);
+                    // Quem aperta o atalho espera a live, não uma lista: o motivo vai junto.
+                    let why = shortcuts::why_picker(own, games);
+                    self.toasts.show_text(why.to_owned(), Tone::Info);
+                    self.report_shortcut(
+                        Shortcut::Screen,
+                        &format!("abriu o seletor: {why}"),
+                        true,
+                    );
                 }
                 (_, None) => {}
             }
@@ -1523,8 +1562,9 @@ impl Nimbo {
     }
 
     /// Um atalho global foi apertado, talvez com o Nimbo atrás de um jogo. Nada tira a pessoa do
-    /// jogo: a live começa pela janela em que ela está. O Nimbo só vem para a frente quando precisa
-    /// de uma escolha (não há janela para transmitir) ou de explicação.
+    /// jogo: a live começa pela janela em que ela está ou, com o próprio Nimbo na frente, pelo jogo
+    /// aberto. O Nimbo só vem para a frente quando precisa de uma escolha (não há janela nem jogo
+    /// para transmitir) ou de explicação.
     fn shortcut(&mut self, ctx: &egui::Context, press: Press, actions: &mut Vec<Action>) {
         let action = press.action;
         let account = self.account.as_ref();
@@ -1559,26 +1599,20 @@ impl Nimbo {
             Shortcut::Screen if self.front_lookup.is_some() || self.picker.is_some() => {
                 "já estava começando"
             }
-            Shortcut::Screen => match press.front() {
-                // A live começa pela janela em que a pessoa está. Achar essa janela entre as
-                // fontes levanta a lista de janelas: fora da thread que desenha.
-                Some((window, pid)) => {
-                    let (found, lookup) = channel();
-                    let repaint = ctx.clone();
-                    std::thread::spawn(move || {
-                        let _ = found.send(picker::front_capture(window, pid));
-                        repaint.request_repaint();
-                    });
-                    self.front_lookup = Some(lookup);
-                    "procurou a janela da frente"
-                }
-                // Nenhuma janela na frente: é preciso escolher o que mostrar.
-                None => {
-                    forward = true;
-                    actions.push(Action::PickSource);
-                    "abriu o seletor"
-                }
-            },
+            // A live começa pela janela em que a pessoa está ou, sem janela para transmitir na
+            // frente, pelo jogo aberto. Achar um dos dois levanta a lista de janelas: fora da
+            // thread que desenha.
+            Shortcut::Screen => {
+                let (front, only) = (press.front(), self.args.test_windows());
+                let (found, lookup) = channel();
+                let repaint = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = found.send(picker::front_capture(front, only.as_deref()));
+                    repaint.request_repaint();
+                });
+                self.front_lookup = Some((lookup, press.own()));
+                "procurou o que transmitir"
+            }
         };
         if forward {
             self.come_forward(ctx);
@@ -3579,5 +3613,26 @@ mod tests {
             ..Args::default()
         };
         assert!(!presses.may_take_front());
+    }
+
+    #[test]
+    fn a_shortcut_test_only_sees_the_windows_it_names() {
+        // Fora de teste vale a lista de verdade.
+        assert_eq!(Args::default().test_windows(), None);
+        let named = Args {
+            press: Some("1000:screen".to_owned()),
+            front: Some(10),
+            games: vec![20, 30],
+            ..Args::default()
+        };
+        assert_eq!(named.test_windows(), Some(vec![10, 20, 30]));
+        // A janela do próprio Nimbo na frente não é uma janela para transmitir; sem nenhuma
+        // indicada, o teste não enxerga janela nenhuma.
+        let own = Args {
+            press: Some("1000:screen".to_owned()),
+            front: Some(shortcuts::OWN_WINDOW),
+            ..Args::default()
+        };
+        assert_eq!(own.test_windows(), Some(Vec::new()));
     }
 }

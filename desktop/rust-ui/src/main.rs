@@ -103,9 +103,27 @@ fn main() -> eframe::Result {
             // Toques de atalho global sem tocar no teclado: "ms:ação" separados por `;` (as ações são
             // `screen`, `leave` e `show`). A janela não vem para a frente de verdade nesses testes.
             "--press" => args.press = list.next(),
-            // A janela que os toques de teste tratam como "a da frente" (o identificador dela no
-            // Windows). Sem isto, nenhuma: a janela da frente de verdade nunca entra num teste.
-            "--front" => args.front = list.next().and_then(|window| window.parse().ok()),
+            // A janela que os toques de teste tratam como "a da frente": o identificador dela no
+            // Windows, ou `nimbo` para a do próprio app. Sem isto, nenhuma: a janela da frente de
+            // verdade nunca entra num teste.
+            "--front" => {
+                args.front = list.next().and_then(|window| match window.as_str() {
+                    "nimbo" => Some(shortcuts::OWN_WINDOW),
+                    window => window.parse().ok(),
+                })
+            }
+            // As janelas que os toques de teste podem achar como "o jogo aberto" (identificadores
+            // separados por vírgula). Num teste de atalho só entram na conta a da frente e estas.
+            "--games" => {
+                args.games = list
+                    .next()
+                    .map(|text| {
+                        text.split(',')
+                            .filter_map(|window| window.trim().parse().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
             // Aviso de live: uma linha de JSON por aviso (o texto, o que o "Assistir" faria e se a
             // notificação do Windows seria mostrada), e nenhuma notificação de verdade na tela de
             // quem usa o computador.

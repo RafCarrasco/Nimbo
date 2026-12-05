@@ -527,6 +527,7 @@ Peças novas:
 | N18 | O que a 0.6.2 do app oficial mudou (PR 49 do site) | **Feito, sem teste com janela** (05/12/2026): atalho só escutado passa a valer também com o próprio Nimbo na frente (o app desfaz o pedido de teclado "cru" que a biblioteca de janela faz). O defeito da notificação do Windows era do WebView2 e não existe aqui. Um teste de unidade no Windows de verdade, sem janela; o caso em si (tecla de verdade com o Nimbo em foco) não foi testado nem medido no nativo. Detalhes abaixo |
 | N19 | Atalho que disparava ao ser gravado (PR 50 do site) | **Feito** (05/12/2026): depois de gravar, os atalhos só voltam a valer quando a tecla gravada é solta (teto de 4 s; perder o foco também encerra). Testes unitários e quatro casos na janela de teste, com a tecla "segurada" como evento dentro do app; com uma tecla de verdade segurada no teclado não foi testado. Detalhes abaixo |
 | N20 | A janela de teste pedia a frente ao entrar | **Corrigido** (05/12/2026): toda entrada pedia a frente para a janela, e no Windows a biblioteca de janela faz isso com um toque de ALT por software e `SetForegroundWindow`. Valia também para a conta de teste: os testes com janela feitos desde 15/11 tiravam o foco de quem usava o computador. Agora só quem volta do navegador pede a frente, e janela de teste nunca. Teste de unidade e medição por fora (212 s de amostras, nenhuma com a janela de teste na frente). Detalhes abaixo |
+| N21 | Atalho de transmitir acha o jogo aberto (0.6.3 do app oficial, PR 51 do site) | **Feito** (05/12/2026): sem janela para transmitir na frente (o próprio Nimbo, a área de trabalho), a live começa pelo jogo aberto, se houver um só; sem jogo, ou com mais de um, a escolha abre com um aviso dizendo o motivo. Testes unitários (os três do app oficial e mais dois) e cinco casos na janela de teste, com um "jogo" de teste; com jogo de verdade e tecla de verdade não foi testado. Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -972,6 +973,52 @@ Como foi testado (sem jogo na frente):
 Não testado: a volta do navegador depois do login de verdade do Google (continua pedindo a frente, pelo
 mesmo comando de antes); abrir o Nimbo com sessão guardada e trocar de programa antes de a sessão voltar.
 
+### O atalho de transmitir e o jogo aberto, no nativo (05/12/2026)
+
+O que a 0.6.3 do app oficial mudou (PR 51 do site, commit `ad1b9b2`, no `main` em `a9be2cf`), feito também
+aqui. Pedido do dono: apertar o atalho com o jogo aberto e a live do jogo começar, sem menu ("ele abre o menu
+e pede tela, aí fica difícil").
+
+| Parte | O que faz |
+| --- | --- |
+| O jogo aberto | O atalho de transmitir continua começando pela janela em que a pessoa está. Sem janela para transmitir na frente (o próprio Nimbo, a área de trabalho, a barra de tarefas, ou nenhuma), a live começa pelo jogo aberto, se houver um só: é o caso de quem voltou do jogo para entrar no canal, ou tem o Nimbo em foco no segundo monitor. Jogo aqui é executável da tabela de jogos (`desktop/rust-native/src/games.rs`), com janela ou só pelo processo, ou janela da Unreal. Janela que só "parece jogo" por cobrir o monitor não entra: um navegador maximizado no segundo monitor não vai ao ar sozinho. O mesmo jogo listado duas vezes (a janela e o processo do lançador) conta como um. Jogo minimizado volta para a tela ao começar, como na escolha |
+| Jogo só pelo processo | O jogo que só entra na lista pelo processo (o anticheat esconde a janela) passa a valer como "a janela da frente" quando a janela em foco é do processo dele |
+| Aviso do motivo | Quando o atalho ainda cai na escolha, um aviso diz por quê, com os textos do site: "Atalho com o Nimbo em foco e nenhum jogo aberto: escolha o que transmitir." ou "O atalho não achou o que transmitir na janela em foco. Escolha aqui.". Com mais de um jogo aberto o nativo diz "Atalho com o Nimbo em foco e mais de um jogo aberto: escolha o que transmitir." (o site não sabe quantos jogos há e diz "nenhum jogo aberto") |
+| Configurações > Atalhos | O texto de "Transmitir a tela" é o novo do site |
+
+Como foi feito: a regra é a do app oficial (`shortcut_source`, `front_of` e `game_of` em
+`desktop/rust-app/src/sources.rs`), em `desktop/rust-ui/src/picker.rs`. O atalho agora sempre procura o que
+transmitir, fora da thread que desenha (antes, sem janela na frente, abria a escolha direto). O aviso sai de
+`shortcuts::why_picker`.
+
+Nos testes (`--press`), o atalho e a escolha só enxergam as janelas que o teste indica: `--front <janela>`
+(ou `--front nimbo`, a do próprio app) e `--games <janela,janela>`. As janelas e os jogos de verdade de quem
+usa o computador nunca entram. Sem isso, um teste rodado com o jogo do dono aberto começaria a transmitir o
+jogo dele (o CS2 foi aberto durante uma das rodadas).
+
+Como foi testado:
+
+- Testes unitários (67 na janela, 5 novos; fmt e clippy `-D warnings` limpos): os três do app oficial (o
+  jogo só pelo processo vale como janela da frente; a janela da frente vem antes do jogo aberto; o jogo
+  aberto só vale quando é um só, com dois jogos, o mesmo jogo duas vezes, janela da Unreal e janela que só
+  cobre o monitor), os textos do aviso com o toque dado com o próprio Nimbo na frente, e a lista de janelas
+  que um teste enxerga.
+- Na janela de teste (emulador, fora da tela, toques por `--press`), como Caio conectado em Geral, com duas
+  janelas mínimas de teste, também fora da tela e sem foco: um "jogo" (`gtav.exe`, nome que está na tabela e
+  não é o executável de verdade de nenhum jogo) e um programa qualquer (`janela.exe`):
+
+| Caso | Resultado |
+| --- | --- |
+| Nimbo na frente, nenhum jogo aberto | a escolha abre (vazia: o teste não indicou janela nenhuma), com "Atalho com o Nimbo em foco e nenhum jogo aberto: escolha o que transmitir." |
+| Nimbo na frente, o jogo aberto | "Transmitindo Jogo de teste": a live começa pelo jogo, sem escolha |
+| Outro programa na frente, o jogo aberto | a live começa pelo programa da frente |
+| Nada para transmitir na frente, só um programa comum aberto | a escolha abre (lista só o programa de teste), com "O atalho não achou o que transmitir na janela em foco. Escolha aqui." |
+| Nenhuma janela na frente, o jogo aberto; o atalho de novo | a live começa pelo jogo; o segundo toque encerra |
+
+Não testado: jogo de verdade (CS2, Valorant) e tecla de verdade; o jogo minimizado voltando para a tela
+(traria uma janela para a frente no computador do dono); dois jogos abertos e o jogo que só aparece pelo
+processo, na janela (só nos testes de unidade).
+
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
 Dois `nimbo-native` no mesmo canal do emulador, na mesma máquina (i5-14600KF + RTX 5070), compilados em modo
@@ -1072,7 +1119,9 @@ segurada, como evento dentro do app). `--press "5000:screen;7000:leave"` entrega
 frente e o app imprime uma linha por aperto com o que fez. Nesse modo ele também imprime quando os
 atalhos entram em pausa por causa de um atalho recém-gravado e quando voltam a valer, com o instante. `--front <janela>` diz qual janela esses
 apertos tratam como "a da frente" (sem isso, nenhuma: a janela da frente de verdade nunca entra num
-teste). `--log-alerts` imprime uma linha por aviso de live (o texto, o que o Assistir faria e se a
+teste; `--front nimbo` é a do próprio app) e `--games <janela,janela>` diz quais janelas eles podem achar
+como "o jogo aberto". Num teste de atalho o app só enxerga essas janelas, também na escolha do que
+transmitir. `--log-alerts` imprime uma linha por aviso de live (o texto, o que o Assistir faria e se a
 notificação do Windows iria) e não mostra notificação de verdade. `--idle-after <segundos>` encurta o prazo do
 ausente automático e `--idle-window` conta só o que acontece na janela de teste. As escolhas deste
 aparelho ficam em `preferencias.json` (`preferencias-emulador.json` nos emuladores), ao lado da sessão.

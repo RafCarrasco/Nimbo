@@ -46,6 +46,8 @@ const FRONT_FOR: Duration = Duration::from_secs(3);
 const HEARD: u32 = WM_APP + 1;
 /// Um toque de teste (`--press`): a janela "da frente" vem junto, em vez da de verdade.
 const TEST_PRESS: u32 = WM_APP + 2;
+/// Num toque de teste, "a janela da frente é a do próprio Nimbo" (`--front nimbo`).
+pub const OWN_WINDOW: isize = -1;
 
 /// Ctrl, Alt e Shift, na ordem em que entram no atalho.
 const MODIFIERS: [&str; 3] = ["Ctrl", "Alt", "Shift"];
@@ -86,7 +88,8 @@ impl Shortcut {
         match self {
             Self::Screen => {
                 "Começa ou encerra a sua transmissão. Começa pela janela em que você está, sem \
-                 sair dela; com o próprio Nimbo na frente, abre a escolha do que mostrar."
+                 sair dela. Com o próprio Nimbo na frente, começa pelo jogo que estiver aberto; \
+                 sem jogo aberto, abre a escolha do que mostrar."
             }
             Self::Leave => "Desconecta você do canal em que está.",
             Self::Show => "Traz a janela do Nimbo para a frente.",
@@ -427,6 +430,16 @@ fn front_now() -> (isize, u32) {
     (window.0 as isize, process_of(window.0 as isize))
 }
 
+/// A janela "da frente" de um toque de teste e o processo dela: a que o teste indicou, ou a do
+/// próprio Nimbo (`OWN_WINDOW`).
+fn test_front(window: isize) -> (isize, u32) {
+    if window == OWN_WINDOW {
+        (window, std::process::id())
+    } else {
+        (window, process_of(window))
+    }
+}
+
 /// O processo de uma janela (0 para janela que não existe).
 fn process_of(window: isize) -> u32 {
     let mut pid = 0u32;
@@ -453,6 +466,25 @@ impl Press {
     /// outro lugar: melhor perguntar o que transmitir).
     pub fn front(&self) -> Option<(isize, u32)> {
         (self.front.0 != 0 && self.at.elapsed() < FRONT_FOR).then_some(self.front)
+    }
+
+    /// O próprio Nimbo estava na frente ao apertar.
+    pub fn own(&self) -> bool {
+        self.front.1 == std::process::id()
+    }
+}
+
+/// Por que o atalho de transmitir abriu a escolha em vez de começar direto, para um aviso na tela
+/// (`whyPicker` em `src/lib/shortcuts.ts`). Quem aperta o atalho espera a live, não uma lista:
+/// sem o motivo, parece defeito. `own`: o Nimbo estava na frente no toque; `games`: quantos jogos
+/// diferentes estavam abertos (com um só a escolha nem abre).
+pub fn why_picker(own: bool, games: usize) -> &'static str {
+    match (own, games) {
+        (false, _) => "O atalho não achou o que transmitir na janela em foco. Escolha aqui.",
+        (true, 0) => "Atalho com o Nimbo em foco e nenhum jogo aberto: escolha o que transmitir.",
+        (true, _) => {
+            "Atalho com o Nimbo em foco e mais de um jogo aberto: escolha o que transmitir."
+        }
     }
 }
 
@@ -498,7 +530,7 @@ impl Hotkeys {
                                 let front = if message.message == TEST_PRESS {
                                     // Nos testes a janela vem no pedido: a de verdade é de
                                     // quem está usando o computador e nunca é consultada.
-                                    (message.lParam.0, process_of(message.lParam.0))
+                                    test_front(message.lParam.0)
                                 } else {
                                     front_now()
                                 };
@@ -784,6 +816,35 @@ mod tests {
         assert_eq!(press((0, 0), Duration::ZERO).front(), None);
         assert_eq!(press((10, 100), FRONT_FOR).front(), None);
         assert_eq!(process_of(0), 0);
+        // O próprio Nimbo na frente: a janela vale (não é ela que vai ao ar, mas diz onde a pessoa
+        // estava), também no toque de teste que pede "a do Nimbo".
+        let own = std::process::id();
+        assert!(press((10, own), Duration::ZERO).own());
+        assert!(!press((10, 100), Duration::ZERO).own());
+        assert!(!press((0, 0), Duration::ZERO).own());
+        assert_eq!(test_front(OWN_WINDOW), (OWN_WINDOW, own));
+        assert_eq!(test_front(0), (0, 0));
+        assert!(
+            press(test_front(OWN_WINDOW), Duration::ZERO)
+                .front()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_picker_says_why_it_opened() {
+        // Os dois textos do site; com mais de um jogo aberto o nativo sabe dizer.
+        let other = "O atalho não achou o que transmitir na janela em foco. Escolha aqui.";
+        assert_eq!(why_picker(false, 0), other);
+        assert_eq!(why_picker(false, 2), other);
+        assert_eq!(
+            why_picker(true, 0),
+            "Atalho com o Nimbo em foco e nenhum jogo aberto: escolha o que transmitir."
+        );
+        assert_eq!(
+            why_picker(true, 2),
+            "Atalho com o Nimbo em foco e mais de um jogo aberto: escolha o que transmitir."
+        );
     }
 
     #[test]
