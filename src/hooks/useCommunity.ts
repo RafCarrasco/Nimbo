@@ -538,7 +538,8 @@ export function usePeople(ids: string[], enabled: boolean) {
   }, [profiles, avatars, nicks, presence, key]);
 }
 
-export type RoomPresence = { members: string[]; streams: Broadcasts };
+// known: a lista de lives do canal já chegou do banco (antes disso, vazio não quer dizer "sem lives").
+export type RoomPresence = { members: string[]; streams: Broadcasts; known?: boolean };
 
 // Presença de cada canal visível na barra lateral. Escuta apenas members e streams (nunca a sala
 // inteira, que incluiria a sinalização). Canais sem permissão são recusados pelas regras e ficam vazios.
@@ -547,21 +548,22 @@ export function useRoomsPresence(channelIds: string[]) {
   const key = [...channelIds].sort().join('|');
   useEffect(() => {
     const ids = key ? key.split('|') : [];
-    const patch = (id: string, field: keyof RoomPresence, value: unknown) =>
+    const patch = (id: string, changes: Partial<RoomPresence>) =>
       setPresence((prev) => ({
         ...prev,
-        [id]: { ...(prev[id] ?? { members: [], streams: {} }), [field]: value },
+        [id]: { ...(prev[id] ?? { members: [], streams: {} }), ...changes },
       }));
     const unsubs = ids.flatMap((id) => [
       onValue(
         ref(db, `rooms/${id}/members`),
-        (s) => patch(id, 'members', Object.keys(s.val() || {})),
-        () => patch(id, 'members', []),
+        (s) => patch(id, { members: Object.keys(s.val() || {}) }),
+        () => patch(id, { members: [] }),
       ),
       onValue(
         ref(db, `rooms/${id}/streams`),
-        (s) => patch(id, 'streams', parseBroadcasts(s.val())),
-        () => patch(id, 'streams', {}),
+        (s) => patch(id, { streams: parseBroadcasts(s.val()), known: true }),
+        // Leitura recusada (acesso retirado): se o canal voltar, o que estiver no ar não é novidade.
+        () => patch(id, { streams: {}, known: false }),
       ),
     ]);
     return () => unsubs.forEach((u) => u());

@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Check, Crown, Eye, LogOut, Moon, MoreHorizontal, Pencil, Radio, Shield, Smile, UserPen, X } from 'lucide-react';
+import { Bell, BellOff, Check, Crown, Eye, LogOut, Moon, MoreHorizontal, Pencil, Radio, Shield, Smile, UserPen, X } from 'lucide-react';
 import { STATUS_LABEL, roleLabel, type CommunityRole, type CustomStatus, type Status } from '../community';
 import { autoIdleEnabled, IDLE_MINUTES, setAutoIdleEnabled } from '../hooks/useAutoIdle';
 import { px } from '../lib/appearance';
+import { BELL_LABEL } from '../lib/liveAlerts';
 import { Avatar } from './Avatar';
 import { ago, type Person } from './MemberList';
 import { StatusDot } from './StatusDot';
@@ -268,6 +269,8 @@ export function PersonCard({
   level,
   roles,
   you,
+  bell,
+  onBell,
   onWatch,
   onNick,
   onMore,
@@ -282,6 +285,9 @@ export function PersonCard({
   level?: CommunityRole;
   roles: Array<{ id: string; name: string; color: string }>;
   you: boolean;
+  // O sino da pessoa (avisar das lives dela) e a troca dele; no próprio cartão não há sino.
+  bell: boolean;
+  onBell?: () => void;
   // Ações: cada uma só vem quando faz sentido para quem está olhando.
   onWatch?: () => void;
   onNick?: () => void;
@@ -388,7 +394,7 @@ export function PersonCard({
           )}
         </div>
       )}
-      {(onWatch || onNick || onMore || onEdit) && (
+      {(onWatch || onBell || onNick || onMore || onEdit) && (
         <div className="profile-box">
           {onWatch && (
             <button className="menu-item" onClick={onWatch}>
@@ -396,6 +402,20 @@ export function PersonCard({
                 <Eye size={15} />
               </span>
               <span className="menu-text">Assistir live</span>
+            </button>
+          )}
+          {onBell && (
+            <button role="menuitemcheckbox" aria-checked={bell} className="menu-item status-choice" onClick={onBell}>
+              <span className="menu-icon">{bell ? <Bell size={15} /> : <BellOff size={15} />}</span>
+              <span className="status-text">
+                <span>{BELL_LABEL}</span>
+                <small>
+                  {bell
+                    ? 'Você é avisado quando esta pessoa começa uma live na categoria em que você está conectado.'
+                    : 'Sino desligado: as lives desta pessoa não geram aviso para você.'}
+                </small>
+              </span>
+              <span className={'menu-check' + (bell ? ' on' : '')}>{bell && <Check size={13} />}</span>
             </button>
           )}
           {onEdit && (

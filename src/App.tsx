@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { desktop, type NativeSource } from './desktop';
 import {
   activeCustom,
@@ -41,7 +41,18 @@ import { frontSource } from './live/native';
 import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
+import {
+  BELL_LABEL,
+  bellOn,
+  bellStore,
+  firstInAWhile,
+  liveAlertsEnabled,
+  notifyAway,
+  setBell,
+  startedLives,
+} from './lib/liveAlerts';
 import { startShortcuts, type ShortcutAction } from './lib/shortcuts';
+import { playSound } from './lib/sounds';
 import { LoadingScreen, LoginScreen, NicknameScreen, PendingScreen } from './components/AuthScreens';
 import { Sidebar } from './components/Sidebar';
 import { DownloadApp } from './components/DownloadApp';
@@ -345,6 +356,28 @@ function Community({ uid, email }: { uid: string; email: string }) {
     [data.profiles],
   );
 
+  // Aviso de uma live que começou: na tela, com o botão Assistir, e como notificação do sistema quando o
+  // Nimbo está atrás de outro programa. O sino desligado no cartão da pessoa tira os avisos dela. Devolve
+  // se avisou.
+  const quiet = status === 'dnd';
+  const alertLive = useCallback(
+    (key: string, channelId: string, watch: () => void) => {
+      const { uid: id, kind } = parseLiveKey(key);
+      if (!bellOn(uid, id)) return false;
+      const what = kind === 'camera' ? `${nameOf(id)} ligou a webcam` : `${nameOf(id)} começou uma live`;
+      const text = channelId === room ? what : `${what} em ${data.channels[channelId]?.name || 'outro canal'}`;
+      toast.show(text, 'info', { label: 'Assistir', run: watch });
+      // Não perturbe: só o aviso da tela.
+      if (!quiet)
+        notifyAway(text, 'nimbo-live-' + key, () => {
+          void desktop?.shortcuts?.show();
+          watch();
+        });
+      return true;
+    },
+    [uid, nameOf, room, data.channels, toast, quiet],
+  );
+
   // Live que começa com você já no canal não abre sozinha: um aviso com o botão Assistir.
   const announced = useRef<{ room: string; lives: Set<string>; since: number } | null>(null);
   useEffect(() => {
@@ -363,14 +396,9 @@ function Community({ uid, email }: { uid: string; email: string }) {
     if (Date.now() - before.since < 4000) return;
     for (const key of lives) {
       if (before.lives.has(key)) continue;
-      const { uid: id, kind } = parseLiveKey(key);
-      const name = nameOf(id);
-      toast.show(kind === 'camera' ? `${name} ligou a webcam` : `${name} começou uma live`, 'info', {
-        label: 'Assistir',
-        run: () => setVisible((ids) => [...new Set([...ids, key])]),
-      });
+      alertLive(key, snapshot.room, () => setVisible((ids) => [...new Set([...ids, key])]));
     }
-  }, [snapshot.joined, snapshot.room, keysOf, nameOf, toast]);
+  }, [snapshot.joined, snapshot.room, keysOf, alertLive]);
 
   const join = useCallback(
     async (channelId: string, watch?: string) => {
@@ -389,6 +417,43 @@ function Community({ uid, email }: { uid: string; email: string }) {
     },
     [live, room, keysOf, toast],
   );
+
+  // Aviso de live dos outros canais da categoria em que esta conta está conectada (pedido do dono: só
+  // conectado nela). Fora de um canal não há aviso, e o que já estava no ar ao entrar não é novidade.
+  // "Assistir" leva a conta para o canal da live.
+  const category = snapshot.joined && room ? data.channels[room]?.categoryId || DEFAULT_CATEGORY_ID : '';
+  const nearby = useMemo(
+    () =>
+      category
+        ? allowedChannels.filter(
+            (id) => id !== room && (data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID) === category,
+          )
+        : [],
+    [category, allowedChannels, room, data.channels],
+  );
+  const heard = useRef<{ room: string; lives: Map<string, Set<string>> } | null>(null);
+  useEffect(() => {
+    if (!category) {
+      heard.current = null;
+      return;
+    }
+    if (heard.current?.room !== room) heard.current = { room, lives: new Map() };
+    const started = startedLives(
+      heard.current.lives,
+      Object.fromEntries(nearby.map((id) => [id, presence[id]?.known ? presence[id].streams : undefined])),
+    );
+    if (!liveAlertsEnabled()) return;
+    let alerted = false;
+    for (const { channelId, uid: id, kind } of started) {
+      const key = liveKey(id, kind);
+      if (id === uid || !firstInAWhile(`${channelId}/${key}`)) continue;
+      if (alertLive(key, channelId, () => void join(channelId, id))) alerted = true;
+    }
+    if (alerted && !quiet) playSound('live');
+  }, [category, room, nearby, presence, uid, alertLive, join, quiet]);
+  // O sino de cada pessoa: a tela acompanha a troca.
+  useSyncExternalStore(bellStore.subscribe, bellStore.get);
+  const toggleBell = (memberId: string) => setBell(uid, memberId, !bellOn(uid, memberId));
 
   // Desconectado ou movido pela equipe. Só entra em canal a que esta conta tem acesso: uma ordem para
   // outro lugar é ignorada (o banco também não deixaria entrar).
@@ -645,6 +710,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
           (e) => toast.error(e),
         );
     },
+    bell: { on: (memberId) => bellOn(uid, memberId), toggle: toggleBell },
     toast,
   };
   const channelName = data.channels[room]?.name || room;
@@ -658,7 +724,13 @@ function Community({ uid, email }: { uid: string; email: string }) {
   const cardMore =
     cardTarget !== null &&
     menuItems(cardTarget, uid, data, actions).some(
-      (item) => item.kind !== 'separator' && item.kind !== 'label' && item.kind !== 'custom' && item.label !== 'Assistir live' && item.label !== 'Apelido…',
+      (item) =>
+        item.kind !== 'separator' &&
+        item.kind !== 'label' &&
+        item.kind !== 'custom' &&
+        item.label !== 'Assistir live' &&
+        item.label !== 'Apelido…' &&
+        item.label !== BELL_LABEL,
     );
   return (
     <div
@@ -824,6 +896,8 @@ function Community({ uid, email }: { uid: string; email: string }) {
             .filter((r) => data.roleDefs[r] && (data.owner || data.managers[uid]?.[r]))
             .map((r) => ({ id: r, name: data.roleDefs[r].name, color: data.roleDefs[r].color }))}
           you={card.memberId === uid}
+          bell={bellOn(uid, card.memberId)}
+          onBell={card.memberId !== uid ? () => toggleBell(card.memberId) : undefined}
           onWatch={
             cardPerson!.live && cardPerson!.channelId && card.memberId !== uid
               ? () => {

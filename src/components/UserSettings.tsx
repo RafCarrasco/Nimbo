@@ -5,6 +5,13 @@ import { desktop } from '../desktop';
 import { autoIdleEnabled, IDLE_MINUTES, IDLE_WHERE, setAutoIdleEnabled } from '../hooks/useAutoIdle';
 import { loadAppearance, saveAppearance, ZOOMS, type Appearance } from '../lib/appearance';
 import {
+  liveAlertsEnabled,
+  setLiveAlertsEnabled,
+  setSystemAlertsEnabled,
+  systemAlertsEnabled,
+  systemAlertsSupported,
+} from '../lib/liveAlerts';
+import {
   pauseShortcuts,
   readKeys,
   setShortcut,
@@ -37,11 +44,13 @@ function Switch({
   title,
   hint,
   checked,
+  disabled,
   onChange,
 }: {
   title: string;
   hint: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (checked: boolean) => void;
 }) {
   return (
@@ -51,7 +60,13 @@ function Switch({
           <strong>{title}</strong>
           <small className="muted">{hint}</small>
         </span>
-        <input type="checkbox" className="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        <input
+          type="checkbox"
+          className="switch"
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
       </label>
     </div>
   );
@@ -215,6 +230,9 @@ export function UserSettings({
   const [appearance, setAppearance] = useState<Appearance>(loadAppearance);
   const [sounds, setSounds] = useState(soundsEnabled);
   const [autoIdle, setAutoIdle] = useState(autoIdleEnabled);
+  const [liveAlerts, setLiveAlerts] = useState(liveAlertsEnabled);
+  const [systemAlerts, setSystemAlerts] = useState(systemAlertsEnabled);
+  const system = desktop ? 'do Windows' : 'do sistema';
 
   const look = (next: Appearance) => {
     setAppearance(next);
@@ -342,6 +360,36 @@ export function UserSettings({
                     setSounds(on);
                     if (on) playSound('join');
                   }}
+                />
+                <Switch
+                  title="Aviso de live"
+                  hint="Conectado num canal, você é avisado quando alguém começa uma live em outro canal da mesma categoria. Sem estar conectado, o Nimbo não avisa. Para não ser avisado de uma pessoa, desligue o sino no cartão dela."
+                  checked={liveAlerts}
+                  onChange={(on) => {
+                    setLiveAlertsEnabled(on);
+                    setLiveAlerts(on);
+                  }}
+                />
+                <Switch
+                  title={`Notificação ${system}`}
+                  hint={
+                    systemAlertsSupported()
+                      ? `Com o Nimbo minimizado ou atrás de outro programa, o aviso de live aparece também como notificação ${system}. Em não perturbe, não aparece.`
+                      : 'Este aparelho não mostra notificações de páginas.'
+                  }
+                  checked={systemAlerts}
+                  disabled={!systemAlertsSupported()}
+                  onChange={(on) =>
+                    void setSystemAlertsEnabled(on).then((ok) => {
+                      setSystemAlerts(ok);
+                      if (on && !ok)
+                        toast.info(
+                          desktop
+                            ? 'O Windows não deixou o Nimbo mostrar notificações.'
+                            : 'As notificações do Nimbo estão bloqueadas neste navegador. Libere no cadeado ao lado do endereço e ligue de novo.',
+                        );
+                    })
+                  }
                 />
                 <Switch
                   title="Ausente automático"

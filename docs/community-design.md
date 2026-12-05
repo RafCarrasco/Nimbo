@@ -133,8 +133,23 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   navegador, que a janela do app no Windows pode tomar para si.
 - **Configurações da pessoa** (`UserSettings.tsx`): um lugar só, aberto pela engrenagem do rodapé, por "Editar
   perfil" e pelo botão de configurações da transmissão. Abas: Meu perfil (vai para o banco, com rascunho e barra
-  de salvar), Aparência, Avisos e status (sons e ausente automático), Transmissão e Atalhos. Fora o perfil, tudo fica
-  guardado no aparelho (`localStorage`) e vale na hora.
+  de salvar), Aparência, Avisos e status (sons, aviso de live, notificação do sistema e ausente automático),
+  Transmissão e Atalhos. Fora o perfil, tudo fica guardado no aparelho (`localStorage`) e vale na hora.
+- **Aviso de live e sino por pessoa** (`lib/liveAlerts.ts`, efeitos em `App.tsx`): quem está conectado num canal
+  é avisado quando alguém começa uma live em outro canal da **mesma categoria** (pedido do dono: "só para quando
+  estou na categoria", confirmado como "só conectado nela"). Sem estar conectado, ou em outra categoria, nada é
+  avisado. O aviso é o da tela ("Fulano começou uma live em Canal", com Assistir, que leva a conta para o canal
+  da live) mais o som de live nova; no próprio canal continua o aviso que já existia. Vem dos `streams` que a
+  barra lateral já escuta (`useRoomsPresence`, campo `known` = a lista do canal já chegou): o que estava no ar
+  ao entrar, ou quando a lista de um canal chega, não é novidade (`startedLives`), e a mesma live avisada de
+  novo em menos de 30 s conta uma vez (`firstInAWhile`). Nada é gravado no banco e nenhuma regra muda.
+  - **Sino**: no cartão da pessoa e no menu do botão direito ("Avisar das lives"). Vem ligado; desligado, as
+    lives daquela pessoa não geram aviso nenhum para esta conta, nem no próprio canal. Fica no aparelho, por
+    conta (`nimbo.liveAlerts.muted`).
+  - **Notificação do sistema** (desligada até a pessoa ligar em Avisos e status, porque precisa da permissão):
+    com o Nimbo minimizado ou atrás de outro programa, o aviso de live aparece também como notificação (API
+    `Notification` da página, sem som próprio). Clicar traz o Nimbo e faz o mesmo que Assistir. Em não
+    perturbe não há som nem notificação, só o aviso da tela.
 - **Atalhos globais** (app 0.6.0 em diante; `lib/shortcuts.ts`, aba Atalhos de `UserSettings.tsx`,
   `desktop/rust-app/src/shortcuts.rs`): teclas que valem com o Nimbo atrás de outro programa. Ações: transmitir
   a tela, webcam, sair do canal e mostrar o Nimbo; nenhuma vem com atalho. A pessoa clica no botão da ação e

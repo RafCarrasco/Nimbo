@@ -1,6 +1,7 @@
 import {
   ArrowRightLeft,
   Ban,
+  Bell,
   Eye,
   FolderPlus,
   Pencil,
@@ -26,6 +27,7 @@ import {
   type CommunityRole,
 } from '../community';
 import type { CommunityData } from '../hooks/useCommunity';
+import { BELL_LABEL } from '../lib/liveAlerts';
 import type { MenuItem } from '../ui/ContextMenu';
 import type { SettingsTarget } from './ChannelSettings';
 
@@ -53,6 +55,8 @@ export type MenuActions = {
   block: (memberId: string, roleId: string) => void;
   // Abre o cartão de perfil da pessoa onde o menu estava.
   profile?: (memberId: string) => void;
+  // O sino da pessoa: avisar ou não das lives dela (lib/liveAlerts.ts).
+  bell: { on: (memberId: string) => boolean; toggle: (memberId: string) => void };
   toast: { success: (text: string) => void; error: (e: unknown) => void };
 };
 
@@ -153,6 +157,14 @@ function memberItems(
     items.push({ label: 'Ver perfil', icon: <UserRound size={15} />, onSelect: () => profile(memberId) });
   if (live && channelId && !self)
     items.push({ label: 'Assistir live', icon: <Eye size={15} />, onSelect: () => act.watch(channelId, memberId) });
+  if (name && !self)
+    items.push({
+      label: BELL_LABEL,
+      icon: <Bell size={15} />,
+      checked: act.bell.on(memberId),
+      hint: 'O sino desta pessoa: sem ele, as lives dela não geram aviso para você',
+      onSelect: () => act.bell.toggle(memberId),
+    });
 
   // A pessoa está num canal que a equipe enxerga: mover para outro canal ou desconectar. O proprietário
   // não recebe ordem (o banco recusa); o nível dele só o próprio proprietário conhece.
