@@ -526,6 +526,7 @@ Peças novas:
 | N17 | Aviso de live por categoria e sino por pessoa (PR 48 do site) | **Feito, sem teste com janela** (05/12/2026): conectada num canal, a conta é avisada das lives que começam nos outros canais da mesma categoria, com Assistir; sino por pessoa no cartão e no menu; os interruptores "Aviso de live" e "Notificação do Windows". Testes unitários, `selftest` e duas e três contas no emulador, sem janela; o que é desenhado e a notificação de verdade não foram testados. Sem som (o nativo não toca sons). Detalhes abaixo |
 | N18 | O que a 0.6.2 do app oficial mudou (PR 49 do site) | **Feito, sem teste com janela** (05/12/2026): atalho só escutado passa a valer também com o próprio Nimbo na frente (o app desfaz o pedido de teclado "cru" que a biblioteca de janela faz). O defeito da notificação do Windows era do WebView2 e não existe aqui. Um teste de unidade no Windows de verdade, sem janela; o caso em si (tecla de verdade com o Nimbo em foco) não foi testado nem medido no nativo. Detalhes abaixo |
 | N19 | Atalho que disparava ao ser gravado (PR 50 do site) | **Feito** (05/12/2026): depois de gravar, os atalhos só voltam a valer quando a tecla gravada é solta (teto de 4 s; perder o foco também encerra). Testes unitários e quatro casos na janela de teste, com a tecla "segurada" como evento dentro do app; com uma tecla de verdade segurada no teclado não foi testado. Detalhes abaixo |
+| N20 | A janela de teste pedia a frente ao entrar | **Corrigido** (05/12/2026): toda entrada pedia a frente para a janela, e no Windows a biblioteca de janela faz isso com um toque de ALT por software e `SetForegroundWindow`. Valia também para a conta de teste: os testes com janela feitos desde 15/11 tiravam o foco de quem usava o computador. Agora só quem volta do navegador pede a frente, e janela de teste nunca. Teste de unidade e medição por fora (150 s de amostras, nenhuma com a janela de teste na frente). Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -889,9 +890,12 @@ Como foi testado:
 - Testes unitários (61 na janela, 2 novos; fmt e clippy `-D warnings` limpos): a pausa segue com a tecla no
   fundo, inclusive depois de 1,5 s; acaba ao soltar, ao perder o foco e no teto de 4 s; a repetição da tecla
   gravada é engolida, a soltura e as outras teclas não.
-- Na janela de teste (emulador, fora da tela e sem foco roubado), com a tecla "segurada" como evento dentro
-  do app (`segurar-tecla` e `soltar-tecla` do `--clicks`) e os apertos de atalho por `--press`. Nada tocou no
-  teclado de verdade. Gravando Ctrl+Alt+Shift+F24 em "Transmitir a tela":
+- Na janela de teste (emulador, fora da tela), com a tecla "segurada" como evento dentro do app
+  (`segurar-tecla` e `soltar-tecla` do `--clicks`) e os apertos de atalho por `--press`. Na primeira rodada
+  o app de teste ainda pedia a frente ao entrar (um toque de ALT por software e o foco do teclado; ver "A
+  janela de teste pedia a frente ao entrar"). Os quatro casos foram repetidos depois da correção, sem a
+  janela tomar a frente e sem nada tocar no teclado de verdade, com o mesmo resultado. Gravando
+  Ctrl+Alt+Shift+F24 em "Transmitir a tela":
 
 | Caso | Resultado |
 | --- | --- |
@@ -905,6 +909,50 @@ registrado. Os testes deste app nunca simulam teclado nem mouse na máquina de q
 conferido é a regra (os atalhos só são registrados depois de a tecla ser solta), não a repetição do Windows.
 Para conferir à mão: gravar um atalho em "Transmitir a tela" segurando a combinação por um segundo e meio;
 a escolha do que transmitir não pode abrir, nem durante nem ao soltar, e um toque seguinte tem de abrir.
+
+### A janela de teste pedia a frente ao entrar (05/12/2026)
+
+Achado ao testar o aviso de live na janela: com "Notificação do Windows" ligada, o registro do teste dizia
+que a notificação não iria, porque a janela de teste se via em foco.
+
+Causa. Desde 15/11/2026 (commit `894f251`), toda entrada bem-sucedida pedia a frente para a janela
+(`ViewportCommand::Focus`). O pedido foi escrito para quem volta do navegador depois do login do Google, mas
+era feito também ao retomar a sessão guardada e ao entrar com a conta de teste (`--dev-user`). No Windows a
+biblioteca de janela (winit 0.30.13, `focus_window`) atende a esse pedido apertando e soltando ALT por
+software (`SendInput`) e chamando `SetForegroundWindow`.
+
+O que isso quer dizer para os testes feitos até aqui: toda janela de teste aberta com `--dev-user`, mesmo
+fora da tela e aberta sem foco (`--position`), dava um toque de ALT por software ao entrar e ficava com o
+foco do teclado até fechar. Nada aparecia na tela, mas o programa que estava na frente perdia o foco durante
+o teste. Onde este documento diz "sem foco" ou "nada tocou no teclado" sobre testes com janela, isso vale
+para a abertura da janela e para o roteiro de cliques, não para esse pedido. Não foi medido por fora com o
+app antigo (seria repetir o defeito de propósito): o que há é o código do winit, a janela de teste se
+dizendo em foco e a medição depois da correção.
+
+Correção:
+
+- Só pede a frente quem entrou pelo navegador. Retomar a sessão guardada ao abrir o Nimbo e entrar com a
+  conta de teste não pedem mais: se a pessoa abriu o Nimbo e já foi para outro programa, ele não pula na
+  frente quando a sessão volta.
+- Janela de teste (`--position`) e teste de atalhos (`--press`) nunca pedem a frente, em nenhum caminho
+  (`Args::may_take_front`, usado por `take_front` e `come_forward`).
+- Para o egui, o roteiro `--clicks` vale como janela em foco (`Script::feed`), só dentro do app: sem isso
+  uma tecla segurada pelo roteiro não conta e a gravação de um atalho é cancelada na hora.
+
+Como foi testado (sem jogo na frente):
+
+- Um teste de unidade novo (62 na janela; fmt e clippy `-D warnings` limpos): a janela comum pode pedir a
+  frente; a de `--position` e a de `--press`, não.
+- Medido por fora, com o binário corrigido: um programa à parte leu, uma vez por segundo, qual programa
+  estava na frente durante os testes com janela. Em 150 segundos de amostras (oito aberturas do app de
+  teste), a janela de teste não esteve na frente nenhuma vez.
+- Por dentro: com "Notificação do Windows" ligada pelo roteiro, o registro passou de `"notificacao": false`
+  (antes) para `"notificacao": true` (a janela sabe que não está na frente).
+- Os quatro casos da tecla segurada e os cliques do aviso de live foram repetidos com o binário corrigido,
+  com o mesmo resultado.
+
+Não testado: a volta do navegador depois do login de verdade do Google (continua pedindo a frente, pelo
+mesmo comando de antes); abrir o Nimbo com sessão guardada e trocar de programa antes de a sessão voltar.
 
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
@@ -979,7 +1027,9 @@ cargo run --release --manifest-path desktop/rust-ui/Cargo.toml -- --dev-user b -
 ```
 
 `--broadcast` recebe o identificador da janela no Windows; `--position x,y` abre a janela do app onde for
-pedido (os testes usam fora da tela); `--stats` imprime os números a cada 2 s; `--cpu-video` troca o desenho
+pedido (os testes usam fora da tela; aberta assim ela não recebe o foco nem pede a frente, e o roteiro
+`--clicks` vale como janela em foco só dentro do app); `--stats` imprime os números a cada 2 s;
+`--cpu-video` troca o desenho
 pela conversão na CPU. Outro par de emuladores (para dois testes não dividirem o banco) entra por
 `NIMBO_EMULATOR_DB` e `NIMBO_EMULATOR_AUTH` (`host:porta`).
 

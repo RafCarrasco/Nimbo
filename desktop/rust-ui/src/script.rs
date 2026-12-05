@@ -119,6 +119,10 @@ impl Script {
 
     /// Chamado antes de cada quadro: põe na entrada o que está na hora.
     pub fn feed(&mut self, input: &mut RawInput) {
+        // A janela de teste abre sem foco e nunca o pede (tiraria o de quem usa o computador). Para
+        // o egui, o roteiro vale como a janela em foco: sem isso uma tecla segurada não conta e
+        // gravar um atalho é cancelado na hora. Só dentro do app; o Windows não fica sabendo.
+        input.focused = true;
         if self.frames.is_empty()
             && let Some((at, _)) = self.steps.front()
             && self.started.elapsed() >= *at

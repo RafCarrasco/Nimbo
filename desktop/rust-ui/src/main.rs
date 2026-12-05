@@ -118,7 +118,8 @@ fn main() -> eframe::Result {
             "--people" => args.people = Some(true),
             "--no-people" => args.people = Some(false),
             // Onde abrir a janela ("x,y") e de que tamanho ("largura,altura"): os testes abrem fora da
-            // tela, para não aparecer para quem está usando o computador.
+            // tela, para não aparecer para quem está usando o computador. Aberta assim a janela não
+            // recebe o foco nem o pede depois (`Args::may_take_front`).
             "--position" => position = list.next().and_then(|text| pair(&text)),
             "--size" => size = list.next().and_then(|text| pair(&text)).unwrap_or(size),
             _ => {}
@@ -139,6 +140,7 @@ fn main() -> eframe::Result {
         .with_icon(icon);
     if let Some(at) = position {
         viewport = viewport.with_position(at).with_active(false);
+        args.background = true;
     }
     let options = eframe::NativeOptions {
         viewport,

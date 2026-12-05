@@ -126,6 +126,8 @@ pub struct Args {
     /// Imprime cada aviso de live (uma linha de JSON) e não mostra notificação do Windows de
     /// verdade: os testes não podem pôr nada na tela de quem usa o computador.
     pub log_alerts: bool,
+    /// Janela de teste, aberta fora da tela e sem foco (`--position`): nunca pede a frente.
+    pub background: bool,
     /// A tela cheia fica só dentro da janela (os testes não podem cobrir o monitor de quem usa).
     pub windowed_fullscreen: bool,
     /// Convite de um grupo (o link ou só o código), como abrir `?convite=` no site.
@@ -137,6 +139,14 @@ pub struct Args {
     /// O ausente automático conta só o que acontece na janela do app (o roteiro de cliques conta como
     /// mexer), em vez do computador inteiro: os testes não dependem de quem está usando a máquina.
     pub idle_window: bool,
+}
+
+impl Args {
+    /// Se a janela pode pedir a frente. Num teste nunca: nem na janela aberta fora da tela
+    /// (`--position`), nem com toques de atalho de teste (`--press`).
+    pub fn may_take_front(&self) -> bool {
+        !self.background && self.press.is_none()
+    }
 }
 
 const PRODUCTION_SITE: &str = "https://golive-ad118.web.app";
@@ -846,13 +856,17 @@ impl Nimbo {
             match msg {
                 Msg::SignedIn(result) => {
                     self.signing_in = false;
-                    self.in_browser = false;
+                    let from_browser = std::mem::take(&mut self.in_browser);
                     match result {
                         Ok(session) => {
                             self.remember(&session);
                             self.signed_in(ctx, session);
-                            // Volta para a frente: a pessoa estava no navegador.
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            // Volta para a frente só de quem entrou pelo navegador: a pessoa estava
+                            // lá. Retomar a sessão guardada ou entrar com a conta de teste não pede
+                            // a frente (ver `take_front`).
+                            if from_browser {
+                                self.take_front(ctx);
+                            }
                         }
                         Err(error) => self.error = error.unwrap_or_default(),
                     }
@@ -1395,11 +1409,19 @@ impl Nimbo {
         actions
     }
 
-    /// Traz a janela do Nimbo para a frente. Nos testes (`--press`) só diz que traria: tiraria o
-    /// foco de quem usa o computador.
+    /// Traz a janela do Nimbo para a frente. Nos testes só diz que traria (ver `take_front`).
     fn come_forward(&self, ctx: &egui::Context) {
-        if self.args.press.is_none() {
+        if self.args.may_take_front() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        self.take_front(ctx);
+    }
+
+    /// Pede a frente para a janela do Nimbo. No Windows a biblioteca de janela faz isso apertando
+    /// ALT por software e chamando `SetForegroundWindow`; num teste isso mexeria no teclado e
+    /// tiraria o foco de quem usa o computador, então ali o pedido não é feito.
+    fn take_front(&self, ctx: &egui::Context) {
+        if self.args.may_take_front() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
@@ -3538,4 +3560,24 @@ fn ghost_button(ui: &mut Ui, label: &str) -> bool {
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_window_never_asks_for_the_front() {
+        assert!(Args::default().may_take_front());
+        let off_screen = Args {
+            background: true,
+            ..Args::default()
+        };
+        assert!(!off_screen.may_take_front());
+        let presses = Args {
+            press: Some("1000:screen".to_owned()),
+            ..Args::default()
+        };
+        assert!(!presses.may_take_front());
+    }
 }
