@@ -13,6 +13,7 @@ import {
   systemAlertsSupported,
 } from '../lib/liveAlerts';
 import {
+  holdShortcutsUntilReleased,
   pauseShortcuts,
   readKeys,
   setShortcut,
@@ -97,6 +98,8 @@ function Shortcuts() {
       const keys = readKeys(e);
       if ('held' in keys) return setHeld(keys.held);
       if ('error' in keys) return setRefused(keys.error);
+      // A tecla ainda está no fundo: os atalhos só voltam quando ela for solta (senão o atalho novo disparava).
+      holdShortcutsUntilReleased(e.code);
       const taken = setShortcut(recording, keys.accelerator);
       if (taken) toast.info(`${shortcutName(taken)} ficou sem atalho: a combinação agora é de ${shortcutName(recording)}.`);
       stop();

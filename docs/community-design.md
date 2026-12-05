@@ -165,7 +165,10 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   sozinha; nunca a tecla Windows; só teclas com o mesmo nome em qualquer teclado. A página ainda recusa as
   combinações que quase todo programa usa (Ctrl+C, Alt+F4...), porque o Windows aceitaria e elas parariam de
   funcionar no computador inteiro. Gravando, os atalhos ficam em pausa (senão o atalho antigo dispararia em vez
-  de ser lido). Ao sair da conta o app solta as teclas. No navegador a aba só explica: uma página não enxerga o
+  de ser lido), e a pausa só acaba quando a tecla recém-gravada é solta (`holdShortcutsUntilReleased`; teto de
+  4 s): registrado com a tecla ainda no fundo, o atalho novo era disparado pela repetição do teclado, e quem
+  segurava a combinação meio segundo via a escolha do que transmitir abrir no meio da configuração (medido em
+  05/12/2026). Ao sair da conta o app solta as teclas. No navegador a aba só explica: uma página não enxerga o
   teclado fora dela.
   - **Tecla que já tem dono** (app 0.6.1, pedido do dono: "tem que deixar"): quando o Windows não deixa
     registrar (o F12, reservado ao depurador, ou uma combinação que outro programa já pegou), o app passa a só
