@@ -524,6 +524,7 @@ Peças novas:
 | N15 | Paridade com o site, PRs 42 a 46 (app oficial 0.6.0) | **Feito no emulador** (04/12/2026): mover e desconectar, emoji e ordem de canais e categorias, ausente automático, perfil e cartão da pessoa, configurações num lugar só (aparência, avisos, transmissão), tela do primeiro nome, boas-vindas e atalhos globais. Sem o atalho da webcam (N10). Detalhes abaixo |
 | N16 | O que a 0.6.1 do app oficial mudou | **Feito, sem teste com janela** (04/12/2026): o atalho de transmitir começa pela janela da frente, tecla que já tem dono pode ser atalho (o app só escuta) e invisível fica offline na barra de pessoas mesmo dentro de um canal. Testes unitários, `selftest` e duas contas no emulador; o que abre janela ou depende de tecla de verdade não foi testado. Detalhes abaixo |
 | N17 | Aviso de live por categoria e sino por pessoa (PR 48 do site) | **Feito, sem teste com janela** (05/12/2026): conectada num canal, a conta é avisada das lives que começam nos outros canais da mesma categoria, com Assistir; sino por pessoa no cartão e no menu; os interruptores "Aviso de live" e "Notificação do Windows". Testes unitários, `selftest` e duas e três contas no emulador, sem janela; o que é desenhado e a notificação de verdade não foram testados. Sem som (o nativo não toca sons). Detalhes abaixo |
+| N18 | O que a 0.6.2 do app oficial mudou (PR 49 do site) | **Feito, sem teste com janela** (05/12/2026): atalho só escutado passa a valer também com o próprio Nimbo na frente (o app desfaz o pedido de teclado "cru" que a biblioteca de janela faz). O defeito da notificação do Windows era do WebView2 e não existe aqui. Um teste de unidade no Windows de verdade, sem janela; o caso em si (tecla de verdade com o Nimbo em foco) não foi testado nem medido no nativo. Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -834,6 +835,28 @@ em `HKCU` nunca foi gravado por este código numa máquina); a recusa do Windows
 atrás de outro programa" e o não perturbe segurando a notificação no app rodando; a live de webcam vinda do
 site. Para rodar esses testes sem pôr nada na tela de quem usa, `--log-alerts` imprime cada aviso (o texto,
 o que o Assistir faria e se a notificação iria) e não mostra notificação de verdade.
+
+### O que a 0.6.2 do app oficial mudou, no nativo (05/12/2026)
+
+Dois defeitos achados ao testar a 0.6.1 dentro do app oficial (commit `9fbb6e8`, PR 49 do site; ainda fora
+do `main` quando isto foi escrito). Só o primeiro diz respeito ao nativo.
+
+| Parte | No nativo |
+| --- | --- |
+| Atalho só escutado com o próprio Nimbo na frente | No app oficial, atalho só escutado (o F12, ou uma combinação que outro programa já registrou) não fazia nada com a janela do próprio app em foco. Causa medida lá: a biblioteca de janela (tao) pede ao Windows o teclado "cru" (raw input), e com esse pedido de pé o Windows não chama o gancho de teclado do programa que está em foco. O winit, que o nativo usa pelo eframe, faz o mesmo pedido ao abrir (`register_all_mice_and_keyboards_for_raw_input`, `DeviceEvents::WhenFocused`). O nativo agora desfaz o pedido logo que abre (`listen::release_raw_input`: `RegisterRawInputDevices` com `RIDEV_REMOVE` para o teclado e o mouse). É o que o `listen_device_events(DeviceEvents::Never)` do winit faz; o eframe não dá acesso ao laço de eventos para chamá-lo, e o pedido vale para o programa inteiro, então é desfeito direto no Windows. O app não usa esses eventos: o que deixa de chegar é o movimento "cru" do mouse (`egui::Event::MouseMoved`), que nenhuma tela lê |
+| Notificação do Windows voltava para desligada | Não existe no nativo. Lá era o WebView2 negando a permissão sozinho; aqui o `notify.rs` fala direto com o Windows, e a opção não depende de versão |
+
+Como foi testado: um teste novo (59 na janela; fmt e clippy `-D warnings` limpos), de verdade no Windows mas
+sem janela, sem tecla e sem gancho. O programa de teste pede o teclado e o mouse "crus" como a biblioteca de
+janela, confere pelo Windows (`GetRegisteredRawInputDevices`) que os dois pedidos estão de pé, chama
+`release_raw_input`, confere que não sobrou nenhum e que desfazer de novo não é erro. O pedido é só do
+programa de teste, que nunca tem o foco: nada chega a ele e nada muda para os outros programas.
+
+Não testado: o caso em si, a tecla que outro programa segura (ou o F12) apertada com a janela do nativo em
+foco. Precisa da janela na frente e de uma tecla de verdade; o dono estava jogando em tela cheia, e os
+testes nunca simulam teclado. Também **não foi medido no nativo que o defeito existia**: a correção vem do
+que foi medido no app oficial e de o winit fazer o mesmo pedido que o tao. Para conferir à mão: F12 como
+atalho de transmitir a tela, clicar na janela do Nimbo e apertar F12; a escolha do que transmitir deve abrir.
 
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 

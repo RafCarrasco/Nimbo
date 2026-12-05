@@ -585,6 +585,11 @@ impl Nimbo {
         };
         let videos = Videos::new(cc.wgpu_render_state.as_ref(), args.cpu_video);
         let prefs = prefs::load(project.emulator);
+        // A biblioteca de janela pede ao Windows o teclado e o mouse "crus", que o app não usa. Com
+        // esse pedido de pé, atalho só escutado (o F12, tecla que outro programa já pegou) não
+        // faria nada com o próprio Nimbo na frente: o pedido é desfeito aqui, com a janela já
+        // criada.
+        crate::listen::release_raw_input();
         // Com a notificação do Windows ligada, o app se apresenta de novo ao Windows ao abrir (o
         // registro pode ter sido apagado). Nos testes, não.
         if prefs.system_alerts && !args.log_alerts {

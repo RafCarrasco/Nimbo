@@ -9,17 +9,27 @@
 //!
 //! Limite do Windows: com a janela de um programa aberto como administrador na frente, o gancho
 //! não recebe as teclas (os atalhos registrados recebem).
+//!
+//! Outro limite do Windows, este contornado: ele não chama o gancho de teclado de um programa
+//! enquanto a janela desse mesmo programa está em foco, se o programa pediu o teclado "cru" (raw
+//! input). A biblioteca de janela (winit) faz esse pedido ao abrir, sem o app usar. Por isso o app
+//! desfaz o pedido logo que abre (`release_raw_input`): sem isso, atalho só escutado não faria nada
+//! com o próprio Nimbo na frente. Foi medido no app oficial (PR 49 do site, 0.6.2), que usa a
+//! biblioteca irmã (tao) com o mesmo pedido.
 
 use std::sync::mpsc;
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRegisteredRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
@@ -147,6 +157,60 @@ pub fn set(heard: Vec<Heard>, tell: Tell) -> bool {
             false
         }
     }
+}
+
+/// Na tabela de aparelhos do Windows: a página "genérica" e, nela, o mouse e o teclado.
+const GENERIC: u16 = 1;
+const MOUSE: u16 = 2;
+const KEYBOARD: u16 = 6;
+
+/// Os pedidos de teclado e de mouse "crus" que este programa tem de pé no Windows (página e
+/// aparelho de cada um). `None` quando o Windows não respondeu.
+fn raw_requests() -> Option<Vec<(u16, u16)>> {
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    let mut count = 0u32;
+    // SAFETY: sem lista, o Windows só escreve em `count` quantos pedidos existem.
+    unsafe { GetRegisteredRawInputDevices(None, &mut count, size) };
+    let mut devices = vec![RAWINPUTDEVICE::default(); count as usize];
+    if count > 0 {
+        // SAFETY: `devices` tem lugar para `count` pedidos e vive até o fim da função.
+        let read =
+            unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
+        if read == u32::MAX {
+            return None;
+        }
+        devices.truncate(read as usize);
+    }
+    Some(
+        devices
+            .iter()
+            .map(|device| (device.usUsagePage, device.usUsage))
+            .filter(|&(page, usage)| page == GENERIC && (usage == MOUSE || usage == KEYBOARD))
+            .collect(),
+    )
+}
+
+/// Desfaz o pedido de teclado e de mouse "crus" que a biblioteca de janela faz ao abrir (o app
+/// não usa nenhum dos dois). Com o pedido de pé, o Windows não chama o gancho deste módulo
+/// enquanto a janela do Nimbo está em foco. É o que o `listen_device_events(Never)` do winit faz;
+/// o eframe não dá acesso a ele, e o pedido vale para o programa inteiro, então dá para desfazer
+/// daqui. Chamado uma vez, depois de a janela existir (o winit só pede ao abrir). `true` quando
+/// não sobra pedido nenhum.
+pub fn release_raw_input() -> bool {
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    for usage in [MOUSE, KEYBOARD] {
+        let device = RAWINPUTDEVICE {
+            usUsagePage: GENERIC,
+            usUsage: usage,
+            dwFlags: RIDEV_REMOVE,
+            // Para desfazer, o Windows exige que não se diga janela nenhuma.
+            hwndTarget: HWND::default(),
+        };
+        // SAFETY: a lista é local e vive durante a chamada. Um de cada vez: se um deles não
+        // estava pedido, o outro é desfeito do mesmo jeito.
+        let _ = unsafe { RegisterRawInputDevices(&[device], size) };
+    }
+    raw_requests().is_some_and(|left| left.is_empty())
 }
 
 /// O gancho está posto agora (para o teste que o põe e tira de verdade).
@@ -298,5 +362,32 @@ mod tests {
             || -> Option<u8> { panic!("não é tecla de atalho: nem consulta os modificadores") };
         assert_eq!(ears.key(0x41, true, never), None);
         assert!(ears.down.is_empty());
+    }
+
+    /// De verdade no Windows, mas sem janela, sem tecla e sem gancho: o pedido é só deste
+    /// programa de teste, que nunca tem o foco, então nada chega a ele e nada muda para os outros
+    /// programas.
+    #[test]
+    fn the_raw_keyboard_and_mouse_the_window_library_asks_for_are_given_back() {
+        use windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS;
+        // Como a biblioteca de janela ao abrir: teclado e mouse "crus" pedidos para o programa.
+        let ask = |usage| RAWINPUTDEVICE {
+            usUsagePage: GENERIC,
+            usUsage: usage,
+            dwFlags: RAWINPUTDEVICE_FLAGS(0),
+            hwndTarget: HWND::default(),
+        };
+        let size = size_of::<RAWINPUTDEVICE>() as u32;
+        // SAFETY: a lista é local e vive durante a chamada.
+        unsafe { RegisterRawInputDevices(&[ask(MOUSE), ask(KEYBOARD)], size) }
+            .expect("o Windows aceita o pedido");
+        let mut asked = raw_requests().expect("o Windows responde");
+        asked.sort_unstable();
+        assert_eq!(asked, [(GENERIC, MOUSE), (GENERIC, KEYBOARD)]);
+        // O app desfaz os dois.
+        assert!(release_raw_input());
+        assert_eq!(raw_requests(), Some(Vec::new()));
+        // Sem pedido nenhum de pé, desfazer de novo não é erro.
+        assert!(release_raw_input());
     }
 }
