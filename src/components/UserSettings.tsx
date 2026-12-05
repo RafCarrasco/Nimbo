@@ -4,6 +4,7 @@ import { nicknameError, saveProfile, type CustomStatus, type Profile } from '../
 import { desktop } from '../desktop';
 import { autoIdleEnabled, IDLE_MINUTES, IDLE_WHERE, setAutoIdleEnabled } from '../hooks/useAutoIdle';
 import { loadAppearance, saveAppearance, ZOOMS, type Appearance } from '../lib/appearance';
+import { newer } from '../lib/changelog';
 import {
   liveAlertsEnabled,
   setLiveAlertsEnabled,
@@ -233,6 +234,9 @@ export function UserSettings({
   const [liveAlerts, setLiveAlerts] = useState(liveAlertsEnabled);
   const [systemAlerts, setSystemAlerts] = useState(systemAlertsEnabled);
   const system = desktop ? 'do Windows' : 'do sistema';
+  // No app, quem dá a permissão de notificação à página é o próprio app, do 0.6.2 em diante. Antes disso o
+  // navegador embutido nega sozinho, sem perguntar, e a opção voltaria para desligada sem explicar.
+  const systemNeedsUpdate = Boolean(desktop?.appVersion && newer('0.6.2', desktop.appVersion));
 
   const look = (next: Appearance) => {
     setAppearance(next);
@@ -373,12 +377,14 @@ export function UserSettings({
                 <Switch
                   title={`Notificação ${system}`}
                   hint={
-                    systemAlertsSupported()
-                      ? `Com o Nimbo minimizado ou atrás de outro programa, o aviso de live aparece também como notificação ${system}. Em não perturbe, não aparece.`
-                      : 'Este aparelho não mostra notificações de páginas.'
+                    systemNeedsUpdate
+                      ? 'Precisa do app 0.6.2 ou mais novo. Feche o Nimbo e abra de novo para atualizar.'
+                      : systemAlertsSupported()
+                        ? `Com o Nimbo minimizado ou atrás de outro programa, o aviso de live aparece também como notificação ${system}. Em não perturbe, não aparece.`
+                        : 'Este aparelho não mostra notificações de páginas.'
                   }
                   checked={systemAlerts}
-                  disabled={!systemAlertsSupported()}
+                  disabled={systemNeedsUpdate || !systemAlertsSupported()}
                   onChange={(on) =>
                     void setSystemAlertsEnabled(on).then((ok) => {
                       setSystemAlerts(ok);

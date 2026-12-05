@@ -19,6 +19,7 @@ mod listen;
 mod login;
 mod media;
 mod network;
+mod permission;
 mod selftest;
 mod shortcuts;
 mod sources;
@@ -74,6 +75,12 @@ fn main() -> ExitCode {
     };
 
     let run = tauri::Builder::default()
+        // O tao pede ao Windows o teclado e o mouse "crus" para a janela, coisa que o app não usa.
+        // Com esse pedido de pé, o Windows deixa de chamar a escuta de teclado do próprio app
+        // (`listen.rs`) enquanto a janela do Nimbo está em foco: atalho só escutado (o F12, tecla
+        // que outro programa já pegou) não fazia nada com o Nimbo na frente. `Always` é "sempre
+        // filtrar esses eventos": o pedido é desfeito.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         // Segunda abertura do app: traz a janela que já existe para a frente e sai.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_main(app);
@@ -204,6 +211,8 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let window = window.build()?;
     // Lives pelo navegador embutido com os mesmos caminhos de rede do app antigo (ver network.rs).
     network::open_paths(&window, origin.ascii_serialization());
+    // O aviso de live como notificação do Windows (ver permission.rs).
+    permission::notifications(&window, origin.ascii_serialization());
     Ok(())
 }
 
