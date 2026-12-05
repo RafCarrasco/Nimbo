@@ -1266,6 +1266,158 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             "ausente automático: quem para de mexer vira ausente e volta ao mexer, sem mudar a escolha; não marca transmitindo nem desligado; desfaz a marca que ficou de outro lugar",
         );
 
+        // Perfil: nome, cor do cartão, "sobre mim" e status personalizado. Só a própria conta grava;
+        // quem já lia o perfil recebe tudo junto.
+        use nimbo_core::community::CustomStatus;
+        use nimbo_core::profile;
+        let own_profile = format!("community/profiles/{}", member.uid);
+        let created = admin_get(&format!("{own_profile}/createdAt"))?;
+        let shown_name = admin_get(&format!("{own_profile}/displayName"))?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        profile::save_profile(
+            &db_x,
+            &member.uid,
+            &shown_name,
+            Some(("#3aa0ff", &format!("  {}  ", "sobre ".repeat(40)))),
+        )
+        .map_err(|e| format!("save_profile: {e}"))?;
+        let saved = admin_get(&own_profile)?;
+        if saved["accent"] != "#3aa0ff"
+            || saved["about"]
+                .as_str()
+                .map(|about| about.encode_utf16().count())
+                != Some(190)
+            || saved["createdAt"] != created
+            || saved["displayName"] != shown_name.as_str()
+        {
+            return Err(format!("o perfil não foi gravado como pedido: {saved}").into());
+        }
+        // Cor fora do formato e "sobre mim" vazio saem do perfil; o nome curto demais nem vai.
+        profile::save_profile(&db_x, &member.uid, &shown_name, Some(("vermelho", "  ")))
+            .map_err(|e| format!("save_profile: {e}"))?;
+        let saved = admin_get(&own_profile)?;
+        if !saved["accent"].is_null() || !saved["about"].is_null() {
+            return Err("cor inválida ou 'sobre mim' vazio ficaram no perfil".into());
+        }
+        if profile::save_profile(&db_x, &member.uid, "ab", None).is_ok() {
+            return Err("um nome curto demais foi aceito".into());
+        }
+        denied(
+            db_x.set(&format!("{own_profile}/accent"), json!("#3AA0FF")),
+            "cor fora do formato",
+        )?;
+        denied(
+            db_x.set(&format!("{own_profile}/about"), json!("a".repeat(191))),
+            "'sobre mim' comprido demais",
+        )?;
+        denied(
+            db_x.set(&format!("{own_profile}/custom"), json!({ "until": 5 })),
+            "status personalizado sem frase nem emoji",
+        )?;
+        denied(
+            db_x.set(
+                &format!("{own_profile}/custom"),
+                json!({ "text": "a".repeat(61) }),
+            ),
+            "frase de status comprida demais",
+        )?;
+        denied(
+            db_g.set(
+                &format!("{own_profile}/custom"),
+                json!({ "text": "de outra conta" }),
+            ),
+            "outra conta gravar o status personalizado de alguém",
+        )?;
+        denied(
+            profile::save_profile(&db_g, &member.uid, "Outro nome", Some(("#3aa0ff", ""))),
+            "outra conta editar o perfil de alguém",
+        )?;
+        profile::save_profile(
+            &db_x,
+            &member.uid,
+            &shown_name,
+            Some(("#e0489c", "Jogo à noite.")),
+        )
+        .map_err(|e| format!("save_profile: {e}"))?;
+        let until = (db_x.server_now_ms() + 3_600_000) as f64;
+        let custom = CustomStatus {
+            text: format!("  {}  ", "No trabalho ".repeat(8)),
+            emoji: "💼".into(),
+            until,
+        };
+        profile::set_custom_status(&db_x, &member.uid, Some(&custom))
+            .map_err(|e| format!("set_custom_status: {e}"))?;
+        let stored = admin_get(&format!("{own_profile}/custom"))?;
+        if stored["emoji"] != "💼"
+            || stored["until"].as_f64() != Some(until)
+            || stored["text"]
+                .as_str()
+                .map(|text| text.encode_utf16().count())
+                != Some(60)
+        {
+            return Err(format!("status personalizado gravado errado: {stored}").into());
+        }
+        // Quem divide o grupo recebe a cor, o "sobre mim" e, com a pessoa online, a frase.
+        let card_seen = || seen_by_keeper.snapshot().cards.get(&member.uid).cloned();
+        wait_until("quem divide o grupo recebe o cartão da pessoa", || {
+            card_seen().is_some_and(|card| {
+                card.accent == "#e0489c"
+                    && card.about == "Jogo à noite."
+                    && card.created_at == created.as_f64().unwrap_or(-1.0)
+                    && card
+                        .custom
+                        .is_some_and(|custom| custom.emoji == "💼" && custom.until == until)
+            })
+        })?;
+        if shown_to_keeper(&|p| p.custom.is_some()) {
+            return Err("a frase apareceu na lista com a pessoa offline".into());
+        }
+        let presence = Presence::start(&db_x, &member.uid);
+        wait_until("online, a frase aparece na lista de pessoas", || {
+            shown_to_keeper(&|p| p.online && p.custom.as_ref().is_some_and(|c| c.emoji == "💼"))
+        })?;
+        presence.stop();
+        drop(presence);
+        // Salvar o nome de novo não mexe no status personalizado; limpar apaga o nó.
+        profile::save_profile(&db_x, &member.uid, &shown_name, None)
+            .map_err(|e| format!("save_profile: {e}"))?;
+        if admin_get(&format!("{own_profile}/custom/emoji"))? != "💼"
+            || admin_get(&format!("{own_profile}/accent"))? != "#e0489c"
+        {
+            return Err("salvar só o nome apagou a cor ou o status personalizado".into());
+        }
+        profile::set_custom_status(&db_x, &member.uid, None)
+            .map_err(|e| format!("set_custom_status: {e}"))?;
+        if !admin_get(&format!("{own_profile}/custom"))?.is_null() {
+            return Err("limpar o status personalizado deixou sobra".into());
+        }
+        wait_until("o cartão perde a frase limpa", || {
+            card_seen().is_some_and(|card| card.custom.is_none())
+        })?;
+        // Prazo vencido: o app da própria pessoa apaga; o que ainda vale fica.
+        let now = db_x.server_now_ms() as f64;
+        for (until, stays) in [(now + 3_600_000.0, true), (now - 1_000.0, false)] {
+            let custom = CustomStatus {
+                text: "Com prazo".into(),
+                emoji: String::new(),
+                until,
+            };
+            profile::set_custom_status(&db_x, &member.uid, Some(&custom))
+                .map_err(|e| format!("set_custom_status: {e}"))?;
+            profile::clear_expired_custom(&db_x, &member.uid)
+                .map_err(|e| format!("clear_expired_custom: {e}"))?;
+            if admin_get(&format!("{own_profile}/custom"))?.is_null() == stays {
+                return Err(
+                    "a limpeza do status vencido apagou o que valia, ou deixou o vencido".into(),
+                );
+            }
+        }
+        step(
+            "perfil: só a própria conta grava nome, cor, 'sobre mim' e status personalizado, dentro dos limites; quem já lia o perfil recebe o cartão, e a frase só aparece com a pessoa online; o prazo vencido é limpo",
+        );
+
         // Quem enxerga quem: cada conta só conhece as pessoas dos grupos dela.
         let seen_by_other = Community::start(&db_z, &other.uid, || {});
         wait_until("o membro vê as pessoas do grupo dele", || {

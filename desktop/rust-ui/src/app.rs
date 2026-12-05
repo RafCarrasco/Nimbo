@@ -15,11 +15,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, Rect, Sense, TextureHandle, Ui, pos2, vec2};
+use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, Ui, pos2, vec2};
 use lucide_icons::Icon;
 use nimbo_core::admin::{is_system_channel, name_error};
 use nimbo_core::auth::{self, Session};
-use nimbo_core::community::{Community, DEFAULT_CATEGORY, Level, Snapshot};
+use nimbo_core::community::{Community, CustomStatus, DEFAULT_CATEGORY, Level, Snapshot};
 use nimbo_core::config::Project;
 use nimbo_core::group;
 use nimbo_core::presence::{AutoIdle, IDLE_MINUTES, PersonStatus, Presence};
@@ -30,6 +30,9 @@ use nimbo_media::viewer;
 use serde_json::json;
 
 use crate::admin::{Admin, Tab as AdminTab};
+use crate::card::{self, Card};
+use crate::clock;
+use crate::custom_status::{self, CustomDialog};
 use crate::dialogs::{Dialog, Then, Toasts, Tone};
 use crate::images::Images;
 use crate::live::{
@@ -47,6 +50,7 @@ use crate::settings::{self, Settings};
 use crate::sidebar::{Action, Connection, Drag, Hover, Sidebar};
 use crate::stage::{Stage, notice_bar};
 use crate::theme;
+use crate::user_settings::{self, UserSettings};
 use crate::video::Videos;
 use crate::widgets::{Dot, Kind, button, icon, text_field};
 
@@ -469,6 +473,16 @@ pub struct Nimbo {
     people_open: Option<bool>,
     /// Canal ou categoria que a equipe está arrastando na barra lateral.
     place_drag: Option<Drag>,
+    /// Cartão de uma pessoa aberto, e o que um clique fora acabou de fechar (clicar de novo na mesma
+    /// pessoa fecha o cartão dela, não reabre).
+    card: Option<Card>,
+    card_closed: Option<(String, Instant)>,
+    /// Caixa do status personalizado.
+    custom_dialog: Option<CustomDialog>,
+    /// Configurações da pessoa.
+    user_settings: Option<UserSettings>,
+    /// Prazo do status personalizado que este app já mandou limpar (para não repetir a gravação).
+    custom_cleared: f64,
     /// Escolhas guardadas neste aparelho.
     prefs: Prefs,
     /// Última vez que alguém mexeu na janela (o relógio do ausente automático nos testes).
@@ -556,6 +570,11 @@ impl Nimbo {
             invite_note: String::new(),
             people_open: None,
             place_drag: None,
+            card: None,
+            card_closed: None,
+            custom_dialog: None,
+            user_settings: None,
+            custom_cleared: 0.0,
             prefs,
             last_input: Arc::new(Mutex::new(Instant::now())),
         };
@@ -1056,9 +1075,26 @@ impl Nimbo {
                     self.set_fullscreen(ctx, next);
                 }
                 Action::PersonMenu { channel, uid, at } => {
+                    self.card = None;
                     self.menu = Some((MenuTarget::Person { channel, uid }, Place::new(at)))
                 }
-                Action::StatusMenu { at } => self.menu = Some((MenuTarget::Status, Place::new(at))),
+                Action::PersonCard { uid, anchor } => {
+                    // Clicar de novo em quem já está com o cartão aberto fecha (o clique fora que
+                    // fechou o cartão chega antes deste).
+                    let again = self.card.as_ref().is_some_and(|card| card.uid == uid)
+                        || self.card_closed.take().is_some_and(|(closed, at)| {
+                            closed == uid && at.elapsed() < Duration::from_millis(400)
+                        });
+                    self.menu = None;
+                    self.card = (!again).then(|| Card::new(uid, anchor));
+                }
+                Action::CustomStatus => {
+                    let current = self.snapshot().and_then(|data| self.own_custom(&data));
+                    self.custom_dialog = Some(CustomDialog::open(current.as_ref()));
+                }
+                Action::StatusMenu { at } => {
+                    self.menu = Some((MenuTarget::Status, Place::above(at)))
+                }
                 Action::ChannelMenu { id, at } => {
                     self.menu = Some((MenuTarget::Channel(id), Place::new(at)))
                 }
@@ -1183,10 +1219,38 @@ impl Nimbo {
                         lives.broadcasting = None;
                     }
                 }
-                // Perfil chega numa próxima etapa (N11).
-                Action::EditProfile => {}
+                Action::EditProfile => {
+                    if let Some(data) = self.snapshot().filter(|data| data.loaded) {
+                        self.user_settings =
+                            Some(UserSettings::open(&data, user_settings::Tab::Profile));
+                    }
+                }
             }
         }
+    }
+
+    /// O retrato da comunidade, quando a conta já está nela.
+    fn snapshot(&self) -> Option<Snapshot> {
+        self.account
+            .as_ref()
+            .and_then(|account| account.community.as_ref())
+            .map(Community::snapshot)
+    }
+
+    /// Hora do servidor (0 sem conta).
+    fn now_ms(&self) -> i64 {
+        self.account
+            .as_ref()
+            .map_or(0, |account| account.db.server_now_ms())
+    }
+
+    /// O status personalizado da própria conta, se está em vigor.
+    fn own_custom(&self, data: &Snapshot) -> Option<CustomStatus> {
+        let now = self.now_ms() as f64;
+        data.cards
+            .get(&data.uid)
+            .and_then(|card| card.custom.clone())
+            .filter(|custom| custom.active(now))
     }
 
     /// Começa a transmitir no canal atual e abre a própria live no palco.
@@ -1225,6 +1289,7 @@ impl Nimbo {
             invite,
             people_open,
             place_drag,
+            custom_cleared,
             ..
         } = self;
         let Some(account) = account.as_mut() else {
@@ -1235,6 +1300,23 @@ impl Nimbo {
             .as_ref()
             .map(Community::snapshot)
             .unwrap_or_default();
+        // O prazo do status personalizado venceu: o app da própria pessoa apaga (para os outros ele
+        // já deixou de aparecer sozinho).
+        if let Some(until) = data
+            .cards
+            .get(&data.uid)
+            .and_then(|card| card.custom.as_ref())
+            .map(|custom| custom.until)
+            .filter(|until| *until > 0.0)
+        {
+            let left = until - account.db.server_now_ms() as f64;
+            if left > 0.0 {
+                ctx.request_repaint_after(Duration::from_millis((left as u64).clamp(200, 60_000)));
+            } else if *custom_cleared != until {
+                *custom_cleared = until;
+                actions.push(Action::Run(Op::ClearExpiredCustom));
+            }
+        }
         // Quem já é membro e chegou com o convite de outro grupo: o pedido vai para a fila dele.
         if data.loaded
             && let Some(code) = invite.take()
@@ -1476,6 +1558,7 @@ impl Nimbo {
         ctx: &egui::Context,
         data: &Snapshot,
         target: &MenuTarget,
+        at: Pos2,
     ) -> Vec<(Item, Option<Action>)> {
         let me = data.uid.as_str();
         let mut items: Vec<(Item, Option<Action>)> = Vec::new();
@@ -1494,6 +1577,37 @@ impl Nimbo {
                         tags: Vec::new(),
                     },
                     None,
+                ));
+                // O status personalizado em vigor, e os atalhos para ele e para o perfil.
+                let custom = self.own_custom(data);
+                if let Some(custom) = &custom {
+                    items.push((
+                        Item::Note {
+                            emoji: custom.emoji.clone(),
+                            text: custom.text.clone(),
+                        },
+                        None,
+                    ));
+                }
+                items.push((Item::Separator, None));
+                let label = if custom.is_some() {
+                    "Editar status personalizado"
+                } else {
+                    "Definir status personalizado"
+                };
+                items.push((
+                    Item::Action(Entry::new(label, Icon::Smile)),
+                    Some(Action::CustomStatus),
+                ));
+                if custom.is_some() {
+                    items.push((
+                        Item::Action(Entry::new("Limpar status personalizado", Icon::X)),
+                        Some(Action::Run(Op::SetCustom(None))),
+                    ));
+                }
+                items.push((
+                    Item::Action(Entry::new("Editar perfil", Icon::Pencil)),
+                    Some(Action::EditProfile),
                 ));
                 items.push((Item::Label("Status".to_owned()), None));
                 let current = data.own_status.unwrap_or_default();
@@ -1516,6 +1630,11 @@ impl Nimbo {
                          ausente, e volta ao mexer. Transmitindo, não. Fica guardado neste aparelho."
                     ))),
                     Some(Action::AutoIdle(!on)),
+                ));
+                items.push((Item::Separator, None));
+                items.push((
+                    Item::Action(Entry::new("Sair da conta", Icon::LogOut).danger()),
+                    Some(Action::SignOut),
                 ));
             }
             MenuTarget::Person { channel, uid } => {
@@ -1582,8 +1701,21 @@ impl Nimbo {
                     },
                     None,
                 ));
-                if let Some(live) = live_in.filter(|_| uid != me) {
+                let live_in = live_in.filter(|_| uid != me);
+                if profile.is_some() || live_in.is_some() {
                     items.push((Item::Separator, None));
+                }
+                // "Ver perfil" abre o cartão onde o menu estava.
+                if profile.is_some() {
+                    items.push((
+                        Item::Action(Entry::new("Ver perfil", Icon::UserRound)),
+                        Some(Action::PersonCard {
+                            uid: uid.clone(),
+                            anchor: Rect::from_min_size(at, vec2(0.0, 0.0)),
+                        }),
+                    ));
+                }
+                if let Some(live) = live_in {
                     items.push((
                         Item::Action(Entry::new("Assistir live", Icon::MonitorPlay)),
                         Some(Action::Watch(live, uid.clone())),
@@ -1677,28 +1809,9 @@ impl Nimbo {
                         items.push((Item::Action(Entry::check(label, level == option)), action));
                     }
                     items.push((Item::Separator, None));
-                    // Apelido: o nome que todo mundo passa a ver no lugar do que a pessoa escolheu.
-                    let chosen = data.chosen_name(uid).unwrap_or(&name).to_owned();
-                    let nick = data.nicks.get(uid).cloned().unwrap_or_default();
-                    let dialog = Dialog::prompt(
-                        "Apelido",
-                        &format!(
-                            "Como {chosen} aparece para todo mundo (vazio volta ao nome que a pessoa escolheu)"
-                        ),
-                        "Salvar",
-                        |text| {
-                            if text.trim().is_empty() {
-                                None
-                            } else {
-                                group::nick_error(text)
-                            }
-                        },
-                        Then::SetNick(uid.clone()),
-                    )
-                    .with_value(&nick, 24);
                     items.push((
                         Item::Action(Entry::new("Apelido…", Icon::UserPen)),
-                        Some(Action::Ask(Box::new(dialog))),
+                        Some(Action::Ask(Box::new(nick_dialog(data, uid)))),
                     ));
                     let roles = data.member_roles.get(uid).cloned().unwrap_or_default();
                     let dialog = Dialog::confirm(
@@ -1907,7 +2020,7 @@ impl Nimbo {
             return actions;
         };
         if let Some((target, mut place)) = self.menu.take() {
-            let items = self.menu_items(ctx, &data, &target);
+            let items = self.menu_items(ctx, &data, &target, place.at);
             let (list, commands): (Vec<Item>, Vec<Option<Action>>) = items.into_iter().unzip();
             let shown = menu::show(ctx, "pessoa", &mut place, &list);
             let mut commands = commands;
@@ -1919,6 +2032,92 @@ impl Nimbo {
             }
             if !shown.close {
                 self.menu = Some((target, place));
+            }
+        }
+        let now_ms = self.now_ms();
+        if let Some(mut card) = self.card.take() {
+            let channel = data
+                .people()
+                .into_iter()
+                .find(|person| person.id == card.uid)
+                .and_then(|person| person.channel.map(|(id, _)| id));
+            // "Mais opções" só aparece se o menu da pessoa tiver o que fazer além do que o cartão já
+            // oferece.
+            let target = MenuTarget::Person {
+                channel: channel.clone(),
+                uid: card.uid.clone(),
+            };
+            let more =
+                self.menu_items(ctx, &data, &target, Pos2::ZERO).iter().any(
+                    |(item, _)| match item {
+                        Item::Action(entry) => !["Ver perfil", "Assistir live", "Apelido…"]
+                            .contains(&entry.label.as_str()),
+                        _ => false,
+                    },
+                );
+            match card.show(ctx, &data, &mut self.images, now_ms, more) {
+                None => self.card = Some(card),
+                Some(card::Event::Close) => self.card_closed = Some((card.uid, Instant::now())),
+                Some(card::Event::Watch(channel)) => actions.push(Action::Watch(channel, card.uid)),
+                Some(card::Event::Edit) => actions.push(Action::EditProfile),
+                Some(card::Event::Nick) => {
+                    actions.push(Action::Ask(Box::new(nick_dialog(&data, &card.uid))))
+                }
+                Some(card::Event::More(at)) => actions.push(Action::PersonMenu {
+                    channel,
+                    uid: card.uid,
+                    at,
+                }),
+            }
+        }
+        if self.user_settings.is_some() {
+            let custom = self.own_custom(&data);
+            let event = self.user_settings.as_mut().and_then(|window| {
+                window.show(ctx, &data, &mut self.images, custom.as_ref(), APP_LABEL)
+            });
+            match event {
+                Some(user_settings::Event::Close) => self.user_settings = None,
+                Some(user_settings::Event::AskClose) if self.dialog.is_none() => {
+                    self.dialog = Some(Dialog::confirm(
+                        "Sair sem salvar?",
+                        "As alterações do seu perfil ainda não foram salvas.",
+                        "Sair sem salvar",
+                        true,
+                        Then::DiscardProfile,
+                    ));
+                }
+                Some(user_settings::Event::Save(op)) => actions.push(Action::Run(op)),
+                Some(user_settings::Event::Custom) => actions.push(Action::CustomStatus),
+                Some(user_settings::Event::SignOut) => {
+                    self.user_settings = None;
+                    actions.push(Action::SignOut);
+                }
+                _ => {}
+            }
+        }
+        if let Some(event) = self
+            .custom_dialog
+            .as_mut()
+            .and_then(|dialog| dialog.show(ctx))
+        {
+            self.custom_dialog = None;
+            match event {
+                custom_status::Event::Close => {}
+                custom_status::Event::Clear => actions.push(Action::Run(Op::SetCustom(None))),
+                custom_status::Event::Save {
+                    text,
+                    emoji,
+                    expiry,
+                    kept,
+                } => {
+                    // "Hoje" vale até a meia-noite do relógio daqui.
+                    let until = expiry.until(kept, now_ms as f64, clock::to_midnight_ms());
+                    actions.push(Action::Run(Op::SetCustom(Some(CustomStatus {
+                        text,
+                        emoji,
+                        until,
+                    }))));
+                }
             }
         }
         if let Some(window) = self.settings.as_mut() {
@@ -1979,6 +2178,7 @@ impl Nimbo {
                     actions.push(Action::Run(Op::CreateCategory { name, roles }))
                 }
                 Some((Then::DiscardSettings, _)) => self.settings = None,
+                Some((Then::DiscardProfile, _)) => self.user_settings = None,
                 Some((Then::SetNick(uid), name)) => {
                     actions.push(Action::Run(Op::SetNick { uid, name }))
                 }
@@ -2486,6 +2686,32 @@ impl eframe::App for Nimbo {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
+}
+
+/// Caixa do apelido que o proprietário dá a alguém: o nome que todo mundo passa a ver no lugar do
+/// que a pessoa escolheu.
+fn nick_dialog(data: &Snapshot, uid: &str) -> Dialog {
+    let chosen = data
+        .chosen_name(uid)
+        .or_else(|| data.profiles.get(uid).map(String::as_str))
+        .unwrap_or_default();
+    let nick = data.nicks.get(uid).cloned().unwrap_or_default();
+    Dialog::prompt(
+        "Apelido",
+        &format!(
+            "Como {chosen} aparece para todo mundo (vazio volta ao nome que a pessoa escolheu)"
+        ),
+        "Salvar",
+        |text| {
+            if text.trim().is_empty() {
+                None
+            } else {
+                group::nick_error(text)
+            }
+        },
+        Then::SetNick(uid.to_owned()),
+    )
+    .with_value(&nick, 24)
 }
 
 /// `--stats`: a cada 2 s, uma linha de JSON com os números das lives (o que chegou, o que foi

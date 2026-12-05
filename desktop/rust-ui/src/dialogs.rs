@@ -18,6 +18,8 @@ pub enum Then {
     CreateCategory,
     /// Fechar a janela do canal sem salvar.
     DiscardSettings,
+    /// Fechar as configurações da pessoa sem salvar o perfil.
+    DiscardProfile,
     /// Apelido desta pessoa, com o texto digitado (vazio tira o apelido).
     SetNick(String),
     /// Usar o convite colado (o link ou o código).

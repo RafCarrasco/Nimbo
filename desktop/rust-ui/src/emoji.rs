@@ -12,6 +12,13 @@ pub const PLACE: [&str; 48] = [
     "☕", "🍺", "🎉", "💤", "⭐", "🔥", "🚀", "⚡", "❤️", "👑", "🛡️", "🔒", "👀", "😎", "😂", "🌙",
 ];
 
+/// Emoji para o status personalizado.
+pub const STATUS: [&str; 48] = [
+    "😀", "😂", "😎", "🥳", "😴", "🤔", "😤", "😭", "🤒", "🤫", "🔥", "❤️", "👍", "👀", "🎮", "🕹️",
+    "🏆", "⚽", "🎧", "🎵", "🎬", "📺", "💻", "📚", "💼", "🏠", "🚗", "✈️", "🍕", "🍔", "☕", "🍺",
+    "🌙", "☀️", "🌧️", "⏰", "📵", "🔕", "🛠️", "💤", "🧠", "💪", "🙏", "🎉", "⭐", "🚀", "🐶", "🐱",
+];
+
 /// Um emoji centrado num ponto. O centro é o do desenho, não o da linha de texto: a fonte de emoji
 /// tem a linha mais alta que a do texto, e pelo centro da linha o emoji ficaria acima do nome.
 pub fn draw(painter: &Painter, center: Pos2, emoji: &str, size: f32) {

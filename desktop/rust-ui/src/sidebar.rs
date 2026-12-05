@@ -81,6 +81,14 @@ pub enum Action {
     },
     /// Liga ou desliga o ausente automático (a escolha fica neste aparelho).
     AutoIdle(bool),
+    /// Cartão de uma pessoa: clique nela na barra de pessoas (`anchor` é a linha) ou "Ver perfil"
+    /// no menu (o ponto onde o menu estava).
+    PersonCard {
+        uid: String,
+        anchor: Rect,
+    },
+    /// Abre a caixa do status personalizado.
+    CustomStatus,
     /// Abre a caixa para colar o convite de um grupo.
     UseInvite,
     /// Copia um texto (o link do convite) e avisa.
@@ -1031,7 +1039,7 @@ impl Sidebar<'_> {
         if response.clicked() {
             // O menu abre para cima: o rodapé fica no fim da janela.
             actions.push(Action::StatusMenu {
-                at: pos2(who.left() + 4.0, who.top() - 232.0),
+                at: pos2(who.left() + 4.0, who.top() - 6.0),
             });
         }
         let texture = data

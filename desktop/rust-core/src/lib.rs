@@ -8,6 +8,7 @@ pub mod community;
 pub mod config;
 pub mod group;
 pub mod presence;
+pub mod profile;
 pub mod room;
 pub mod rtdb;
 

@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Ui, pos2, vec2};
 use lucide_icons::Icon;
-use nimbo_core::community::{Person, Snapshot, seen_ago};
+use nimbo_core::community::{CustomStatus, Person, Snapshot, seen_ago};
 
+use crate::emoji;
 use crate::images::Images;
 use crate::sidebar::Action;
 use crate::theme;
@@ -25,8 +26,19 @@ pub struct People<'a> {
     pub now_ms: i64,
 }
 
-/// O que aparece embaixo do nome: onde a pessoa está, o status que ela mostra, ou quando esteve por
-/// último. Na própria linha de quem está invisível: "invisível para os outros".
+/// O status personalizado, quando é ele que aparece embaixo do nome: só de quem está online, fora de
+/// um canal (o canal vem primeiro), e enquanto o prazo não venceu.
+pub fn shown_custom(person: &Person, now_ms: i64) -> Option<&CustomStatus> {
+    person
+        .custom
+        .as_ref()
+        .filter(|_| person.online && person.channel.is_none() && !person.invisible)
+        .filter(|custom| custom.active(now_ms as f64))
+}
+
+/// O que aparece embaixo do nome: onde a pessoa está, o status personalizado, o status que ela
+/// mostra, ou quando esteve por último. Na própria linha de quem está invisível: "invisível para os
+/// outros".
 pub fn status_of(person: &Person, now_ms: i64) -> Option<(String, Color32)> {
     match (&person.channel, person.live, person.online) {
         (Some((_, channel)), true, _) => Some((format!("ao vivo em {channel}"), theme::LIVE)),
@@ -34,9 +46,13 @@ pub fn status_of(person: &Person, now_ms: i64) -> Option<(String, Color32)> {
         (None, ..) if person.invisible => {
             Some(("invisível para os outros".to_owned(), theme::MUTED))
         }
-        (None, _, true) => person
-            .status
-            .map(|status| (status.label().to_lowercase(), theme::MUTED)),
+        (None, _, true) => match shown_custom(person, now_ms) {
+            // Só com emoji, a frase fica por conta de quem desenha o emoji.
+            Some(custom) if !custom.text.is_empty() => Some((custom.text.clone(), theme::MUTED)),
+            _ => person
+                .status
+                .map(|status| (status.label().to_lowercase(), theme::MUTED)),
+        },
         (None, _, false) if person.seen > 0.0 => Some((
             format!("visto {}", seen_ago(person.seen, now_ms)),
             theme::MUTED,
@@ -247,15 +263,42 @@ impl People<'_> {
             person.name.clone()
         };
         let name = theme::line(&painter, &shown, theme::semibold(13.5), color, room);
-        match status_of(person, self.now_ms) {
-            Some((text, tone)) => {
+        match (
+            shown_custom(person, self.now_ms),
+            status_of(person, self.now_ms),
+        ) {
+            // Status personalizado: o emoji (desenhado à parte, colorido) e a frase.
+            (Some(custom), _) => {
+                let shift = if custom.emoji.is_empty() { 0.0 } else { 18.0 };
+                let status = theme::line(
+                    &painter,
+                    &custom.text,
+                    theme::regular(12.0),
+                    theme::MUTED,
+                    room - shift,
+                );
+                let height = status.size().y.max(15.0);
+                let top = rect.center().y - (name.size().y + height) / 2.0;
+                let below = top + name.size().y;
+                painter.galley(pos2(left, top), name, color);
+                if !custom.emoji.is_empty() {
+                    emoji::draw(
+                        &painter,
+                        pos2(left + 7.0, below + height / 2.0),
+                        &custom.emoji,
+                        12.0,
+                    );
+                }
+                painter.galley(pos2(left + shift, below), status, theme::MUTED);
+            }
+            (None, Some((text, tone))) => {
                 let status = theme::line(&painter, &text, theme::regular(12.0), tone, room);
                 let top = rect.center().y - (name.size().y + status.size().y) / 2.0;
                 let below = top + name.size().y;
                 painter.galley(pos2(left, top), name, color);
                 painter.galley(pos2(left, below), status, tone);
             }
-            None => {
+            (None, None) => {
                 painter.galley(
                     pos2(left, rect.center().y - name.size().y / 2.0),
                     name,
@@ -263,9 +306,14 @@ impl People<'_> {
                 );
             }
         }
-        // Clique (qualquer botão) abre o menu da pessoa, como no site.
+        // Clique abre o cartão da pessoa, ao lado da linha; o botão direito, o menu (como no site).
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
-        if response.clicked() || response.secondary_clicked() {
+        if response.clicked() {
+            actions.push(Action::PersonCard {
+                uid: person.id.clone(),
+                anchor: rect,
+            });
+        } else if response.secondary_clicked() {
             let at = response
                 .interact_pointer_pos()
                 .unwrap_or(rect.left_bottom());
@@ -293,7 +341,56 @@ mod tests {
             channel: channel.map(|name| ("id".to_owned(), name.to_owned())),
             live,
             color: None,
+            custom: None,
         }
+    }
+
+    #[test]
+    fn custom_status_shows_only_online_out_of_a_channel_and_before_it_expires() {
+        let now = 10 * 60_000;
+        let custom = |until: f64| {
+            Some(CustomStatus {
+                text: "No trabalho".into(),
+                emoji: "💼".into(),
+                until,
+            })
+        };
+        let mut ana = person(true, None, false, 0.0);
+        ana.custom = custom(0.0);
+        assert_eq!(
+            shown_custom(&ana, now).map(|c| c.emoji.as_str()),
+            Some("💼")
+        );
+        assert_eq!(
+            status_of(&ana, now).map(|(text, _)| text).as_deref(),
+            Some("No trabalho")
+        );
+        // Com prazo: vale até ele, depois some sozinho (e volta o status comum).
+        ana.custom = custom(now as f64 + 1.0);
+        assert!(shown_custom(&ana, now).is_some());
+        ana.custom = custom(now as f64);
+        ana.status = Some(nimbo_core::presence::PersonStatus::Idle);
+        assert!(shown_custom(&ana, now).is_none());
+        assert_eq!(
+            status_of(&ana, now).map(|(text, _)| text).as_deref(),
+            Some("ausente")
+        );
+        // Num canal, o canal vem primeiro; offline e invisível, nada de frase.
+        let mut busy = person(true, Some("Geral"), false, 0.0);
+        busy.custom = custom(0.0);
+        assert!(shown_custom(&busy, now).is_none());
+        let mut gone = person(false, None, false, 5.0 * 60_000.0);
+        gone.custom = custom(0.0);
+        assert!(shown_custom(&gone, now).is_none());
+        // Só emoji: quem desenha mostra o emoji; em texto fica o status comum.
+        let mut only = person(true, None, false, 0.0);
+        only.custom = Some(CustomStatus {
+            text: String::new(),
+            emoji: "🎮".into(),
+            until: 0.0,
+        });
+        assert!(shown_custom(&only, now).is_some());
+        assert_eq!(status_of(&only, now), None);
     }
 
     #[test]

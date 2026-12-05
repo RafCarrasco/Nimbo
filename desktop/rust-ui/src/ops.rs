@@ -6,15 +6,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nimbo_core::admin;
-use nimbo_core::community::{Category, Channel, DEFAULT_CATEGORY, Level, Snapshot};
+use nimbo_core::community::{Category, Channel, CustomStatus, DEFAULT_CATEGORY, Level, Snapshot};
 use nimbo_core::group::{self, ManagerPerms};
 use nimbo_core::presence::{self, PersonStatus};
+use nimbo_core::profile;
 use nimbo_core::rtdb::{Db, DbError};
 
 #[derive(Clone, Debug)]
 pub enum Op {
     /// O status da própria conta (online, ausente, não perturbe, invisível).
     SetStatus(PersonStatus),
+    /// Nome, cor do cartão e "sobre mim" da própria conta.
+    SaveProfile {
+        name: String,
+        accent: String,
+        about: String,
+    },
+    /// Status personalizado da própria conta (`None` limpa).
+    SetCustom(Option<CustomStatus>),
+    /// O prazo do status personalizado venceu: apaga, sem aviso.
+    ClearExpiredCustom,
     SetMemberRole {
         uid: String,
         role: String,
@@ -297,6 +308,22 @@ impl Op {
         let result = match self {
             // Sem aviso quando dá certo: a bolinha da própria conta já mostra a troca.
             Op::SetStatus(status) => presence::set_status(db, me, status).map(|()| String::new()),
+            Op::SaveProfile {
+                name,
+                accent,
+                about,
+            } => profile::save_profile(db, me, &name, Some((&accent, &about)))
+                .map(|()| "Perfil atualizado".to_owned()),
+            Op::SetCustom(custom) => {
+                profile::set_custom_status(db, me, custom.as_ref()).map(|()| {
+                    if custom.is_some() {
+                        "Status atualizado".to_owned()
+                    } else {
+                        "Status limpo".to_owned()
+                    }
+                })
+            }
+            Op::ClearExpiredCustom => profile::clear_expired_custom(db, me).map(|()| String::new()),
             Op::SetMemberRole {
                 uid,
                 role,

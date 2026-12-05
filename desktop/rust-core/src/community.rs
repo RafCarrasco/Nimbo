@@ -149,6 +149,50 @@ pub struct Ban {
     pub name: String,
 }
 
+/// Status personalizado: frase curta e/ou emoji, com prazo opcional (`CustomStatus` do site).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomStatus {
+    pub text: String,
+    pub emoji: String,
+    /// Instante em que deixa de valer, em ms (0 = não vence).
+    pub until: f64,
+}
+
+impl CustomStatus {
+    /// Ainda vale? O prazo é conferido por quem mostra: ninguém precisa apagar (`activeCustom`).
+    pub fn active(&self, now_ms: f64) -> bool {
+        (!self.text.is_empty() || !self.emoji.is_empty())
+            && (self.until <= 0.0 || self.until > now_ms)
+    }
+}
+
+/// O que a própria pessoa escolhe para o cartão dela, além do nome: a cor do topo, o "sobre mim" e o
+/// status personalizado. Chega junto com o perfil, para quem já lia o perfil.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProfileCard {
+    /// "#rrggbb", ou vazio para a cor do Nimbo.
+    pub accent: String,
+    pub about: String,
+    pub custom: Option<CustomStatus>,
+    /// Quando o perfil foi criado, em ms (0 quando não há data de verdade).
+    pub created_at: f64,
+}
+
+fn profile_card(value: &Json) -> ProfileCard {
+    let custom = &value["custom"];
+    let custom = CustomStatus {
+        text: text(custom, "text"),
+        emoji: text(custom, "emoji"),
+        until: custom["until"].as_f64().unwrap_or(0.0),
+    };
+    ProfileCard {
+        accent: text(value, "accent"),
+        about: text(value, "about"),
+        custom: (!custom.text.is_empty() || !custom.emoji.is_empty()).then_some(custom),
+        created_at: value["createdAt"].as_f64().unwrap_or(0.0),
+    }
+}
+
 /// Uma pessoa na barra da direita.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Person {
@@ -166,6 +210,8 @@ pub struct Person {
     pub live: bool,
     /// Cor do cargo: só o proprietário e quem cuida do cargo recebem.
     pub color: Option<String>,
+    /// Status personalizado, só de quem está online (quem mostra confere o prazo).
+    pub custom: Option<CustomStatus>,
 }
 
 /// "há 5 min", "há 3 h", "há 2 dias": o bastante para saber se a pessoa anda por aqui (`ago` de
@@ -243,6 +289,8 @@ pub struct Snapshot {
     pub nicks: BTreeMap<String, String>,
     pub chosen_names: BTreeMap<String, String>,
     pub avatars: BTreeMap<String, String>,
+    /// Cor, "sobre mim" e status personalizado de cada pessoa cujo perfil esta conta lê.
+    pub cards: BTreeMap<String, ProfileCard>,
     pub roles: BTreeMap<String, Level>,
     pub role_defs: BTreeMap<String, RoleDef>,
     pub member_roles: BTreeMap<String, BTreeSet<String>>,
@@ -423,6 +471,26 @@ impl Snapshot {
             .collect()
     }
 
+    /// Cargos de `uid` que esta conta pode mostrar no cartão dele: todos, para o proprietário; os de
+    /// que cuida, para quem cuida de grupo; nenhum, para os demais. Do mais antigo ao mais novo.
+    pub fn shown_roles_of(&self, uid: &str) -> Vec<(&String, &RoleDef)> {
+        let mine = self.managers.get(&self.uid);
+        let mut list: Vec<_> = self
+            .member_roles
+            .get(uid)
+            .into_iter()
+            .flatten()
+            .filter(|id| self.owner || mine.is_some_and(|roles| roles.contains_key(*id)))
+            .filter_map(|id| Some((id, self.role_defs.get(id)?)))
+            .collect();
+        list.sort_by(|a, b| {
+            a.1.created_at
+                .total_cmp(&b.1.created_at)
+                .then_with(|| a.0.cmp(b.0))
+        });
+        list
+    }
+
     /// Pedidos que esperam o proprietário: quem ainda não entrou, e quem já é membro mas pediu, por
     /// convite, um grupo que ainda não tem (`pending` em `AdminPanel.tsx`).
     pub fn pending_requests(&self) -> Vec<(&String, &Request)> {
@@ -474,12 +542,13 @@ impl Snapshot {
                 let own = *id == self.uid;
                 // A própria conta se vê como os outros a veem: invisível aparece entre os offline.
                 let hidden = own && self.own_status == Some(PersonStatus::Invisible);
+                // Quem está num canal está online, mesmo que a marca de presença ainda não tenha
+                // chegado (e mesmo invisível: quem enxerga o canal vê a pessoa nele).
+                let online = (own && !hidden) || presence.online || at.is_some();
                 Some(Person {
                     id: id.clone(),
                     name: name.clone(),
-                    // Quem está num canal está online, mesmo que a marca de presença ainda não tenha
-                    // chegado (e mesmo invisível: quem enxerga o canal vê a pessoa nele).
-                    online: (own && !hidden) || presence.online || at.is_some(),
+                    online,
                     // A marca de ausente / não perturbe só vale com o Nimbo aberto.
                     status: if own {
                         self.own_status.filter(|status| {
@@ -501,6 +570,12 @@ impl Snapshot {
                     }),
                     live: at.is_some_and(|(_, live)| *live),
                     color: self.person_color(id).map(str::to_owned),
+                    // A frase só aparece para quem está online, como a marca de ausente.
+                    custom: self
+                        .cards
+                        .get(id)
+                        .filter(|_| online)
+                        .and_then(|card| card.custom.clone()),
                 })
             })
             .collect();
@@ -883,6 +958,9 @@ struct Raw {
     all_category_roles: BTreeMap<String, Vec<String>>,
     /// `None` até a primeira resposta (lista inteira para o proprietário, o próprio para os demais).
     profiles: Option<BTreeMap<String, String>>,
+    /// O resto do perfil das mesmas pessoas (lista inteira para o proprietário, o próprio para os
+    /// demais).
+    cards: BTreeMap<String, ProfileCard>,
     avatars: BTreeMap<String, String>,
     net_admins: BTreeSet<String>,
     all_roles: BTreeMap<String, Level>,
@@ -907,6 +985,7 @@ struct Raw {
     found: Found,
     /// Perfil de quem aparece nos canais: `Some(None)` é "perguntei e não tem".
     people: BTreeMap<String, Option<String>>,
+    people_cards: BTreeMap<String, ProfileCard>,
     people_avatars: BTreeMap<String, String>,
     people_nicks: BTreeMap<String, String>,
     people_presence: BTreeMap<String, PersonPresence>,
@@ -1128,6 +1207,7 @@ impl Inner {
             raw.people_nicks.clear();
             raw.people_presence.clear();
             raw.profiles = None;
+            raw.cards.clear();
             raw.avatars.clear();
             raw.net_admins.clear();
             raw.all_roles.clear();
@@ -1136,6 +1216,7 @@ impl Inner {
             raw.requests.clear();
             raw.approved.clear();
             raw.people.clear();
+            raw.people_cards.clear();
             raw.people_avatars.clear();
             subs.mode = Some(owner);
             subs.mode_subs = if owner {
@@ -1150,6 +1231,13 @@ impl Inner {
                             })
                             .unwrap_or_default(),
                         );
+                        raw.cards = all
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(k, p)| (k.clone(), profile_card(p)))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                     }),
                     self.hook("community/roles".into(), |raw, v| {
                         raw.all_roles = v.map(levels).unwrap_or_default()
@@ -1283,6 +1371,10 @@ impl Inner {
                                 .into_iter()
                                 .collect(),
                         );
+                        raw.cards = v
+                            .map(|profile| (me_profile.clone(), profile_card(profile)))
+                            .into_iter()
+                            .collect();
                     }),
                     self.hook(format!("community/avatars/{uid}"), move |raw, v| {
                         raw.avatars = v
@@ -1640,6 +1732,7 @@ impl Inner {
             channel_roles,
             profiles: raw.profiles.clone().unwrap_or_default(),
             avatars: raw.avatars.clone(),
+            cards: raw.cards.clone(),
             roles,
             role_defs,
             member_roles,
@@ -1721,6 +1814,7 @@ impl Inner {
             for id in gone {
                 self.drop_all(subs.people.remove(&id).unwrap_or_default());
                 raw.people.remove(&id);
+                raw.people_cards.remove(&id);
                 raw.people_avatars.remove(&id);
                 raw.people_nicks.remove(&id);
                 raw.people_presence.remove(&id);
@@ -1737,6 +1831,13 @@ impl Inner {
                         self.hook(format!("community/profiles/{id}"), move |raw, v| {
                             raw.people
                                 .insert(profile_id.clone(), v.and_then(display_name));
+                            match v {
+                                Some(profile) => drop(
+                                    raw.people_cards
+                                        .insert(profile_id.clone(), profile_card(profile)),
+                                ),
+                                None => drop(raw.people_cards.remove(&profile_id)),
+                            }
                         }),
                         self.hook(format!("community/avatars/{id}"), move |raw, v| {
                             match v.and_then(Json::as_str) {
@@ -1774,6 +1875,9 @@ impl Inner {
                     ),
                     Some(None) => {}
                     None => drop(next.resolving.insert(id.clone())),
+                }
+                if let Some(card) = raw.people_cards.get(id) {
+                    next.cards.entry(id.clone()).or_insert_with(|| card.clone());
                 }
                 if let Some(photo) = raw.people_avatars.get(id) {
                     next.avatars
@@ -1822,6 +1926,47 @@ mod tests {
         assert_eq!(name_key("Álvaro"), "alvaro");
         assert_eq!(name_key("João Conceição"), "joao conceicao");
         assert!(name_key("Álvaro") < name_key("Ana"));
+    }
+
+    /// No cartão de alguém: o proprietário vê todos os cargos da pessoa; quem cuida de um grupo, só
+    /// os de que cuida; os demais, nenhum.
+    #[test]
+    fn the_card_shows_only_the_roles_the_viewer_may_know() {
+        let def = |name: &str, at: f64| RoleDef {
+            name: name.into(),
+            color: "#4cc3f5".into(),
+            created_at: at,
+        };
+        let mut data = Snapshot {
+            uid: "eu".into(),
+            ..Snapshot::default()
+        };
+        data.role_defs.insert("b".into(), def("Trabalho", 2.0));
+        data.role_defs.insert("a".into(), def("Amigos", 1.0));
+        data.member_roles.insert(
+            "ana".into(),
+            ["a", "b", "sem-nome"].map(str::to_owned).into(),
+        );
+        let names = |data: &Snapshot| -> Vec<String> {
+            data.shown_roles_of("ana")
+                .into_iter()
+                .map(|(_, def)| def.name.clone())
+                .collect()
+        };
+        // Membro comum: mesmo que um nome de cargo chegasse, nada aparece.
+        assert!(names(&data).is_empty());
+        // Quem cuida de um grupo: só ele.
+        let perms = ManagerPerms {
+            accept: true,
+            members: false,
+        };
+        data.managers
+            .insert("eu".into(), [("b".to_owned(), perms)].into());
+        assert_eq!(names(&data), ["Trabalho"]);
+        // O proprietário: todos os que têm nome, do mais antigo ao mais novo.
+        data.owner = true;
+        assert_eq!(names(&data), ["Amigos", "Trabalho"]);
+        assert!(data.shown_roles_of("outra").is_empty());
     }
 
     /// Quem está ao vivo, quem está num canal, o resto dos online e os offline, cada grupo por nome;
@@ -2092,6 +2237,41 @@ mod tests {
         let read =
             category(&json!({ "name": "Amigos", "order": 3, "icon": "⭐" })).expect("categoria");
         assert_eq!(read.icon, "⭐");
+
+        // Perfil: cor, "sobre mim" e status personalizado são opcionais.
+        let plain = profile_card(&json!({ "displayName": "Ana", "createdAt": 5 }));
+        assert_eq!(
+            plain,
+            ProfileCard {
+                created_at: 5.0,
+                ..ProfileCard::default()
+            }
+        );
+        let full = profile_card(&json!({
+            "displayName": "Ana", "accent": "#3aa0ff", "about": "Jogo à noite.",
+            "custom": { "text": "No trabalho", "emoji": "💼", "until": 2000 }
+        }));
+        assert_eq!(
+            (full.accent.as_str(), full.about.as_str()),
+            ("#3aa0ff", "Jogo à noite.")
+        );
+        let custom = full.custom.expect("status personalizado");
+        assert_eq!(
+            (custom.text.as_str(), custom.emoji.as_str()),
+            ("No trabalho", "💼")
+        );
+        // Vale até o prazo; sem prazo, sempre; vazio, nunca.
+        assert!(custom.active(1999.0) && !custom.active(2000.0));
+        let forever = CustomStatus {
+            emoji: "🎮".into(),
+            ..CustomStatus::default()
+        };
+        assert!(forever.active(9e15) && !CustomStatus::default().active(0.0));
+        assert!(
+            profile_card(&json!({ "custom": { "until": 5 } }))
+                .custom
+                .is_none()
+        );
 
         let all = collection(&json!({ "a": { "name": "A" }, "b": true }), category);
         assert_eq!(all.keys().map(String::as_str).collect::<Vec<_>>(), ["a"]);

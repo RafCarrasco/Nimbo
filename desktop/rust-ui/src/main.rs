@@ -25,6 +25,9 @@
 
 mod admin;
 mod app;
+mod card;
+mod clock;
+mod custom_status;
 mod dialogs;
 mod emoji;
 mod group_panel;
@@ -46,6 +49,7 @@ mod settings;
 mod sidebar;
 mod stage;
 mod theme;
+mod user_settings;
 mod video;
 mod widgets;
 

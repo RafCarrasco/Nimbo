@@ -4,9 +4,10 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CursorIcon, Pos2, Rect, Sense, TextureHandle, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, TextureHandle, Ui, pos2, vec2};
 use lucide_icons::Icon;
 
+use crate::emoji;
 use crate::theme;
 use crate::widgets::{Dot, check_box, icon, photo, role_dot, status_dot};
 
@@ -22,6 +23,11 @@ pub enum Item {
         color: Color32,
         detail: String,
         tags: Vec<(String, Color32)>,
+    },
+    /// O status personalizado em vigor: emoji e frase, embaixo do cabeçalho.
+    Note {
+        emoji: String,
+        text: String,
     },
     Label(String),
     Separator,
@@ -113,6 +119,8 @@ pub struct Place {
     opened: Instant,
     /// A janela estava com o foco: perder o foco depois disso fecha o menu (como no site).
     focused: bool,
+    /// Que canto do menu fica em `at`.
+    pivot: Align2,
 }
 
 impl Place {
@@ -121,6 +129,15 @@ impl Place {
             at,
             opened: Instant::now(),
             focused: false,
+            pivot: Align2::LEFT_TOP,
+        }
+    }
+
+    /// Menu que abre para cima: `at` é o canto de baixo, à esquerda (o do rodapé da barra).
+    pub fn above(at: Pos2) -> Self {
+        Self {
+            pivot: Align2::LEFT_BOTTOM,
+            ..Self::new(at)
         }
     }
 }
@@ -148,6 +165,7 @@ pub fn show(ctx: &egui::Context, id: &str, place: &mut Place, items: &[Item]) ->
         });
     let area = egui::Area::new(egui::Id::unique(("menu", id)))
         .order(egui::Order::Foreground)
+        .pivot(place.pivot)
         .fixed_pos(place.at)
         .constrain(true)
         .show(ctx, |ui| {
@@ -229,6 +247,31 @@ fn draw(ui: &mut Ui, index: usize, item: &Item) -> bool {
             if !tags.is_empty() {
                 tag_rows(ui, tags);
             }
+            false
+        }
+        Item::Note { emoji: glyph, text } => {
+            let left = if glyph.is_empty() { 8.0 } else { 30.0 };
+            let galley = ui.painter().layout(
+                text.clone(),
+                theme::regular(13.0),
+                theme::TEXT,
+                WIDTH - left - 8.0,
+            );
+            let height = galley.size().y.max(18.0) + 8.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, height), Sense::hover());
+            if !glyph.is_empty() {
+                emoji::draw(
+                    ui.painter(),
+                    pos2(rect.left() + 8.0 + 8.0, rect.top() + 2.0 + 9.0),
+                    glyph,
+                    15.0,
+                );
+            }
+            ui.painter().galley(
+                pos2(rect.left() + left, rect.top() + 2.0),
+                galley,
+                theme::TEXT,
+            );
             false
         }
         Item::Label(text) => {
