@@ -480,7 +480,7 @@ impl GroupPanel {
             if response.clicked() || response.secondary_clicked() {
                 let at = response.interact_pointer_pos().unwrap_or(row.center());
                 actions.push(Action::PersonMenu {
-                    channel: person.and_then(|p| p.channel.as_ref().map(|(id, _)| id.clone())),
+                    channel: person.and_then(|p| p.room.clone()),
                     uid: uid.clone(),
                     at,
                 });

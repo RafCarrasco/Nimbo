@@ -205,9 +205,15 @@ pub struct Person {
     pub invisible: bool,
     /// Última vez online, em ms (0 = nunca vista), para quem está offline.
     pub seen: f64,
-    /// Canal em que a pessoa está agora (só canais que quem olha enxerga): id e nome.
+    /// Canal que a barra e o cartão mostram (só canais que quem olha enxerga): id e nome. Só de
+    /// quem está online: quem está invisível aparece no canal, para quem vê o canal, e continua
+    /// offline aqui.
     pub channel: Option<(String, String)>,
+    /// Ao vivo no canal mostrado (também só de quem está online).
     pub live: bool,
+    /// Canal em que a pessoa está de fato, entre os que quem olha enxerga, mesmo aparecendo
+    /// offline: é o que as ações da equipe usam (mover, desconectar), nunca o que se mostra.
+    pub room: Option<String>,
     /// Cor do cargo: só o proprietário e quem cuida do cargo recebem.
     pub color: Option<String>,
     /// Status personalizado, só de quem está online (quem mostra confere o prazo).
@@ -542,9 +548,12 @@ impl Snapshot {
                 let own = *id == self.uid;
                 // A própria conta se vê como os outros a veem: invisível aparece entre os offline.
                 let hidden = own && self.own_status == Some(PersonStatus::Invisible);
-                // Quem está num canal está online, mesmo que a marca de presença ainda não tenha
-                // chegado (e mesmo invisível: quem enxerga o canal vê a pessoa nele).
-                let online = (own && !hidden) || presence.online || at.is_some();
+                // Online é quem está com o Nimbo aberto e não está invisível. Estar num canal não
+                // conta: quem está invisível aparece no canal, para quem vê o canal, e continua
+                // offline aqui (antes, estar num canal entregava quem estava invisível).
+                let online = if own { !hidden } else { presence.online };
+                // O canal e o "ao vivo" só aparecem para quem está online.
+                let shown = at.filter(|_| online);
                 Some(Person {
                     id: id.clone(),
                     name: name.clone(),
@@ -561,14 +570,15 @@ impl Snapshot {
                     },
                     invisible: hidden,
                     seen: presence.seen,
-                    channel: at.map(|(channel, _)| {
+                    channel: shown.map(|(channel, _)| {
                         let name = self
                             .channels
                             .get(*channel)
                             .map_or_else(|| (*channel).clone(), |c| c.name.clone());
                         ((*channel).clone(), name)
                     }),
-                    live: at.is_some_and(|(_, live)| *live),
+                    live: shown.is_some_and(|(_, live)| *live),
+                    room: at.map(|(channel, _)| (*channel).clone()),
                     color: self.person_color(id).map(str::to_owned),
                     // A frase só aparece para quem está online, como a marca de ausente.
                     custom: self
@@ -2042,11 +2052,24 @@ mod tests {
         );
         data.presence.insert("geral".into(), room);
 
+        // Bia e Caio estão no canal com o Nimbo aberto.
+        for id in ["bia", "caio"] {
+            data.presence_of.insert(
+                id.into(),
+                PersonPresence {
+                    online: true,
+                    seen: 1.0,
+                    status: None,
+                },
+            );
+        }
+
         let people = data.people();
         let order: Vec<&str> = people.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(order, ["caio", "bia", "ana", "eu", "dudu"]);
         let by_id = |id: &str| people.iter().find(|p| p.id == id).expect("pessoa");
         assert!(by_id("caio").live && by_id("caio").online);
+        assert_eq!(by_id("caio").room.as_deref(), Some("geral"));
         assert_eq!(
             by_id("bia").channel,
             Some(("geral".to_owned(), "Geral".to_owned()))
@@ -2071,6 +2094,93 @@ mod tests {
         assert!(!me.online && me.invisible && me.status.is_none());
         let order: Vec<&str> = people.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(order, ["caio", "bia", "ana", "dudu", "eu"]);
+    }
+
+    /// Invisível de verdade: estar num canal não conta como online na barra de pessoas. Quem vê
+    /// o canal vê a pessoa nele (é outro dado); aqui ela fica offline, sem canal e sem "ao vivo".
+    #[test]
+    fn someone_in_a_channel_without_the_online_mark_stays_offline() {
+        let mut data = Snapshot {
+            loaded: true,
+            uid: "eu".into(),
+            ..Snapshot::default()
+        };
+        data.channels.insert(
+            "geral".into(),
+            Channel {
+                name: "Geral".into(),
+                category_id: "lives".into(),
+                enabled: true,
+                ..Channel::default()
+            },
+        );
+        data.categories.insert(
+            "lives".into(),
+            Category {
+                name: "Lives".into(),
+                order: 1.0,
+                icon: String::new(),
+            },
+        );
+        for (id, name) in [("eu", "Zeca"), ("ana", "Ana"), ("bia", "Bia")] {
+            data.profiles.insert(id.into(), name.into());
+            data.directory.insert(id.into());
+        }
+        // Ana está invisível (sem marca, só a última vez) e transmite no canal; Bia está no
+        // canal com o Nimbo aberto.
+        data.presence_of.insert(
+            "ana".into(),
+            PersonPresence {
+                online: false,
+                seen: 9.0,
+                status: None,
+            },
+        );
+        data.presence_of.insert(
+            "bia".into(),
+            PersonPresence {
+                online: true,
+                seen: 1.0,
+                status: None,
+            },
+        );
+        let mut room = RoomPresence {
+            members: vec!["ana".into(), "bia".into(), "eu".into()],
+            ..RoomPresence::default()
+        };
+        room.streams.insert(
+            "ana".into(),
+            Live {
+                screen: true,
+                camera: false,
+            },
+        );
+        data.presence.insert("geral".into(), room);
+
+        let people = data.people();
+        let order: Vec<&str> = people.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(order, ["bia", "eu", "ana"]);
+        let ana = &people[2];
+        assert!(!ana.online && !ana.live && ana.channel.is_none());
+        assert_eq!(ana.seen, 9.0);
+        // A equipe ainda sabe onde ela está, para mover ou desconectar.
+        assert_eq!(ana.room.as_deref(), Some("geral"));
+        assert_eq!(
+            people[0].channel,
+            Some(("geral".to_owned(), "Geral".to_owned()))
+        );
+
+        // A própria conta, invisível dentro do canal: offline, sem canal, com o aviso.
+        data.own_status = Some(PersonStatus::Invisible);
+        let people = data.people();
+        let me = people.iter().find(|p| p.id == "eu").expect("eu");
+        assert!(!me.online && me.invisible && me.channel.is_none());
+        assert_eq!(me.room.as_deref(), Some("geral"));
+        // De volta a online, o canal aparece na própria linha.
+        data.own_status = None;
+        let people = data.people();
+        let me = people.iter().find(|p| p.id == "eu").expect("eu");
+        assert!(me.online && me.channel.is_some());
     }
 
     fn ids(list: &[&str]) -> BTreeSet<String> {

@@ -326,7 +326,7 @@ impl People<'_> {
                 .interact_pointer_pos()
                 .unwrap_or(rect.left_bottom());
             actions.push(Action::PersonMenu {
-                channel: person.channel.as_ref().map(|(id, _)| id.clone()),
+                channel: person.room.clone(),
                 uid: person.id.clone(),
                 at,
             });
@@ -348,6 +348,7 @@ mod tests {
             seen,
             channel: channel.map(|name| ("id".to_owned(), name.to_owned())),
             live,
+            room: channel.map(|_| "id".to_owned()),
             color: None,
             custom: None,
         }

@@ -584,6 +584,7 @@ mod tests {
             seen: 0.0,
             channel: None,
             live: false,
+            room: None,
             color: None,
             custom: None,
         };

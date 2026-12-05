@@ -1153,6 +1153,48 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         if !me_hidden {
             return Err("a conta invisível não se viu offline".into());
         }
+        // Invisível de verdade: dentro de um canal a pessoa aparece no canal, para quem vê o canal,
+        // e continua offline na barra de pessoas, sem "em <canal>".
+        let in_geral = |view: &Community| {
+            view.snapshot()
+                .presence
+                .get("geral")
+                .is_some_and(|room| room.members.contains(&member.uid))
+        };
+        admin(
+            "PUT",
+            &format!("rooms/geral/members/{}", member.uid),
+            &json!({ "joinedAt": 1, "app": "teste" }),
+        )?;
+        wait_until(
+            "quem vê o canal vê nele o membro invisível, que continua offline na barra de pessoas",
+            || {
+                in_geral(&seen_by_keeper)
+                    && shown_to_keeper(&|p| {
+                        !p.online
+                            && p.channel.is_none()
+                            && !p.live
+                            && p.room.as_deref() == Some("geral")
+                    })
+            },
+        )?;
+        wait_until(
+            "o membro invisível não se vê online por estar num canal",
+            || {
+                in_geral(&seen_by_member)
+                    && seen_by_member.snapshot().people().iter().any(|p| {
+                        p.id == member.uid && !p.online && p.invisible && p.channel.is_none()
+                    })
+            },
+        )?;
+        admin(
+            "DELETE",
+            &format!("rooms/geral/members/{}", member.uid),
+            &Json::Null,
+        )?;
+        wait_until("o membro invisível sai do canal", || {
+            !in_geral(&seen_by_keeper)
+        })?;
         // Fechar o Nimbo invisível não regrava a última vez: o combinado para a queda foi desfeito.
         let seen_before = admin_get(&seen)?;
         std::thread::sleep(Duration::from_millis(1200));
@@ -1535,6 +1577,20 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
             &format!("rooms/geral/members/{}", member.uid),
             &json!({ "joinedAt": 1, "app": "teste" }),
         )?;
+        // Estar num canal não conta como online: sem a marca de presença, a barra não mostra o canal
+        // (a equipe ainda sabe onde a pessoa está, para mover ou desconectar).
+        wait_until(
+            "quem está num canal sem a marca de online continua offline na barra de pessoas",
+            || {
+                seen_by_keeper.snapshot().people().iter().any(|p| {
+                    p.id == member.uid
+                        && !p.online
+                        && p.channel.is_none()
+                        && p.room.as_deref() == Some("geral")
+                })
+            },
+        )?;
+        let presence = Presence::start(&db_x, &member.uid);
         wait_until(
             "a barra de pessoas mostra em que canal o membro está",
             || {
@@ -1545,6 +1601,8 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
                 })
             },
         )?;
+        presence.stop();
+        drop(presence);
         admin(
             "DELETE",
             &format!("rooms/geral/members/{}", member.uid),

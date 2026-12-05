@@ -522,6 +522,7 @@ Peças novas:
 | N13 | Troca: o nativo vira o Nimbo | Falta (só com o OK do dono) |
 | N14 | Pessoas e grupos (o que o site ganhou em 03/12/2026) | **Feito no emulador** (04/12/2026): presença, barra de pessoas, menu da pessoa (apelido, expulsar, banir; tirar do grupo e bloquear no grupo), painel "Meu grupo", entrada por convite, tela de acesso bloqueado e o status da pessoa (PR 39: online, ausente, não perturbe, invisível). Detalhes e o que ficou de fora logo abaixo |
 | N15 | Paridade com o site, PRs 42 a 46 (app oficial 0.6.0) | **Feito no emulador** (04/12/2026): mover e desconectar, emoji e ordem de canais e categorias, ausente automático, perfil e cartão da pessoa, configurações num lugar só (aparência, avisos, transmissão), tela do primeiro nome, boas-vindas e atalhos globais. Sem o atalho da webcam (N10). Detalhes abaixo |
+| N16 | O que a 0.6.1 do app oficial mudou | **Feito, sem teste com janela** (04/12/2026): o atalho de transmitir começa pela janela da frente, tecla que já tem dono pode ser atalho (o app só escuta) e invisível fica offline na barra de pessoas mesmo dentro de um canal. Testes unitários, `selftest` e duas contas no emulador; o que abre janela ou depende de tecla de verdade não foi testado. Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -670,7 +671,7 @@ mudou aqui: as da `main` já aceitam todos os campos.
 | Perfil (PR 42) | Cor do cartão, "sobre mim", status personalizado (frase, emoji, quando limpar) e o cartão da pessoa: clicar em alguém na barra de pessoas abre o cartão (faixa na cor escolhida, foto com a bolinha, selo do nível, onde a pessoa está, status, sobre, membro desde, cargos que quem olha pode ver, ações). O botão direito continua abrindo o menu, que ganhou "Ver perfil"; o cartão tem "Mais opções…". A frase aparece sob o nome na barra só enquanto a pessoa está online, e o próprio app apaga o status quando o prazo passa (`profile.rs`, com os mesmos limites das regras) |
 | Configurações num lugar só (PR 45) | A engrenagem do rodapé abre "Configurações" com cinco abas (`user_settings.rs`): Meu perfil; Aparência (tamanho de 80 a 150% pelo zoom do egui e modo compacto, com linhas mais baixas nos canais e nas pessoas); Avisos e status (ausente automático); Transmissão (720p ou 1080p, 30 ou 60 quadros, som do programa, do computador ou nenhum); Atalhos. Tudo menos o perfil fica neste aparelho (`preferencias.json`, ao lado da sessão guardada), vale na hora e na próxima abertura; valor desconhecido volta ao de fábrica. O seletor passa ao motor a escolha de Transmissão: 1080p a 60 é o teto de sempre (8 Mbps) e as outras escolhas descem na proporção do site (720p pede 3,5/6; 30 quadros, 70%) |
 | Nome e boas-vindas (PR 45) | Conta sem perfil cai na tela "Seu nome no Nimbo" (3 a 24 caracteres; o nativo não tinha). Logo depois de salvar o primeiro nome aparece, uma vez só, a caixa de boas-vindas (`welcome.rs`), com o link "Abrir meu perfil" |
-| Atalhos globais (PR 46) | Transmitir a tela (começa ou encerra), sair do canal e mostrar o Nimbo, com o Nimbo atrás de outro programa (`shortcuts.rs`). Nenhuma ação vem com atalho. A aba Atalhos grava: Ctrl ou Alt (com Shift, se quiser) e uma tecla, ou tecla de função sozinha; nunca a tecla Windows, nunca tecla sozinha, nunca as combinações que quase todo programa usa (copiar, colar, Alt+F4…). Uma combinação vale para uma ação só: dada a outra, a primeira fica sem atalho e um aviso diz qual. Esc ou clique fora desiste sem fechar a janela. O Windows registra (`RegisterHotKey`, sem repetição) numa linha própria, só enquanto há conta dentro e nunca durante a gravação; combinação que outro programa segura mostra o motivo embaixo da ação. Começar a transmitir, "mostrar o Nimbo" e atalho usado fora de canal trazem a janela para a frente; sair e encerrar, não |
+| Atalhos globais (PR 46) | Transmitir a tela (começa ou encerra), sair do canal e mostrar o Nimbo, com o Nimbo atrás de outro programa (`shortcuts.rs`). Nenhuma ação vem com atalho. A aba Atalhos grava: Ctrl ou Alt (com Shift, se quiser) e uma tecla, ou tecla de função sozinha; nunca a tecla Windows, nunca tecla sozinha, nunca as combinações que quase todo programa usa (copiar, colar, Alt+F4…). Uma combinação vale para uma ação só: dada a outra, a primeira fica sem atalho e um aviso diz qual. Esc ou clique fora desiste sem fechar a janela. O Windows registra (`RegisterHotKey`, sem repetição) numa linha própria, só enquanto há conta dentro e nunca durante a gravação. "Mostrar o Nimbo" e atalho usado fora de canal trazem a janela para a frente; sair e encerrar, não. Mudou com a 0.6.1 (seção seguinte): combinação que outro programa segura passou a ser só escutada, em vez de recusada, e começar a transmitir não traz mais a janela para a frente |
 | Janela minimizada | Com a janela minimizada o eframe não desenha nada e só chama `App::logic`. As respostas do miolo, a presença, os atalhos e `--exit-after` passaram para lá: antes, um atalho apertado com o Nimbo minimizado esperava a janela voltar |
 
 Como foi testado, só nos emuladores (9000 e 9099) com as regras da `main`:
@@ -719,6 +720,50 @@ Defeito conhecido, anterior a esta parte: o que vive no desenho da tela (cumprir
 desconectar, perceber que a sessão foi removida, apagar o status vencido, usar o convite) só anda quando a
 janela é desenhada, então com o Nimbo minimizado espera a janela voltar. As respostas do miolo, a presença e
 os atalhos já não esperam.
+
+### O que a 0.6.1 do app oficial mudou, no nativo (04/12/2026)
+
+Três pedidos do dono depois de usar a 0.6.0 (commit `93302cc` do site e do app oficial), feitos também aqui.
+Nenhuma regra do banco mudou.
+
+| Parte | O que faz |
+| --- | --- |
+| Transmitir pelo atalho começa pela janela da frente | No toque do atalho a thread dos atalhos anota a janela da frente e o processo dela (`GetForegroundWindow`; vale 3 s). O app procura essa janela entre as fontes do seletor, fora da thread que desenha (`picker::front_capture`), e a live começa por ela, com a qualidade e o som de Configurações > Transmissão, sem trazer o Nimbo para a frente e sem abrir a escolha; um aviso diz "Transmitindo {janela}". Se a janela da frente não está na lista (um diálogo, um menu), vale outra janela listada do mesmo programa. Jogo em tela cheia continua indo pelo monitor dele, com o som só do jogo. Com o próprio Nimbo ou a área de trabalho na frente não há janela: o Nimbo vem para a frente e abre a escolha, como antes (a tela inteira nunca vai ao ar sem a pessoa escolher). Se a live não começa, o Nimbo vem para a frente com o motivo. Apertar de novo encerra; apertar enquanto a live começa ou com a escolha aberta não faz nada |
+| Tecla que já tem dono pode ser atalho | Primeiro o app tenta o registro de sempre (`RegisterHotKey`, a combinação fica só com o Nimbo). Quando o Windows recusa (F12 sozinho é reservado ao depurador; combinação que outro programa já registrou), o app só escuta a tecla (`listen.rs`: gancho `WH_KEYBOARD_LL` numa thread só dele) e ela vale nos dois programas. F1, F5, F11 e F12 sozinhas são sempre só escutadas. O gancho existe só enquanto há um atalho assim; compara o código da tecla e Ctrl, Alt e Shift exatos (com a tecla Windows apertada não vale); uma ação por toque (tecla segurada não repete); não guarda nem repassa o que foi digitado; sempre devolve a tecla ao Windows (`CallNextHookEx`), e só avisa a thread dos atalhos por uma mensagem. Combinações de todo programa (Ctrl+C…), tecla comum sozinha e a tecla Windows continuam recusadas; a mesma combinação em duas ações é recusada ("Essa combinação já é de outra ação."). Na aba Atalhos, embaixo da ação: "Outro programa também usa essa tecla: ela vale nos dois." |
+| Invisível de verdade | Na barra de pessoas e no cartão, online é só a marca de presença (e, para a própria conta, "não está invisível"): estar num canal não conta mais. "em {canal}" e "ao vivo" só aparecem para quem está online. Quem vê o canal continua vendo a pessoa dentro dele, na barra lateral. A equipe ainda sabe em que canal a pessoa está, para mover ou desconectar (`Person::room`). No menu de status: "Você aparece offline para todos. Num canal, só quem vê o canal vê você nele." |
+
+Limite conhecido do atalho só escutado: com a janela de um programa aberto como administrador na frente, o
+gancho não recebe as teclas (os atalhos registrados recebem). A aba Atalhos diz isso.
+
+Como foi testado. O dono estava jogando em tela cheia, então nada que abre janela nem que mexe no teclado
+rodou; só o que segue:
+
+- Testes unitários (29 no miolo, 55 na janela; fmt e clippy `-D warnings` limpos): o código do Windows de
+  cada tecla aceita; uma ação por toque, com os modificadores exatos, e nunca com a tecla Windows; tecla que
+  não é de atalho nem é olhada; F1, F5, F11 e F12 nunca são pedidas ao Windows; combinação recusada pelo
+  Windows vai para a escuta; combinação repetida ou inválida sai com o motivo; a janela de um toque vale 3 s
+  e "nenhuma janela" não vale; a janela da frente é a listada ou outra do mesmo programa, nunca uma tela;
+  quem está num canal sem a marca de online fica offline, sem canal e sem "ao vivo", inclusive a própria
+  conta invisível.
+- `nimbo-core selftest`, 34 passos, "tudo certo": o passo do status agora põe o membro invisível num canal
+  e confere que quem cuida do grupo o vê dentro do canal e offline na barra de pessoas, e que ele mesmo não
+  se vê online; o passo das pessoas confere que o canal só aparece depois da marca de online.
+- Duas contas no emulador, lidas em texto (`nimbo-core people` e `nimbo-core sidebar`): Bia invisível e
+  transmitindo em Geral, Caio online no mesmo canal. O proprietário e o Caio viram "Bia · visto há 5 min"
+  entre os offline e "Caio · em Geral" entre os online; a barra lateral do Caio mostrou "Bia AO VIVO" dentro
+  de Geral; a Bia se viu offline, "invisível para os outros".
+
+Não testado, por depender de janela ou de tecla de verdade: a live começando pela janela da frente no app
+rodando (`--press "5000:screen" --front <janela>` entre dois apps de teste); a escolha abrindo com o Nimbo
+na frente; o Nimbo vindo para a frente quando a live não começa; o gancho instalado e recebendo uma tecla
+(há um teste que o põe e tira de verdade, sem tecla e sem janela, que só roda a pedido e **não foi rodado**:
+`cargo test --release -- --ignored hook`); dois apps com a mesma combinação (o segundo deve mostrar "vale
+nos dois"); a aba Atalhos e o menu de status desenhados com os textos novos.
+
+Com o Nimbo minimizado a live começa pelo atalho, mas quem assiste só conecta quando a janela volta: a
+entrega das ofertas de quem assiste ainda vive no desenho da tela (o defeito conhecido acima). Com o Nimbo
+só atrás do jogo, sem minimizar, o eframe continua desenhando a tela e isso não deve acontecer; não foi
+medido com um jogo em tela cheia de verdade na frente.
 
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
@@ -810,7 +855,9 @@ digita sozinho (`esq`, `dir`, `duplo`, `mover`, `tecla:Enter`, `texto:...`, `tud
 `--clicks` também arrasta (`arrastar`, `segurar`, `soltar`) e aceita tecla com Ctrl, Alt e Shift
 (`tecla:Ctrl+Alt+Shift+F24`). `--press "5000:screen;7000:leave"` entrega apertos de atalho (`screen`,
 `leave`, `show`) direto à linha dos atalhos, sem tocar no teclado; nesse modo a janela não vem para a
-frente e o app imprime uma linha por aperto com o que fez. `--idle-after <segundos>` encurta o prazo do
+frente e o app imprime uma linha por aperto com o que fez. `--front <janela>` diz qual janela esses
+apertos tratam como "a da frente" (sem isso, nenhuma: a janela da frente de verdade nunca entra num
+teste). `--idle-after <segundos>` encurta o prazo do
 ausente automático e `--idle-window` conta só o que acontece na janela de teste. As escolhas deste
 aparelho ficam em `preferencias.json` (`preferencias-emulador.json` nos emuladores), ao lado da sessão.
 

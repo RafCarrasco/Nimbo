@@ -79,6 +79,41 @@ fn default_audio(source: &PickerSource) -> AudioSource {
     }
 }
 
+/// O que transmitir de um item do seletor, com o som padrão dele. Quem começa a live troca a
+/// qualidade e o som pelos escolhidos em "Transmissão".
+fn capture_of(source: &PickerSource) -> Capture {
+    Capture {
+        source: source_for(source),
+        quality: Quality::default(),
+        audio: Some(default_audio(source)),
+        game: if source.game {
+            source.title.trim().chars().take(48).collect()
+        } else {
+            String::new()
+        },
+    }
+}
+
+/// O item do seletor para a janela da frente (`front_of` em `desktop/rust-app/src/sources.rs`).
+/// Se a da frente é uma janela auxiliar (um diálogo, um menu), vale a primeira janela listada do
+/// mesmo programa: é a ele que a pessoa está dando atenção.
+fn front_of(sources: &[PickerSource], window: isize, pid: u32) -> Option<&PickerSource> {
+    let windows = || sources.iter().filter(|s| s.kind == SourceKind::Window);
+    windows()
+        .find(|s| s.hwnd == window)
+        .or_else(|| windows().find(|s| pid != 0 && s.pid == pid))
+}
+
+/// A janela em que a pessoa está (a que estava na frente no toque do atalho), pronta para
+/// transmitir: o nome dela e o que capturar. `None` quando não é algo do seletor: o próprio
+/// Nimbo, a área de trabalho, a barra de tarefas. Aí quem chama abre a escolha, em vez de
+/// transmitir a tela inteira sem perguntar. Levanta a lista de janelas: chamar fora da thread
+/// que desenha.
+pub fn front_capture(window: isize, pid: u32) -> Option<(String, Capture)> {
+    let sources = picker_sources(&[]);
+    front_of(&sources, window, pid).map(|source| (source.title.clone(), capture_of(source)))
+}
+
 impl Picker {
     /// Abre o seletor; a lista é levantada fora da thread que desenha.
     pub fn open(ctx: &egui::Context, audio: StreamAudio) -> Self {
@@ -96,18 +131,7 @@ impl Picker {
                         .to_owned(),
                     screen: source.kind == SourceKind::Screen,
                     game: source.game,
-                    capture: Capture {
-                        source: source_for(source),
-                        // Quem abre o seletor troca pela qualidade e pelo som escolhidos em
-                        // "Transmissão".
-                        quality: Quality::default(),
-                        audio: Some(default_audio(source)),
-                        game: if source.game {
-                            source.title.trim().chars().take(48).collect()
-                        } else {
-                            String::new()
-                        },
-                    },
+                    capture: capture_of(source),
                     restore: (source.minimized && source.kind == SourceKind::Window)
                         .then_some(source.hwnd),
                 })
@@ -242,4 +266,60 @@ fn row(ui: &mut Ui, item: &Item) -> bool {
         painter.galley(pos2(left, below), app, theme::MUTED);
     }
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(kind: SourceKind, hwnd: isize, pid: u32) -> PickerSource {
+        PickerSource {
+            id: String::new(),
+            kind,
+            title: format!("janela {hwnd}"),
+            exe: String::new(),
+            path: String::new(),
+            hwnd,
+            pid,
+            monitor: 0,
+            minimized: false,
+            fullscreen: false,
+            game: false,
+        }
+    }
+
+    #[test]
+    fn the_front_window_is_the_one_listed_or_another_of_the_same_program() {
+        let listed = [
+            source(SourceKind::Screen, 0, 0),
+            source(SourceKind::Window, 10, 100),
+            source(SourceKind::Window, 20, 200),
+            source(SourceKind::Game, 0, 400),
+        ];
+        let hwnd_of = |window, pid| front_of(&listed, window, pid).map(|s| s.hwnd);
+        assert_eq!(hwnd_of(20, 200), Some(20));
+        // Um diálogo do jogo na frente (não está na lista): vale a janela do jogo.
+        assert_eq!(hwnd_of(11, 100), Some(10));
+        // O próprio Nimbo, a área de trabalho ou janela sem processo conhecido: nada.
+        assert_eq!(hwnd_of(30, 300), None);
+        assert_eq!(hwnd_of(30, 0), None);
+        // Tela nunca é "a janela da frente", mesmo que os números coincidam; jogo sem janela
+        // listada também não.
+        assert_eq!(hwnd_of(0, 0), None);
+        assert_eq!(hwnd_of(40, 400), None);
+    }
+
+    #[test]
+    fn a_front_window_goes_live_like_the_same_item_of_the_picker() {
+        // Janela comum: a própria janela, com o som só do programa dela.
+        let plain = capture_of(&source(SourceKind::Window, 10, 100));
+        assert!(matches!(plain.source, Source::Window(10)));
+        assert!(matches!(plain.audio, Some(AudioSource::Include(100))));
+        assert!(plain.game.is_empty());
+        // Jogo em janela: o nome vai no anúncio da live.
+        let mut game = source(SourceKind::Window, 10, 100);
+        game.game = true;
+        game.title = "  Jogo de Teste  ".into();
+        assert_eq!(capture_of(&game).game, "Jogo de Teste");
+    }
 }

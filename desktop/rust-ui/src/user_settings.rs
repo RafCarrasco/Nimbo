@@ -2,7 +2,7 @@
 //! para o banco (é o que os outros veem), com barra de "alterações não salvas"; o resto fica guardado
 //! neste aparelho e vale na hora.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use egui::{Align2, Color32, CursorIcon, Key, Rect, Sense, Ui, pos2, vec2};
@@ -70,8 +70,10 @@ pub struct Device<'a> {
     pub prefs: &'a mut Prefs,
     /// Há uma transmissão no ar.
     pub live: bool,
-    /// Atalhos que o Windows não registrou, com o motivo.
+    /// Atalhos que não deu para pôr para valer, com o motivo.
     pub problems: &'a BTreeMap<Shortcut, &'static str>,
+    /// Atalhos que o app só escuta, porque outro programa também usa a tecla.
+    pub shared: &'a BTreeSet<Shortcut>,
 }
 
 pub struct UserSettings {
@@ -822,14 +824,20 @@ impl UserSettings {
                 theme::MUTED,
                 room,
             );
-            let problem = (!problem.is_empty()).then(|| {
-                painter.layout(
-                    problem.to_owned(),
-                    theme::regular(12.5),
-                    theme::DANGER,
-                    room,
+            let bad = !problem.is_empty();
+            // Embaixo da ação: por que o atalho não vale, ou que ele vale nos dois programas.
+            let (remark, tone) = if bad {
+                (problem, theme::DANGER)
+            } else if !on && keys.is_some() && device.shared.contains(&action) {
+                (
+                    "Outro programa também usa essa tecla: ela vale nos dois.",
+                    theme::MUTED,
                 )
-            });
+            } else {
+                ("", theme::MUTED)
+            };
+            let problem = (!remark.is_empty())
+                .then(|| painter.layout(remark.to_owned(), theme::regular(12.5), tone, room));
             let text = title.size().y
                 + 3.0
                 + hint.size().y
@@ -842,9 +850,8 @@ impl UserSettings {
             let after = below + hint.size().y + 3.0;
             painter.galley(pos2(row.left() + PAD, top), title, theme::TEXT);
             painter.galley(pos2(row.left() + PAD, below), hint, theme::MUTED);
-            let bad = problem.is_some();
             if let Some(line) = problem {
-                painter.galley(pos2(row.left() + PAD, after), line, theme::DANGER);
+                painter.galley(pos2(row.left() + PAD, after), line, tone);
             }
             let clear = Rect::from_min_size(
                 pos2(row.right() - PAD - CLEAR, row.center().y - CLEAR / 2.0),
@@ -944,7 +951,10 @@ impl UserSettings {
         note(
             ui,
             "A combinação escolhida deixa de chegar aos outros programas enquanto o Nimbo estiver \
-             aberto: escolha uma que você não use no jogo. Os atalhos ficam guardados neste aparelho.",
+             aberto: escolha uma que você não use no jogo. Quando o Windows não deixa o Nimbo ficar \
+             com ela (o F12, ou uma que outro programa já pegou), ela vale nos dois; nesse caso, com \
+             um programa aberto como administrador na frente, o Nimbo não recebe a tecla. Os atalhos \
+             ficam guardados neste aparelho.",
         );
         ui.add_space(8.0);
     }

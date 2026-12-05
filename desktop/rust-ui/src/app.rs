@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,12 +43,12 @@ use crate::login::{self, LoginManager, Outcome, Timing};
 use crate::menu::{self, Entry, Item, Place};
 use crate::ops::{Done, Op};
 use crate::people::{self, People};
-use crate::picker::{Choice, Picker};
+use crate::picker::{self, Choice, Picker};
 use crate::prefs::{self, Prefs};
 use crate::script::Script;
 use crate::session_store;
 use crate::settings::{self, Settings};
-use crate::shortcuts::{Hotkeys, Shortcut};
+use crate::shortcuts::{Hotkeys, Press, Shortcut};
 use crate::sidebar::{Action, Connection, Drag, Hover, Sidebar};
 use crate::stage::{Stage, notice_bar};
 use crate::theme;
@@ -119,6 +119,8 @@ pub struct Args {
     pub clicks: Option<String>,
     /// Toques de atalho global para testar ("ms:ação;..."), sem tocar no teclado de verdade.
     pub press: Option<String>,
+    /// A janela que os toques de teste tratam como "a da frente" (sem isto, nenhuma).
+    pub front: Option<isize>,
     /// A tela cheia fica só dentro da janela (os testes não podem cobrir o monitor de quem usa).
     pub windowed_fullscreen: bool,
     /// Convite de um grupo (o link ou só o código), como abrir `?convite=` no site.
@@ -501,6 +503,12 @@ pub struct Nimbo {
     /// (`--press`).
     hotkeys: Hotkeys,
     presses: VecDeque<(Duration, Shortcut)>,
+    /// O atalho de transmitir foi apertado e a janela da frente está sendo procurada entre as
+    /// fontes (fora da thread que desenha): o nome dela e o que capturar, ou nada.
+    front_lookup: Option<Receiver<Option<(String, Capture)>>>,
+    /// A live no ar começou pelo atalho, com a pessoa em outro programa: se ela não começar, o
+    /// Nimbo vem para a frente com o motivo.
+    front_live: bool,
     /// Última vez que alguém mexeu na janela (o relógio do ausente automático nos testes).
     last_input: Arc<Mutex<Instant>>,
 }
@@ -624,6 +632,8 @@ impl Nimbo {
             greeting: Greeting::No,
             hotkeys: Hotkeys::start(cc.egui_ctx.clone()),
             presses,
+            front_lookup: None,
+            front_live: false,
             prefs,
             last_input: Arc::new(Mutex::new(Instant::now())),
         };
@@ -1306,19 +1316,114 @@ impl Nimbo {
                 break;
             }
             self.presses.pop_front();
-            self.hotkeys.press_for_test(action);
+            self.hotkeys
+                .press_for_test(action, self.args.front.unwrap_or(0));
         }
         let mut actions = Vec::new();
-        while let Some(action) = self.hotkeys.pressed() {
-            self.shortcut(ctx, action, &mut actions);
+        while let Some(press) = self.hotkeys.pressed() {
+            self.shortcut(ctx, press, &mut actions);
         }
+        self.sync_front(ctx, &mut actions);
         actions
     }
 
-    /// Um atalho global foi apertado, talvez com o Nimbo atrás de um jogo. O que precisa de escolha
-    /// na tela (o que transmitir) ou de explicação traz a janela para a frente; o resto acontece sem
-    /// tirar a pessoa do jogo.
-    fn shortcut(&mut self, ctx: &egui::Context, action: Shortcut, actions: &mut Vec<Action>) {
+    /// Traz a janela do Nimbo para a frente. Nos testes (`--press`) só diz que traria: tiraria o
+    /// foco de quem usa o computador.
+    fn come_forward(&self, ctx: &egui::Context) {
+        if self.args.press.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    /// O que um atalho fez, para os testes (`--press`) lerem.
+    fn report_shortcut(&self, action: Shortcut, done: &str, forward: bool) {
+        if self.args.press.is_some() {
+            println!(
+                "{}",
+                json!({ "atalho": action.key(), "fez": done, "janela_para_a_frente": forward })
+            );
+        }
+    }
+
+    /// O atalho de transmitir, depois de procurada a janela da frente: a live começa por ela, sem
+    /// tirar a pessoa de onde está. Sem janela para transmitir (o próprio Nimbo ou a área de
+    /// trabalho na frente), o Nimbo vem para a frente e abre a escolha: a tela inteira nunca vai
+    /// ao ar sem a pessoa escolher. Se a live não começa, o Nimbo vem para a frente com o motivo.
+    fn sync_front(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if let Some(found) = self
+            .front_lookup
+            .as_ref()
+            .and_then(|lookup| match lookup.try_recv() {
+                Ok(found) => Some(found),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(None),
+            })
+        {
+            self.front_lookup = None;
+            let ready = self.account.as_mut().and_then(|account| {
+                let room = account.room.clone()?;
+                let lives = account.lives.as_mut()?;
+                // Saiu do canal, ou a live começou por outro caminho enquanto a lista era lida.
+                lives
+                    .broadcasting
+                    .is_none()
+                    .then_some((room, lives, account.session.uid.clone()))
+            });
+            match (found, ready) {
+                (Some((title, mut capture)), Some((room, lives, uid))) => {
+                    // A qualidade e o som são os escolhidos em Configurações > Transmissão.
+                    capture.quality = self.prefs.quality();
+                    capture.audio = self.prefs.sound(capture.audio);
+                    Self::start_broadcast(lives, &room, &uid, capture, ctx);
+                    self.front_live = true;
+                    let title: String = title.chars().take(60).collect();
+                    self.toasts
+                        .show_text(format!("Transmitindo {title}"), Tone::Success);
+                    self.report_shortcut(Shortcut::Screen, "começou pela janela da frente", false);
+                }
+                (None, Some(_)) => {
+                    actions.push(Action::PickSource);
+                    self.come_forward(ctx);
+                    self.report_shortcut(Shortcut::Screen, "abriu o seletor", true);
+                }
+                (_, None) => {}
+            }
+        }
+        if self.front_live {
+            let live = self
+                .account
+                .as_ref()
+                .and_then(|account| account.lives.as_ref())
+                .and_then(|lives| lives.broadcasting.as_ref());
+            match live.map(|live| (live.state(), live.error())) {
+                // Com a janela atrás de outro programa nada na tela muda: sem pedir, não haveria
+                // um quadro para ver como a live começou.
+                Some((BroadcastState::Starting, _)) => {
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                }
+                Some((BroadcastState::Failed, reason)) => {
+                    // A pessoa está em outro programa: o Nimbo vem mostrar o motivo.
+                    self.front_live = false;
+                    let text = if reason.is_empty() {
+                        "A transmissão não começou.".to_owned()
+                    } else {
+                        format!("A transmissão não começou: {reason}")
+                    };
+                    self.toasts.show_text(text, Tone::Error);
+                    self.come_forward(ctx);
+                    self.report_shortcut(Shortcut::Screen, "a transmissão não começou", true);
+                }
+                _ => self.front_live = false,
+            }
+        }
+    }
+
+    /// Um atalho global foi apertado, talvez com o Nimbo atrás de um jogo. Nada tira a pessoa do
+    /// jogo: a live começa pela janela em que ela está. O Nimbo só vem para a frente quando precisa
+    /// de uma escolha (não há janela para transmitir) ou de explicação.
+    fn shortcut(&mut self, ctx: &egui::Context, press: Press, actions: &mut Vec<Action>) {
+        let action = press.action;
         let account = self.account.as_ref();
         let in_room = account.is_some_and(|account| account.room.is_some());
         let broadcasting = account
@@ -1346,24 +1451,36 @@ impl Nimbo {
                 actions.push(Action::StopBroadcast);
                 "encerrou a transmissão"
             }
-            // Começar a transmitir pede uma escolha na janela (o que mostrar). Apertado de novo com
-            // o seletor aberto, não abre outro.
-            Shortcut::Screen => {
-                forward = true;
-                actions.push(Action::PickSource);
-                "abriu o seletor"
+            // Apertado de novo enquanto a janela da frente é procurada ou com o seletor aberto:
+            // uma vez só.
+            Shortcut::Screen if self.front_lookup.is_some() || self.picker.is_some() => {
+                "já estava começando"
             }
+            Shortcut::Screen => match press.front() {
+                // A live começa pela janela em que a pessoa está. Achar essa janela entre as
+                // fontes levanta a lista de janelas: fora da thread que desenha.
+                Some((window, pid)) => {
+                    let (found, lookup) = channel();
+                    let repaint = ctx.clone();
+                    std::thread::spawn(move || {
+                        let _ = found.send(picker::front_capture(window, pid));
+                        repaint.request_repaint();
+                    });
+                    self.front_lookup = Some(lookup);
+                    "procurou a janela da frente"
+                }
+                // Nenhuma janela na frente: é preciso escolher o que mostrar.
+                None => {
+                    forward = true;
+                    actions.push(Action::PickSource);
+                    "abriu o seletor"
+                }
+            },
         };
-        if self.args.press.is_some() {
-            // Nos testes a janela não vem para a frente: tiraria o foco de quem usa o computador.
-            println!(
-                "{}",
-                json!({ "atalho": action.key(), "fez": done, "janela_para_a_frente": forward })
-            );
-        } else if forward {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if forward {
+            self.come_forward(ctx);
         }
+        self.report_shortcut(action, done, forward);
     }
 
     /// O retrato da comunidade, quando a conta já está nela.
@@ -1816,7 +1933,10 @@ impl Nimbo {
                     let entry =
                         Entry::status(status.label(), Dot::choice(status), status == current);
                     let entry = match status {
-                        PersonStatus::Invisible => entry.hint("Você aparece offline para todos."),
+                        PersonStatus::Invisible => entry.hint(
+                            "Você aparece offline para todos. Num canal, só quem vê o canal vê \
+                             você nele.",
+                        ),
                         _ => entry,
                     };
                     // A escolha vale em todos os aparelhos da conta: quem decide é o banco.
@@ -2241,7 +2361,7 @@ impl Nimbo {
                 .people()
                 .into_iter()
                 .find(|person| person.id == card.uid)
-                .and_then(|person| person.channel.map(|(id, _)| id));
+                .and_then(|person| person.room);
             // "Mais opções" só aparece se o menu da pessoa tiver o que fazer além do que o cartão já
             // oferece.
             let target = MenuTarget::Person {
@@ -2279,7 +2399,7 @@ impl Nimbo {
                 .and_then(|account| account.lives.as_ref())
                 .is_some_and(|lives| lives.broadcasting.is_some());
             let before = self.prefs.clone();
-            let problems = self.hotkeys.problems();
+            let hotkeys = self.hotkeys.state();
             let event = self.user_settings.as_mut().and_then(|window| {
                 window.show(
                     ctx,
@@ -2290,7 +2410,8 @@ impl Nimbo {
                     user_settings::Device {
                         prefs: &mut self.prefs,
                         live,
-                        problems: &problems,
+                        problems: &hotkeys.problems,
+                        shared: &hotkeys.shared,
                     },
                 )
             });

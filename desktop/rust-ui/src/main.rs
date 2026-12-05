@@ -33,6 +33,7 @@ mod emoji;
 mod group_panel;
 mod idle;
 mod images;
+mod listen;
 mod live;
 // O login pelo navegador é o do app atual, sem cópia: mesma porta local, mesmo código de uso único.
 #[allow(dead_code)]
@@ -101,6 +102,9 @@ fn main() -> eframe::Result {
             // Toques de atalho global sem tocar no teclado: "ms:ação" separados por `;` (as ações são
             // `screen`, `leave` e `show`). A janela não vem para a frente de verdade nesses testes.
             "--press" => args.press = list.next(),
+            // A janela que os toques de teste tratam como "a da frente" (o identificador dela no
+            // Windows). Sem isto, nenhuma: a janela da frente de verdade nunca entra num teste.
+            "--front" => args.front = list.next().and_then(|window| window.parse().ok()),
             "--fullscreen-in-window" => args.windowed_fullscreen = true,
             "--site" => args.site = list.next(),
             // Convite de um grupo (o link ou o código), como abrir `?convite=` no site.
