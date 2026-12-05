@@ -3,15 +3,20 @@
 //!
 //! Botão direito: numa pessoa abre o menu dela; num canal ou categoria (equipe), o menu de
 //! edição. Cadeados e cores de cargo só aparecem para o proprietário (cargos são segredo dele).
+//!
+//! A equipe arrasta canais (dentro da categoria ou para outra) e categorias para reordenar. Só o que
+//! foi arrastado muda de posição; os canais do Nimbo e a categoria padrão ficam sempre em cima.
 
 use std::collections::BTreeSet;
 
-use egui::{Align2, CursorIcon, Pos2, Rect, Sense, TextureHandle, Ui, pos2, vec2};
+use egui::{Align2, CursorIcon, PointerButton, Pos2, Rect, Sense, TextureHandle, Ui, pos2, vec2};
 use lucide_icons::Icon;
-use nimbo_core::community::Snapshot;
+use nimbo_core::admin::is_system_channel;
+use nimbo_core::community::{Category, Channel, DEFAULT_CATEGORY, Snapshot};
 use nimbo_core::presence::PersonStatus;
 
 use crate::dialogs::Dialog;
+use crate::emoji;
 use crate::images::Images;
 use crate::live::BroadcastState;
 use crate::ops::Op;
@@ -83,6 +88,117 @@ pub enum Action {
     },
 }
 
+/// Canal ou categoria que a equipe está arrastando para outro lugar da barra.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drag {
+    pub category: bool,
+    pub id: String,
+    pub name: String,
+}
+
+/// Onde o item arrastado cairia: os vizinhos (sem ele), já na ordem, e a posição entre eles.
+#[derive(Clone, Debug, PartialEq)]
+struct Placement {
+    /// Categoria de destino (só para canal).
+    into: String,
+    others: Vec<(String, f64)>,
+    index: usize,
+}
+
+/// Uma categoria como foi desenhada neste quadro, para saber onde cai o que é arrastado.
+struct Block {
+    id: String,
+    /// Dá para arrastar (a padrão fica sempre em cima).
+    movable: bool,
+    order: f64,
+    header: Rect,
+    /// Do título ao fim do último canal.
+    whole: Rect,
+    /// Canais que dá para arrastar, na ordem, com a posição de cada um (mesmo com ela recolhida).
+    slots: Vec<(String, f64)>,
+    /// Os mesmos canais, com a linha do nome de cada um na tela (nenhum, com ela recolhida).
+    rows: Vec<(String, Rect)>,
+}
+
+/// Onde o item cairia se fosse solto com o ponteiro nesta altura (`locate` de `Sidebar.tsx`): os
+/// vizinhos, a posição entre eles e a altura da linha que mostra isso. Nada quando não há lugar, ou
+/// é o lugar em que ele já está.
+fn locate(drag: &Drag, y: f32, blocks: &[Block]) -> Option<(Placement, f32)> {
+    if drag.category {
+        let movable: Vec<&Block> = blocks.iter().filter(|block| block.movable).collect();
+        let others: Vec<&Block> = movable
+            .iter()
+            .copied()
+            .filter(|block| block.id != drag.id)
+            .collect();
+        let last = others.last()?;
+        let index = others
+            .iter()
+            .filter(|block| block.header.center().y < y)
+            .count();
+        if movable.iter().position(|block| block.id == drag.id) == Some(index) {
+            return None;
+        }
+        let line = others
+            .get(index)
+            .map_or(last.whole.bottom() + 6.0, |block| block.whole.top() - 6.0);
+        let placement = Placement {
+            into: String::new(),
+            others: others
+                .iter()
+                .map(|block| (block.id.clone(), block.order))
+                .collect(),
+            index,
+        };
+        return Some((placement, line));
+    }
+    // Canal: a categoria debaixo do ponteiro (ou a mais perto) e, nela, entre quais canais.
+    let distance = |block: &Block| {
+        if y < block.whole.top() {
+            block.whole.top() - y
+        } else if y > block.whole.bottom() {
+            y - block.whole.bottom()
+        } else {
+            0.0
+        }
+    };
+    let home = blocks
+        .iter()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+    let others: Vec<(String, f64)> = home
+        .slots
+        .iter()
+        .filter(|(id, _)| *id != drag.id)
+        .cloned()
+        .collect();
+    let rows: Vec<&(String, Rect)> = home.rows.iter().filter(|(id, _)| *id != drag.id).collect();
+    // Categoria recolhida: os canais não estão na tela, e o que cai nela vai para o fim.
+    let index = if rows.len() == others.len() {
+        rows.iter().filter(|(_, row)| row.center().y < y).count()
+    } else {
+        others.len()
+    };
+    if others.len() != home.slots.len()
+        && home.slots.iter().position(|(id, _)| *id == drag.id) == Some(index)
+    {
+        return None;
+    }
+    let line = match rows.get(index) {
+        Some((_, row)) => row.top() - 1.0,
+        None => {
+            rows.last()
+                .map_or(home.whole.bottom(), |(_, row)| row.bottom())
+                + 1.0
+        }
+    };
+    let placement = Placement {
+        into: home.id.clone(),
+        others,
+        index,
+    };
+    Some((placement, line))
+}
+
 /// Canal em que a pessoa está, para o painel de conexão acima da conta.
 pub struct Connection<'a> {
     pub online: bool,
@@ -112,6 +228,8 @@ pub struct Sidebar<'a> {
     pub people_open: bool,
     /// Sai daqui: quem está ao vivo com o mouse em cima.
     pub hover: Option<Hover>,
+    /// O que a equipe está arrastando na barra (fica guardado entre os quadros).
+    pub drag: &'a mut Option<Drag>,
 }
 
 impl Sidebar<'_> {
@@ -228,6 +346,8 @@ impl Sidebar<'_> {
         let uid = data.uid.as_str();
         let staff = data.level.is_staff();
         let mut first = true;
+        // O que está na barra neste desenho, para saber onde cai o que a equipe arrasta.
+        let mut blocks: Vec<Block> = Vec::new();
         for (category_id, category) in data.ordered_categories() {
             let channels: Vec<_> = data
                 .ordered_channels()
@@ -254,43 +374,168 @@ impl Sidebar<'_> {
                 data.category_access.get(category_id).copied(),
                 data.category_roles.get(category_id),
             );
-            self.category_row(
-                ui,
-                actions,
-                category_id,
-                &category.name,
-                collapsed,
-                &lock,
-                staff,
+            let top = ui.cursor().top();
+            let header =
+                self.category_row(ui, actions, category_id, category, collapsed, &lock, staff);
+            // A equipe arrasta o que pode editar: os canais a que tem acesso (menos os que vêm com o
+            // Nimbo) e as categorias (menos a padrão, que fica sempre em cima).
+            let sortable =
+                |id: &str| staff && !is_system_channel(id) && data.channel_allowed(id, uid);
+            let mut block = Block {
+                id: category_id.clone(),
+                movable: staff && category_id != DEFAULT_CATEGORY,
+                order: category.order,
+                header,
+                whole: header,
+                slots: channels
+                    .iter()
+                    .filter(|(id, _)| sortable(id))
+                    .map(|(id, channel)| ((*id).clone(), channel.slot()))
+                    .collect(),
+                rows: Vec::new(),
+            };
+            if !collapsed {
+                for (id, channel) in channels {
+                    let row = self.channel_row(ui, actions, id, channel, staff);
+                    if sortable(id) {
+                        block.rows.push((id.clone(), row));
+                    }
+                }
+            }
+            block.whole = Rect::from_min_max(
+                pos2(header.left(), top),
+                pos2(header.right(), ui.cursor().top()),
             );
-            if collapsed {
-                continue;
+            blocks.push(block);
+        }
+        self.dragging(ui, actions, &blocks);
+    }
+
+    /// Arrastar para reordenar: a linha de onde o item cairia, a etiqueta que segue o mouse e, ao
+    /// soltar, a gravação. Esc cancela.
+    fn dragging(&mut self, ui: &mut Ui, actions: &mut Vec<Action>, blocks: &[Block]) {
+        let Some(drag) = self.drag.clone() else {
+            return;
+        };
+        let (pointer, down, escape) = ui.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_down(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if escape {
+            *self.drag = None;
+            return;
+        }
+        let frame = ui.clip_rect();
+        let target = pointer
+            .and_then(|pointer| locate(&drag, pointer.y, blocks))
+            .filter(|(_, line)| frame.y_range().contains(*line));
+        if !down {
+            *self.drag = None;
+            if let Some((placement, _)) = target {
+                actions.push(Action::Run(self.place_op(&drag, placement)));
             }
-            for (id, channel) in channels {
-                self.channel_row(ui, actions, id, &channel.name, staff);
-            }
+            return;
+        }
+        ui.ctx().request_repaint();
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        let Some(pointer) = pointer else {
+            return;
+        };
+        // Perto da borda, a lista rola.
+        if pointer.y < frame.top() + 28.0 {
+            ui.scroll_with_delta(vec2(0.0, 14.0));
+        } else if pointer.y > frame.bottom() - 28.0 {
+            ui.scroll_with_delta(vec2(0.0, -14.0));
+        }
+        if let Some((_, line)) = target {
+            ui.painter()
+                .hline(frame.x_range(), line, (2.0, theme::PRIMARY));
+        }
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::unique("arrasto-da-barra"),
+        ));
+        let label = theme::line(
+            &painter,
+            &drag.name,
+            theme::semibold(13.0),
+            theme::TEXT,
+            200.0,
+        );
+        let tag = Rect::from_min_size(pointer + vec2(14.0, 12.0), label.size() + vec2(20.0, 12.0));
+        painter.rect_filled(tag, 8.0, theme::SURFACE_3);
+        painter.rect_stroke(tag, 8.0, (1.0, theme::BORDER), egui::StrokeKind::Inside);
+        painter.galley(tag.min + vec2(10.0, 6.0), label, theme::TEXT);
+    }
+
+    /// A gravação de onde o item foi solto, com o que esta conta sabe de onde ele estava.
+    fn place_op(&self, drag: &Drag, placement: Placement) -> Op {
+        let data = self.data;
+        if drag.category {
+            return Op::PlaceCategory {
+                id: drag.id.clone(),
+                others: placement.others,
+                index: placement.index,
+                category_roles: data.category_roles.clone(),
+            };
+        }
+        Op::PlaceChannel {
+            id: drag.id.clone(),
+            category: placement.into,
+            others: placement.others,
+            index: placement.index,
+            from: data
+                .channels
+                .get(&drag.id)
+                .map_or(DEFAULT_CATEGORY, |channel| channel.category_id.as_str())
+                .to_owned(),
+            own_roles: data
+                .channel_roles
+                .get(&drag.id)
+                .is_some_and(|roles| !roles.is_empty()),
         }
     }
 
     #[expect(clippy::too_many_arguments)]
     fn category_row(
-        &self,
+        &mut self,
         ui: &mut Ui,
         actions: &mut Vec<Action>,
         id: &str,
-        name: &str,
+        category: &Category,
         collapsed: bool,
         lock: &str,
         staff: bool,
-    ) {
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-        let hovered = ui.rect_contains_pointer(rect);
-        let color = if response.hovered() {
-            theme::TEXT
+    ) -> Rect {
+        let name = category.name.as_str();
+        let movable = staff && id != DEFAULT_CATEGORY;
+        let sense = if movable {
+            Sense::click_and_drag()
         } else {
-            theme::MUTED
+            Sense::click()
         };
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), sense);
+        if movable && response.drag_started_by(PointerButton::Primary) {
+            *self.drag = Some(Drag {
+                category: true,
+                id: id.to_owned(),
+                name: name.to_owned(),
+            });
+        }
+        // Durante um arrasto, as outras linhas não acendem nem mostram os botões.
+        let hovered = self.drag.is_none() && ui.rect_contains_pointer(rect);
+        let mut color = if hovered { theme::TEXT } else { theme::MUTED };
+        // O que está sendo arrastado fica apagado no lugar de origem.
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.category && drag.id == id)
+        {
+            color = color.gamma_multiply(0.4);
+        }
         let painter = ui.painter().clone();
         let chevron = if collapsed {
             Icon::ChevronRight
@@ -304,16 +549,31 @@ impl Sidebar<'_> {
             14.0,
             color,
         );
+        // O emoji da categoria vem antes do nome.
+        let lead = if category.icon.is_empty() {
+            0.0
+        } else {
+            emoji::draw(
+                &painter,
+                pos2(rect.left() + 22.0 + 7.0, rect.center().y),
+                &category.icon,
+                12.0,
+            );
+            19.0
+        };
         let reserved = if staff { 52.0 } else { 0.0 } + if lock.is_empty() { 0.0 } else { 16.0 };
         let title = theme::spaced(
             &painter,
             &name.to_uppercase(),
             theme::bold(11.0),
             color,
-            rect.width() - 26.0 - reserved,
+            rect.width() - 26.0 - reserved - lead,
             0.66,
         );
-        let text_at = pos2(rect.left() + 22.0, rect.center().y - title.size().y / 2.0);
+        let text_at = pos2(
+            rect.left() + 22.0 + lead,
+            rect.center().y - title.size().y / 2.0,
+        );
         let after = text_at.x + title.size().x;
         painter.galley(text_at, title, color);
         if !lock.is_empty() {
@@ -369,16 +629,19 @@ impl Sidebar<'_> {
                 at,
             });
         }
+        rect
     }
 
+    /// Desenha o canal e quem está nele. Devolve a linha do nome (para o arrasto).
     fn channel_row(
         &mut self,
         ui: &mut Ui,
         actions: &mut Vec<Action>,
         id: &str,
-        name: &str,
+        channel: &Channel,
         staff: bool,
-    ) {
+    ) -> Rect {
+        let name = channel.name.as_str();
         let data = self.data;
         let uid = data.uid.as_str();
         let allowed = data.channel_allowed(id, uid);
@@ -405,9 +668,22 @@ impl Sidebar<'_> {
         );
 
         ui.add_space(2.0);
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-        let hovered = ui.rect_contains_pointer(rect);
+        let sortable = staff && allowed && !is_system_channel(id);
+        let sense = if sortable {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), sense);
+        if sortable && response.drag_started_by(PointerButton::Primary) {
+            *self.drag = Some(Drag {
+                category: false,
+                id: id.to_owned(),
+                name: name.to_owned(),
+            });
+        }
+        // Durante um arrasto, as outras linhas não acendem nem mostram os botões.
+        let hovered = self.drag.is_none() && ui.rect_contains_pointer(rect);
         let active = self.room == id;
         let painter = ui.painter().clone();
         if active {
@@ -423,18 +699,26 @@ impl Sidebar<'_> {
         if !allowed {
             color = color.gamma_multiply(0.5);
         }
+        // O que está sendo arrastado fica apagado no lugar de origem.
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| !drag.category && drag.id == id)
+        {
+            color = color.gamma_multiply(0.4);
+        }
         let (glyph, size) = if allowed {
             (Icon::MonitorPlay, 16.0)
         } else {
             (Icon::Lock, 15.0)
         };
-        icon(
-            &painter,
-            pos2(rect.left() + 8.0 + 8.0, rect.center().y),
-            glyph,
-            size,
-            color,
-        );
+        let mark = pos2(rect.left() + 8.0 + 8.0, rect.center().y);
+        // Com emoji escolhido, ele fica no lugar do ícone do canal (o cadeado continua valendo).
+        if allowed && !channel.icon.is_empty() {
+            emoji::draw(&painter, mark, &channel.icon, 15.0);
+        } else {
+            icon(&painter, mark, glyph, size, color);
+        }
         let mut right = rect.right() - 8.0 - if staff { 24.0 } else { 0.0 };
         if live_now > 0 {
             right -= live_count(&painter, pos2(right, rect.center().y), live_now) + 8.0;
@@ -511,7 +795,7 @@ impl Sidebar<'_> {
         }
 
         if members.is_empty() {
-            return;
+            return rect;
         }
         ui.add_space(2.0);
         let ctx = ui.ctx().clone();
@@ -588,6 +872,7 @@ impl Sidebar<'_> {
             }
         }
         ui.add_space(4.0);
+        rect
     }
 
     /// "Conectado" + nome do canal + botão de sair, como o painel de voz do site.
@@ -801,5 +1086,165 @@ impl Sidebar<'_> {
             theme::regular(10.5),
             theme::MUTED.gamma_multiply(0.55),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Uma categoria como a barra desenha: título de 24 px e 36 px por canal.
+    fn block(id: &str, movable: bool, order: f64, top: f32, channels: &[(&str, f64)]) -> Block {
+        let header = Rect::from_min_size(pos2(0.0, top), vec2(240.0, 24.0));
+        let rows: Vec<(String, Rect)> = channels
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| {
+                let row =
+                    Rect::from_min_size(pos2(0.0, top + 26.0 + i as f32 * 36.0), vec2(240.0, 34.0));
+                ((*id).to_owned(), row)
+            })
+            .collect();
+        let bottom = rows.last().map_or(header.bottom(), |(_, row)| row.bottom());
+        Block {
+            id: id.to_owned(),
+            movable,
+            order,
+            header,
+            whole: Rect::from_min_max(header.min, pos2(240.0, bottom)),
+            slots: channels
+                .iter()
+                .map(|(id, slot)| ((*id).to_owned(), *slot))
+                .collect(),
+            rows,
+        }
+    }
+
+    fn collapsed(mut block: Block) -> Block {
+        block.rows.clear();
+        block.whole = block.header;
+        block
+    }
+
+    fn channel(id: &str) -> Drag {
+        Drag {
+            category: false,
+            id: id.to_owned(),
+            name: id.to_owned(),
+        }
+    }
+
+    fn category(id: &str) -> Drag {
+        Drag {
+            category: true,
+            id: id.to_owned(),
+            name: id.to_owned(),
+        }
+    }
+
+    /// Padrão (nada para arrastar), A com três canais e B com um.
+    fn bar() -> Vec<Block> {
+        vec![
+            block("lives", false, 0.0, 0.0, &[]),
+            block(
+                "a",
+                true,
+                1000.0,
+                40.0,
+                &[("a1", 1000.0), ("a2", 2000.0), ("a3", 3000.0)],
+            ),
+            block("b", true, 2000.0, 200.0, &[("b1", 500.0)]),
+        ]
+    }
+
+    fn ids(placement: &Placement) -> Vec<&str> {
+        placement.others.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_channel_lands_between_the_ones_around_the_pointer() {
+        let bar = bar();
+        // a1 em 66..100, a2 em 102..136, a3 em 138..172.
+        let (placement, line) = locate(&channel("a1"), 125.0, &bar).expect("depois do a2");
+        assert_eq!(placement.into, "a");
+        assert_eq!(ids(&placement), ["a2", "a3"]);
+        assert_eq!(placement.index, 1);
+        assert_eq!(line, 137.0);
+
+        // No fim da categoria, a linha fica debaixo do último.
+        let (placement, line) = locate(&channel("a1"), 170.0, &bar).expect("no fim");
+        assert_eq!(placement.index, 2);
+        assert_eq!(line, 173.0);
+
+        // De baixo para cima.
+        let (placement, line) = locate(&channel("a3"), 70.0, &bar).expect("no começo");
+        assert_eq!((placement.index, line), (0, 65.0));
+        assert_eq!(placement.others[0], ("a1".to_owned(), 1000.0));
+    }
+
+    #[test]
+    fn dropping_where_it_already_is_does_nothing() {
+        let bar = bar();
+        // Em cima dele mesmo e logo acima do vizinho de baixo: continua o primeiro.
+        assert_eq!(locate(&channel("a1"), 80.0, &bar), None);
+        assert_eq!(locate(&channel("a1"), 110.0, &bar), None);
+        assert_eq!(locate(&channel("a2"), 120.0, &bar), None);
+        // Único canal da categoria.
+        assert_eq!(locate(&channel("b1"), 240.0, &bar), None);
+        // Categoria no lugar dela, e quando só há uma para arrastar.
+        assert_eq!(locate(&category("a"), 45.0, &bar), None);
+        assert_eq!(locate(&category("b"), 300.0, &bar), None);
+        assert_eq!(locate(&category("a"), 300.0, &bar[..2]), None);
+    }
+
+    #[test]
+    fn a_channel_changes_category_when_dropped_in_another() {
+        let mut bar = bar();
+        let (placement, line) = locate(&channel("a2"), 250.0, &bar).expect("depois do b1");
+        assert_eq!(placement.into, "b");
+        assert_eq!(ids(&placement), ["b1"]);
+        assert_eq!(placement.index, 1);
+        assert_eq!(line, 261.0);
+
+        // Categoria sem canal que dê para arrastar: cai nela, no fim.
+        let (placement, _) = locate(&channel("a2"), 10.0, &bar).expect("na padrão");
+        assert_eq!(placement.into, "lives");
+        assert!(placement.others.is_empty());
+        assert_eq!(placement.index, 0);
+
+        // Recolhida: os canais não estão na tela e o que cai nela vai para o fim.
+        bar[2] = collapsed(block(
+            "b",
+            true,
+            2000.0,
+            200.0,
+            &[("b1", 500.0), ("b2", 900.0)],
+        ));
+        let (placement, line) = locate(&channel("a2"), 210.0, &bar).expect("na recolhida");
+        assert_eq!(placement.into, "b");
+        assert_eq!(placement.index, 2);
+        assert_eq!(line, 225.0);
+    }
+
+    #[test]
+    fn a_category_lands_between_the_other_ones_and_never_above_the_default() {
+        let mut bar = bar();
+        bar.push(block("c", true, 3000.0, 300.0, &[]));
+        // C para cima de A: a padrão não entra na conta, então a posição 0 é logo depois dela.
+        let (placement, line) = locate(&category("c"), 5.0, &bar).expect("em cima");
+        assert_eq!(ids(&placement), ["a", "b"]);
+        assert_eq!(placement.index, 0);
+        assert_eq!(line, 34.0);
+        assert_eq!(placement.others[1], ("b".to_owned(), 2000.0));
+
+        // A para o fim.
+        let (placement, line) = locate(&category("a"), 400.0, &bar).expect("no fim");
+        assert_eq!(ids(&placement), ["b", "c"]);
+        assert_eq!(placement.index, 2);
+        assert_eq!(line, 330.0);
+
+        // A entre B e C.
+        let (placement, _) = locate(&category("a"), 250.0, &bar).expect("no meio");
+        assert_eq!(placement.index, 1);
     }
 }

@@ -43,7 +43,7 @@ use crate::picker::{Choice, Picker};
 use crate::script::Script;
 use crate::session_store;
 use crate::settings::{self, Settings};
-use crate::sidebar::{Action, Connection, Hover, Sidebar};
+use crate::sidebar::{Action, Connection, Drag, Hover, Sidebar};
 use crate::stage::{Stage, notice_bar};
 use crate::theme;
 use crate::video::Videos;
@@ -458,6 +458,8 @@ pub struct Nimbo {
     invite_note: String,
     /// Barra de pessoas aberta ou fechada por quem usa (sem escolha, depende da largura da janela).
     people_open: Option<bool>,
+    /// Canal ou categoria que a equipe está arrastando na barra lateral.
+    place_drag: Option<Drag>,
 }
 
 /// Sobre o que é o menu do botão direito.
@@ -539,6 +541,7 @@ impl Nimbo {
             invite_text: String::new(),
             invite_note: String::new(),
             people_open: None,
+            place_drag: None,
         };
         app.invite = app.args.invite.as_deref().and_then(group::invite_code);
         if app.args.invite.is_some() && app.invite.is_none() {
@@ -1173,6 +1176,7 @@ impl Nimbo {
             project,
             invite,
             people_open,
+            place_drag,
             ..
         } = self;
         let Some(account) = account.as_mut() else {
@@ -1354,6 +1358,7 @@ impl Nimbo {
                 admin_open: admin.is_some(),
                 people_open: people_shown,
                 hover: None,
+                drag: place_drag,
             };
             sidebar.show(ui, actions);
             // A prévia ao lado da barra espera o mouse parar um instante em quem está ao vivo.

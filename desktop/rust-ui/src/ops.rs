@@ -131,6 +131,30 @@ pub enum Op {
         uid: String,
         message: String,
     },
+    /// Emoji de um canal ou de uma categoria (vazio tira).
+    SetIcon {
+        category: bool,
+        id: String,
+        icon: String,
+    },
+    /// A equipe arrastou um canal: a categoria de destino, os vizinhos (sem ele) e a posição entre
+    /// eles. `from` e `own_roles`: onde o canal estava, para mudar de categoria antes.
+    PlaceChannel {
+        id: String,
+        category: String,
+        others: Vec<(String, f64)>,
+        index: usize,
+        from: String,
+        own_roles: bool,
+    },
+    /// A equipe arrastou uma categoria. `category_roles`: os cargos de cada uma, até onde esta conta
+    /// sabe (as abertas levam a ordem também no índice).
+    PlaceCategory {
+        id: String,
+        others: Vec<(String, f64)>,
+        index: usize,
+        category_roles: BTreeMap<String, Vec<String>>,
+    },
     /// Apelido dado pelo proprietário (vazio tira o apelido).
     SetNick {
         uid: String,
@@ -270,171 +294,195 @@ impl Op {
     pub fn run(self, db: &Db, me: &str) -> Done {
         let mut created_role = None;
         let mut info = false;
-        let result =
-            match self {
-                // Sem aviso quando dá certo: a bolinha da própria conta já mostra a troca.
-                Op::SetStatus(status) => {
-                    presence::set_status(db, me, status).map(|()| String::new())
-                }
-                Op::SetMemberRole {
-                    uid,
-                    role,
-                    on,
-                    message,
-                } => admin::set_member_role(db, &uid, &role, on).map(|()| message),
-                Op::SetLevel { uid, level } => {
-                    admin::set_level(db, &uid, level).map(|()| "Nível atualizado".to_owned())
-                }
-                Op::Revoke { uid, roles } => {
-                    admin::revoke_member(db, &uid, &roles).map(|()| "Acesso revogado".to_owned())
-                }
-                Op::Approve {
-                    uid,
-                    roles,
-                    requested,
-                    member,
-                    message,
-                } => if member {
-                    admin::grant_requested_roles(db, &uid, &roles, &requested)
-                } else {
-                    admin::approve_member(db, &uid, &roles, &requested)
-                }
-                .map(|()| message),
-                Op::Reject { uid, requested } => admin::reject_request(db, &uid, &requested)
-                    .map(|()| "Solicitação recusada".to_owned()),
-                Op::CreateRole { name, color } => admin::create_role(db, &name, &color).map(|id| {
-                    created_role = Some(id);
-                    "Cargo criado".to_owned()
-                }),
-                Op::UpdateRole { id, name, color } => admin::update_role(db, &id, &name, &color)
-                    .map(|()| "Cargo atualizado".to_owned()),
-                Op::DeleteRole {
-                    id,
-                    member_roles,
-                    category_roles,
-                    channel_roles,
-                    managers,
-                    categories,
-                    channels,
-                } => admin::delete_role(
-                    db,
-                    &id,
-                    &admin::RoleUse {
-                        member_roles: &member_roles,
-                        category_roles: &category_roles,
-                        channel_roles: &channel_roles,
-                        managers: &managers,
-                        categories: &categories,
-                        channels: &channels,
-                    },
-                )
-                .map(|()| "Cargo excluído".to_owned()),
-                Op::SetAccess {
-                    category,
-                    id,
-                    level,
-                } => admin::set_access(db, category, &id, level)
-                    .map(|()| "Permissão atualizada".to_owned()),
-                Op::SetRoles {
-                    category,
-                    id,
-                    roles,
-                    previous,
-                    order,
-                    parent,
-                    message,
-                } => if category {
-                    admin::set_category_roles(db, &id, &roles, &previous, order)
-                } else {
-                    admin::set_channel_roles(db, &id, &roles, &previous, &parent)
-                }
-                .map(|()| message),
-                Op::CreateChannel { name, category } => {
-                    admin::create_channel(db, me, &name, "", &category)
-                        .map(|_| "Canal criado".to_owned())
-                }
-                Op::EditChannel {
-                    id,
-                    name,
-                    description,
-                    from,
-                    category,
-                    own_roles,
-                } => admin::edit_channel(db, &id, &name, &description)
-                    .and_then(|()| admin::move_channel(db, &id, &from, &category, own_roles))
-                    .map(|()| "Canal atualizado".to_owned()),
-                Op::DeleteChannel {
-                    id,
-                    category,
-                    roles,
-                } => admin::delete_channel(db, &id, &category, &roles)
-                    .map(|()| "Canal excluído".to_owned()),
-                Op::CreateCategory { name, roles } => admin::create_category(db, me, &name, &roles)
-                    .map(|_| "Categoria criada".to_owned()),
-                Op::RenameCategory { id, name } => admin::rename_category(db, &id, &name)
-                    .map(|()| "Categoria atualizada".to_owned()),
-                Op::DeleteCategory { id, roles } => admin::delete_category(db, &id, &roles)
-                    .map(|()| "Categoria excluída".to_owned()),
-                Op::RemoveSession { room, uid } => admin::remove_room_session(db, &room, &uid)
-                    .map(|()| "Sessão removida".to_owned()),
-                Op::Move {
-                    room,
-                    uid,
-                    to,
-                    message,
-                } => {
-                    // Só um recado: a ordem foi dada, quem troca de canal é o app da pessoa.
-                    info = true;
-                    admin::order_member(db, &room, &uid, me, Some(&to)).map(|()| message)
-                }
-                Op::Disconnect { room, uid, message } => {
-                    admin::disconnect_member(db, &room, &uid, me).map(|()| message)
-                }
-                Op::SetNick { uid, name } => {
-                    let name = name.trim();
-                    group::set_nick(db, &uid, Some(name)).map(|()| {
-                        if name.is_empty() {
-                            "Apelido removido"
-                        } else {
-                            "Apelido salvo"
-                        }
-                        .to_owned()
-                    })
-                }
-                Op::Ban { uid, name, roles } => group::ban_member(db, &uid, &name, &roles)
-                    .map(|()| format!("{name} foi banido")),
-                Op::Unban { uid, name } => group::unban_member(db, &uid)
-                    .map(|()| format!("{name} pode pedir para entrar de novo")),
-                Op::Block { uid, role, message } => {
-                    group::block_from_role(db, &uid, &role).map(|()| message)
-                }
-                Op::Unblock { uid, role, message } => {
-                    group::unblock_from_role(db, &uid, &role).map(|()| message)
-                }
-                Op::ApproveIntoRole { uid, role, message } => {
-                    group::approve_into_role(db, &uid, &role).map(|()| message)
-                }
-                Op::RejectRoleRequest { uid, role } => group::reject_role_request(db, &uid, &role)
-                    .map(|()| "Pedido recusado".to_owned()),
-                Op::RenewInvite {
-                    role,
-                    previous,
-                    message,
-                } => group::renew_invite(db, &role, me, &previous).map(|_| message),
-                Op::RevokeInvite { role, code } => {
-                    group::revoke_invite(db, &role, &code).map(|()| "Convite desligado".to_owned())
-                }
-                Op::UseInvite { code, email, name } => {
-                    // O cargo é conferido no banco: a lista que a tela monta pode ainda não ter chegado.
-                    let role = group::invite_role(db, &code);
-                    if role.is_empty() {
-                        info = true;
-                        Ok("Este convite não vale mais.".to_owned())
-                    } else if group::has_role_now(db, me, &role) {
-                        info = true;
-                        Ok("Você já faz parte deste grupo.".to_owned())
+        let result = match self {
+            // Sem aviso quando dá certo: a bolinha da própria conta já mostra a troca.
+            Op::SetStatus(status) => presence::set_status(db, me, status).map(|()| String::new()),
+            Op::SetMemberRole {
+                uid,
+                role,
+                on,
+                message,
+            } => admin::set_member_role(db, &uid, &role, on).map(|()| message),
+            Op::SetLevel { uid, level } => {
+                admin::set_level(db, &uid, level).map(|()| "Nível atualizado".to_owned())
+            }
+            Op::Revoke { uid, roles } => {
+                admin::revoke_member(db, &uid, &roles).map(|()| "Acesso revogado".to_owned())
+            }
+            Op::Approve {
+                uid,
+                roles,
+                requested,
+                member,
+                message,
+            } => if member {
+                admin::grant_requested_roles(db, &uid, &roles, &requested)
+            } else {
+                admin::approve_member(db, &uid, &roles, &requested)
+            }
+            .map(|()| message),
+            Op::Reject { uid, requested } => admin::reject_request(db, &uid, &requested)
+                .map(|()| "Solicitação recusada".to_owned()),
+            Op::CreateRole { name, color } => admin::create_role(db, &name, &color).map(|id| {
+                created_role = Some(id);
+                "Cargo criado".to_owned()
+            }),
+            Op::UpdateRole { id, name, color } => {
+                admin::update_role(db, &id, &name, &color).map(|()| "Cargo atualizado".to_owned())
+            }
+            Op::DeleteRole {
+                id,
+                member_roles,
+                category_roles,
+                channel_roles,
+                managers,
+                categories,
+                channels,
+            } => admin::delete_role(
+                db,
+                &id,
+                &admin::RoleUse {
+                    member_roles: &member_roles,
+                    category_roles: &category_roles,
+                    channel_roles: &channel_roles,
+                    managers: &managers,
+                    categories: &categories,
+                    channels: &channels,
+                },
+            )
+            .map(|()| "Cargo excluído".to_owned()),
+            Op::SetAccess {
+                category,
+                id,
+                level,
+            } => admin::set_access(db, category, &id, level)
+                .map(|()| "Permissão atualizada".to_owned()),
+            Op::SetRoles {
+                category,
+                id,
+                roles,
+                previous,
+                order,
+                parent,
+                message,
+            } => if category {
+                admin::set_category_roles(db, &id, &roles, &previous, order)
+            } else {
+                admin::set_channel_roles(db, &id, &roles, &previous, &parent)
+            }
+            .map(|()| message),
+            Op::CreateChannel { name, category } => {
+                admin::create_channel(db, me, &name, "", &category)
+                    .map(|_| "Canal criado".to_owned())
+            }
+            Op::EditChannel {
+                id,
+                name,
+                description,
+                from,
+                category,
+                own_roles,
+            } => admin::edit_channel(db, &id, &name, &description)
+                .and_then(|()| admin::move_channel(db, &id, &from, &category, own_roles))
+                .map(|()| "Canal atualizado".to_owned()),
+            Op::DeleteChannel {
+                id,
+                category,
+                roles,
+            } => admin::delete_channel(db, &id, &category, &roles)
+                .map(|()| "Canal excluído".to_owned()),
+            Op::CreateCategory { name, roles } => {
+                admin::create_category(db, me, &name, &roles).map(|_| "Categoria criada".to_owned())
+            }
+            Op::RenameCategory { id, name } => {
+                admin::rename_category(db, &id, &name).map(|()| "Categoria atualizada".to_owned())
+            }
+            Op::DeleteCategory { id, roles } => {
+                admin::delete_category(db, &id, &roles).map(|()| "Categoria excluída".to_owned())
+            }
+            Op::RemoveSession { room, uid } => {
+                admin::remove_room_session(db, &room, &uid).map(|()| "Sessão removida".to_owned())
+            }
+            Op::Move {
+                room,
+                uid,
+                to,
+                message,
+            } => {
+                // Só um recado: a ordem foi dada, quem troca de canal é o app da pessoa.
+                info = true;
+                admin::order_member(db, &room, &uid, me, Some(&to)).map(|()| message)
+            }
+            Op::Disconnect { room, uid, message } => {
+                admin::disconnect_member(db, &room, &uid, me).map(|()| message)
+            }
+            Op::SetIcon { category, id, icon } => {
+                admin::set_icon(db, category, &id, &icon).map(|()| String::new())
+            }
+            // Sem aviso quando dá certo: a barra já mostra o item no lugar novo.
+            Op::PlaceChannel {
+                id,
+                category,
+                others,
+                index,
+                from,
+                own_roles,
+            } => admin::place_channel(db, &id, &category, &others, index, Some((&from, own_roles)))
+                .map(|()| String::new()),
+            Op::PlaceCategory {
+                id,
+                others,
+                index,
+                category_roles,
+            } => admin::place_category(db, &id, &others, index, &category_roles)
+                .map(|()| String::new()),
+            Op::SetNick { uid, name } => {
+                let name = name.trim();
+                group::set_nick(db, &uid, Some(name)).map(|()| {
+                    if name.is_empty() {
+                        "Apelido removido"
                     } else {
-                        group::request_access_with(db, me, &email, &name, &code, false).map(|sent| {
+                        "Apelido salvo"
+                    }
+                    .to_owned()
+                })
+            }
+            Op::Ban { uid, name, roles } => {
+                group::ban_member(db, &uid, &name, &roles).map(|()| format!("{name} foi banido"))
+            }
+            Op::Unban { uid, name } => group::unban_member(db, &uid)
+                .map(|()| format!("{name} pode pedir para entrar de novo")),
+            Op::Block { uid, role, message } => {
+                group::block_from_role(db, &uid, &role).map(|()| message)
+            }
+            Op::Unblock { uid, role, message } => {
+                group::unblock_from_role(db, &uid, &role).map(|()| message)
+            }
+            Op::ApproveIntoRole { uid, role, message } => {
+                group::approve_into_role(db, &uid, &role).map(|()| message)
+            }
+            Op::RejectRoleRequest { uid, role } => {
+                group::reject_role_request(db, &uid, &role).map(|()| "Pedido recusado".to_owned())
+            }
+            Op::RenewInvite {
+                role,
+                previous,
+                message,
+            } => group::renew_invite(db, &role, me, &previous).map(|_| message),
+            Op::RevokeInvite { role, code } => {
+                group::revoke_invite(db, &role, &code).map(|()| "Convite desligado".to_owned())
+            }
+            Op::UseInvite { code, email, name } => {
+                // O cargo é conferido no banco: a lista que a tela monta pode ainda não ter chegado.
+                let role = group::invite_role(db, &code);
+                if role.is_empty() {
+                    info = true;
+                    Ok("Este convite não vale mais.".to_owned())
+                } else if group::has_role_now(db, me, &role) {
+                    info = true;
+                    Ok("Você já faz parte deste grupo.".to_owned())
+                } else {
+                    group::request_access_with(db, me, &email, &name, &code, false).map(|sent| {
                         if sent.is_empty() {
                             info = true;
                             "Este convite não está disponível para a sua conta.".to_owned()
@@ -443,23 +491,23 @@ impl Op {
                                 .to_owned()
                         }
                     })
+                }
+            }
+            Op::Batch { ops, message } => {
+                let mut failed = None;
+                for op in ops {
+                    if let Err(e) = op.run(db, me).result {
+                        failed = Some(e);
+                        break;
                     }
                 }
-                Op::Batch { ops, message } => {
-                    let mut failed = None;
-                    for op in ops {
-                        if let Err(e) = op.run(db, me).result {
-                            failed = Some(e);
-                            break;
-                        }
-                    }
-                    return Done {
-                        result: failed.map_or(Ok(message), Err),
-                        created_role: None,
-                        info: false,
-                    };
-                }
-            };
+                return Done {
+                    result: failed.map_or(Ok(message), Err),
+                    created_role: None,
+                    info: false,
+                };
+            }
+        };
         Done {
             result: result.map_err(error),
             created_role,

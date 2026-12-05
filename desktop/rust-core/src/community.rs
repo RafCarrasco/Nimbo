@@ -85,18 +85,32 @@ impl Level {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Category {
     pub name: String,
     pub order: f64,
+    /// Emoji escolhido para a categoria (vazio: nenhum).
+    pub icon: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Channel {
     pub name: String,
     pub description: String,
     pub category_id: String,
     pub enabled: bool,
+    /// Emoji escolhido para o canal (vazio: o ícone de sempre).
+    pub icon: String,
+    /// Posição dentro da categoria, dada ao arrastar. Sem ela vale a data de criação.
+    pub order: Option<f64>,
+    pub created_at: f64,
+}
+
+impl Channel {
+    /// Posição do canal na categoria (`channelSlot` do site).
+    pub fn slot(&self) -> f64 {
+        self.order.unwrap_or(self.created_at)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -535,18 +549,30 @@ impl Snapshot {
         names
     }
 
-    /// Canais na ordem do site: os padrão primeiro, depois os criados (o id cresce com a data de criação).
+    /// Canais na ordem da barra (`sortChannels` do site): os que vêm com o Nimbo primeiro, depois
+    /// pela posição dada ao arrastar ou, sem ela, pela data de criação.
     pub fn ordered_channels(&self) -> Vec<(&String, &Channel)> {
         let system = |id: &str| SYSTEM_CHANNELS.iter().position(|(known, ..)| *known == id);
         let mut list: Vec<_> = self.channels.iter().collect();
-        list.sort_by_key(|(id, _)| (system(id).unwrap_or(usize::MAX), (*id).clone()));
+        list.sort_by(|a, b| {
+            system(a.0)
+                .unwrap_or(usize::MAX)
+                .cmp(&system(b.0).unwrap_or(usize::MAX))
+                .then(a.1.slot().total_cmp(&b.1.slot()))
+                .then(a.0.cmp(b.0))
+        });
         list
     }
 
-    /// Categorias na ordem da barra lateral.
+    /// Categorias na ordem da barra (`sortCategories` do site): a padrão em cima, depois pela posição.
     pub fn ordered_categories(&self) -> Vec<(&String, &Category)> {
         let mut list: Vec<_> = self.categories.iter().collect();
-        list.sort_by(|a, b| a.1.order.total_cmp(&b.1.order));
+        list.sort_by(|a, b| {
+            (a.0 != DEFAULT_CATEGORY)
+                .cmp(&(b.0 != DEFAULT_CATEGORY))
+                .then(a.1.order.total_cmp(&b.1.order))
+                .then(a.0.cmp(b.0))
+        });
         list
     }
 }
@@ -682,6 +708,7 @@ fn category(value: &Json) -> Option<Category> {
     value.is_object().then(|| Category {
         name: text(value, "name"),
         order: value["order"].as_f64().unwrap_or(0.0),
+        icon: text(value, "icon"),
     })
 }
 
@@ -694,6 +721,9 @@ fn channel(value: &Json) -> Option<Channel> {
             .unwrap_or(DEFAULT_CATEGORY)
             .to_owned(),
         enabled: value["enabled"].as_bool().unwrap_or(false),
+        icon: text(value, "icon"),
+        order: value["order"].as_f64(),
+        created_at: value["createdAt"].as_f64().unwrap_or(0.0),
     })
 }
 
@@ -712,6 +742,7 @@ fn default_category() -> Category {
     Category {
         name: "Lives".into(),
         order: 0.0,
+        icon: String::new(),
     }
 }
 
@@ -724,6 +755,7 @@ fn system_channel(id: &str) -> Option<Channel> {
             description: (*description).into(),
             category_id: DEFAULT_CATEGORY.into(),
             enabled: true,
+            ..Channel::default()
         })
 }
 
@@ -839,6 +871,8 @@ struct Raw {
     own_status: Option<PersonStatus>,
     /// Carimbo de "alguma permissão mudou" (`None` até a primeira resposta; recusa vale 0).
     access_rev: Option<f64>,
+    /// Emoji da categoria padrão e dos canais do sistema (`systemIcons`), que não têm nó próprio.
+    system_icons: BTreeMap<String, String>,
     /// Só o proprietário: as listas inteiras de categorias, canais, níveis e cargos de cada lugar
     /// (`None` até a primeira resposta; uma recusa não vira "lista vazia").
     all_categories: Option<BTreeMap<String, Category>>,
@@ -940,6 +974,9 @@ impl Community {
             }),
             inner.hook(format!("community/prefs/{uid}/status"), |raw, v| {
                 raw.own_status = Some(v.map(PersonStatus::parse).unwrap_or_default());
+            }),
+            inner.hook("community/systemIcons".into(), |raw, v| {
+                raw.system_icons = v.map(texts).unwrap_or_default();
             }),
         ];
         inner.state.lock().expect("estado da comunidade").subs.base = base;
@@ -1542,7 +1579,7 @@ impl Inner {
             };
         subs.loaded |= settled;
 
-        let (categories, channels) = if owner {
+        let (mut categories, mut channels) = if owner {
             let mut categories = raw.all_categories.clone().unwrap_or_default();
             categories.insert(DEFAULT_CATEGORY.into(), default_category());
             let mut channels = raw.all_channels.clone().unwrap_or_default();
@@ -1553,6 +1590,18 @@ impl Inner {
         } else {
             (seen_categories, seen_channels)
         };
+        // Os lugares que vêm com o Nimbo não têm nó no banco: o emoji deles vem de `systemIcons`.
+        for (id, emoji) in &raw.system_icons {
+            if let Some(category) = categories.get_mut(id).filter(|_| id == DEFAULT_CATEGORY) {
+                category.icon = emoji.clone();
+            }
+            if let Some(channel) = channels
+                .get_mut(id)
+                .filter(|_| system_channel(id).is_some())
+            {
+                channel.icon = emoji.clone();
+            }
+        }
         let (category_access, channel_access) = if owner {
             (
                 raw.all_category_access.clone(),
@@ -1792,6 +1841,7 @@ mod tests {
                 description: String::new(),
                 category_id: "lives".into(),
                 enabled: true,
+                ..Channel::default()
             },
         );
         data.categories.insert(
@@ -1799,6 +1849,7 @@ mod tests {
             Category {
                 name: "Lives".into(),
                 order: 1.0,
+                icon: String::new(),
             },
         );
         for (id, name) in [
@@ -1954,6 +2005,63 @@ mod tests {
         assert_eq!(levels.get("visto"), Some(&Level::Admin));
     }
 
+    /// A ordem da barra: os lugares do Nimbo em cima; canal pela posição dada ao arrastar ou, sem
+    /// ela, pela criação; categoria pela posição.
+    #[test]
+    fn places_are_ordered_like_the_site() {
+        let mut data = Snapshot::default();
+        let channel = |order: Option<f64>, created_at: f64| Channel {
+            enabled: true,
+            order,
+            created_at,
+            ..Channel::default()
+        };
+        for (id, item) in [
+            ("novo", channel(None, 300.0)),
+            ("antigo", channel(None, 100.0)),
+            ("arrastado", channel(Some(50.0), 900.0)),
+            ("empate-b", channel(Some(200.0), 1.0)),
+            ("empate-a", channel(None, 200.0)),
+            ("competitivo", channel(None, 0.0)),
+            ("geral", channel(None, 0.0)),
+        ] {
+            data.channels.insert(id.into(), item);
+        }
+        let order: Vec<&str> = data
+            .ordered_channels()
+            .into_iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "geral",
+                "competitivo",
+                "arrastado",
+                "antigo",
+                "empate-a",
+                "empate-b",
+                "novo"
+            ]
+        );
+
+        for (id, order) in [("b", 20.0), ("lives", 999.0), ("a", 10.0), ("c", -5.0)] {
+            data.categories.insert(
+                id.into(),
+                Category {
+                    order,
+                    ..Category::default()
+                },
+            );
+        }
+        let order: Vec<&str> = data
+            .ordered_categories()
+            .into_iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(order, ["lives", "c", "a", "b"]);
+    }
+
     /// Categoria e canal lidos item por item, e a lista inteira que só o proprietário lê.
     #[test]
     fn items_are_read_one_by_one() {
@@ -1973,6 +2081,17 @@ mod tests {
             channel(&json!({ "name": "Reunião", "categoryId": "catTrabalho" })).expect("canal");
         assert_eq!(read.category_id, "catTrabalho");
         assert!(!read.enabled);
+        // Emoji e posição são opcionais; sem posição vale a data de criação.
+        assert!(read.icon.is_empty() && read.order.is_none());
+        let read =
+            channel(&json!({ "name": "Jogos", "icon": "🎮", "createdAt": 40, "order": 7.5 }))
+                .expect("canal");
+        assert_eq!((read.icon.as_str(), read.slot()), ("🎮", 7.5));
+        let read = channel(&json!({ "name": "Jogos", "createdAt": 40 })).expect("canal");
+        assert_eq!(read.slot(), 40.0);
+        let read =
+            category(&json!({ "name": "Amigos", "order": 3, "icon": "⭐" })).expect("categoria");
+        assert_eq!(read.icon, "⭐");
 
         let all = collection(&json!({ "a": { "name": "A" }, "b": true }), category);
         assert_eq!(all.keys().map(String::as_str).collect::<Vec<_>>(), ["a"]);

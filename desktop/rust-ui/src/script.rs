@@ -4,7 +4,9 @@
 //!
 //! Formato: passos separados por `;`, cada um `ms:tipo:valor`, com `ms` contado da abertura do app:
 //! `1500:dir:120,173` (botão direito), `2500:esq:390,360` (esquerdo), `3000:duplo:700,400`,
-//! `3500:tecla:Escape`, `4000:texto:Novo nome`, `4500:tudo` (Ctrl+A), `5000:mover:120,143` (só passa o mouse).
+//! `3500:tecla:Escape`, `4000:texto:Novo nome`, `4500:tudo` (Ctrl+A), `5000:mover:120,143` (só passa o mouse),
+//! `5500:arrastar:60,150>60,300` (aperta, leva e solta), `6000:segurar:60,150>60,300` (aperta e leva,
+//! sem soltar: a foto pega o arrasto no meio) e `7000:soltar:60,300`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -14,6 +16,9 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, pos2};
 enum Step {
     Click(PointerButton, Pos2),
     Move(Pos2),
+    /// Aperta no primeiro ponto e leva até o segundo; solta lá se o terceiro campo mandar.
+    Drag(Pos2, Pos2, bool),
+    Release(Pos2),
     Double(Pos2),
     Key(Key, Modifiers),
     Text(String),
@@ -29,6 +34,12 @@ pub struct Script {
 fn point(text: &str) -> Option<Pos2> {
     let (x, y) = text.split_once(',')?;
     Some(pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// `x1,y1>x2,y2`.
+fn path(text: &str) -> Option<(Pos2, Pos2)> {
+    let (from, to) = text.split_once('>')?;
+    Some((point(from)?, point(to)?))
 }
 
 impl Script {
@@ -48,6 +59,15 @@ impl Script {
                 "dir" => Step::Click(PointerButton::Secondary, point(value)?),
                 "duplo" => Step::Double(point(value)?),
                 "mover" => Step::Move(point(value)?),
+                "arrastar" => {
+                    let (from, to) = path(value)?;
+                    Step::Drag(from, to, true)
+                }
+                "segurar" => {
+                    let (from, to) = path(value)?;
+                    Step::Drag(from, to, false)
+                }
+                "soltar" => Step::Release(point(value)?),
                 "tecla" => Step::Key(Key::from_name(value.trim())?, Modifiers::NONE),
                 "tudo" => Step::Key(Key::A, Modifiers::COMMAND),
                 "texto" => Step::Text(value.to_owned()),
@@ -107,6 +127,26 @@ impl Script {
                 }
                 Step::Text(text) => self.frames.push_back(vec![Event::Text(text)]),
                 Step::Move(pos) => self.frames.push_back(vec![Event::PointerMoved(pos)]),
+                Step::Drag(from, to, release) => {
+                    self.frames.push_back(vec![Event::PointerMoved(from)]);
+                    self.frames
+                        .push_back(vec![press(from, PointerButton::Primary, true)]);
+                    // Aos poucos, como a mão: o arrasto só começa depois de alguns pixels.
+                    const STEPS: u8 = 12;
+                    for i in 1..=STEPS {
+                        let pos = from + (to - from) * (f32::from(i) / f32::from(STEPS));
+                        self.frames.push_back(vec![Event::PointerMoved(pos)]);
+                    }
+                    if release {
+                        self.frames
+                            .push_back(vec![press(to, PointerButton::Primary, false)]);
+                    }
+                }
+                Step::Release(pos) => {
+                    self.frames.push_back(vec![Event::PointerMoved(pos)]);
+                    self.frames
+                        .push_back(vec![press(pos, PointerButton::Primary, false)]);
+                }
             }
         }
         if let Some(events) = self.frames.pop_front() {
@@ -128,5 +168,13 @@ mod tests {
         assert_eq!(script.steps.len(), 6);
         assert!(matches!(script.steps[3].1, Step::Text(ref text) if text == "a:b"));
         assert!(Script::parse("100:voar:1,1").is_none());
+        let drag = Script::parse("100:arrastar:1,2>3,4;200:segurar:1,2>3,4;300:soltar:3,4")
+            .expect("arrasto");
+        assert!(matches!(
+            drag.steps[0].1,
+            Step::Drag(from, to, true) if from == pos2(1.0, 2.0) && to == pos2(3.0, 4.0)
+        ));
+        assert!(matches!(drag.steps[1].1, Step::Drag(_, _, false)));
+        assert!(Script::parse("100:arrastar:1,2").is_none());
     }
 }

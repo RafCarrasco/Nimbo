@@ -26,6 +26,7 @@
 mod admin;
 mod app;
 mod dialogs;
+mod emoji;
 mod group_panel;
 mod images;
 mod live;

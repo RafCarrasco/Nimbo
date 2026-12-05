@@ -464,6 +464,107 @@ pub fn move_channel(
     Ok(())
 }
 
+/// Um emoji cabe em até 16 unidades (um emoji pode ocupar várias), como as regras conferem.
+pub fn valid_icon(icon: &str) -> bool {
+    (1..=16).contains(&icon.encode_utf16().count())
+}
+
+/// Emoji de um canal ou de uma categoria (vazio tira). Os lugares que vêm com o Nimbo não têm nó
+/// próprio: o emoji deles fica em `systemIcons`, que só o proprietário grava (`setIcon` do site).
+pub fn set_icon(db: &Db, category: bool, id: &str, icon: &str) -> Result<(), DbError> {
+    if !icon.is_empty() && !valid_icon(icon) {
+        return Err(invalid("Emoji inválido"));
+    }
+    let fixed = if category {
+        id == DEFAULT_CATEGORY
+    } else {
+        is_system_channel(id)
+    };
+    let path = if fixed {
+        format!("community/systemIcons/{id}")
+    } else if category {
+        format!("community/categories/{id}/icon")
+    } else {
+        format!("community/channels/{id}/icon")
+    };
+    if icon.is_empty() {
+        db.remove(&path)
+    } else {
+        db.set(&path, json!(icon))
+    }
+}
+
+/// Depois de arrastar: `others` são os vizinhos (sem quem foi arrastado), já na ordem, e `index` é
+/// onde o item caiu entre eles. Só ele muda de posição, para um valor entre os dois vizinhos: assim
+/// o que esta conta não enxerga (canal ou categoria de um cargo que ela não tem) fica onde estava.
+/// Sem espaço entre os vizinhos, todos são renumerados (`placed` do site).
+pub fn placed(others: &[(String, f64)], id: &str, index: usize) -> Vec<(String, f64)> {
+    let index = index.min(others.len());
+    let before = index.checked_sub(1).map(|i| others[i].1);
+    let after = others.get(index).map(|(_, slot)| *slot);
+    let slot = match (before, after) {
+        (None, None) => 1000.0,
+        (None, Some(after)) => after - 1000.0,
+        (Some(before), None) => before + 1000.0,
+        (Some(before), Some(after)) => (before + after) / 2.0,
+    };
+    if before.is_none_or(|before| slot > before) && after.is_none_or(|after| slot < after) {
+        return vec![(id.to_owned(), slot)];
+    }
+    let mut ids: Vec<&str> = others.iter().map(|(other, _)| other.as_str()).collect();
+    ids.insert(index, id);
+    ids.into_iter()
+        .enumerate()
+        .map(|(i, other)| (other.to_owned(), (i + 1) as f64 * 1000.0))
+        .collect()
+}
+
+/// Põe o canal na posição `index` da categoria. `from`: a categoria de antes e se o canal tem cargo
+/// próprio; quando ele vem de outra categoria, muda de categoria antes (`placeChannel` do site).
+pub fn place_channel(
+    db: &Db,
+    id: &str,
+    category: &str,
+    others: &[(String, f64)],
+    index: usize,
+    from: Option<(&str, bool)>,
+) -> Result<(), DbError> {
+    if is_system_channel(id) {
+        return Err(invalid("Canais padrão ficam sempre em cima"));
+    }
+    if let Some((previous, own_roles)) = from {
+        move_channel(db, id, previous, category, own_roles)?;
+    }
+    let mut changes = Map::new();
+    for (channel, slot) in placed(others, id, index) {
+        changes.insert(format!("channels/{channel}/order"), order_value(slot));
+    }
+    db.update("community", Json::Object(changes))
+}
+
+/// Põe a categoria na posição `index` (a padrão fica sempre em cima). As abertas levam a ordem
+/// também no índice `categoryIds`. `category_roles`: os cargos de cada categoria, até onde esta conta
+/// sabe (`placeCategory` do site).
+pub fn place_category(
+    db: &Db,
+    id: &str,
+    others: &[(String, f64)],
+    index: usize,
+    category_roles: &BTreeMap<String, Vec<String>>,
+) -> Result<(), DbError> {
+    if id == DEFAULT_CATEGORY {
+        return Err(invalid("A categoria padrão fica sempre em cima"));
+    }
+    let mut changes = Map::new();
+    for (category, slot) in placed(others, id, index) {
+        changes.insert(format!("categories/{category}/order"), order_value(slot));
+        if category_roles.get(&category).is_none_or(Vec::is_empty) {
+            changes.insert(format!("categoryIds/{category}"), order_value(slot));
+        }
+    }
+    db.update("community", Json::Object(changes))
+}
+
 /// `category` e `role_ids`: onde o canal está nos índices (a categoria dele e os cargos próprios, até
 /// onde esta conta sabe).
 pub fn delete_channel(
@@ -609,6 +710,42 @@ mod tests {
         assert_eq!(value.as_object().map(Map::len), Some(ROLE_SLOTS));
         assert_eq!(value["0"], json!("r0"));
         assert_eq!(value["4"], json!("r4"));
+    }
+
+    /// Arrastar muda só quem foi arrastado, para um valor entre os vizinhos; sem espaço entre eles,
+    /// todos são renumerados.
+    #[test]
+    fn dragging_moves_only_what_was_dragged() {
+        let slots = |list: &[(&str, f64)]| -> Vec<(String, f64)> {
+            list.iter()
+                .map(|(id, slot)| ((*id).to_owned(), *slot))
+                .collect()
+        };
+        let others = slots(&[("a", 100.0), ("b", 200.0), ("c", 300.0)]);
+        assert_eq!(placed(&[], "x", 0), slots(&[("x", 1000.0)]));
+        assert_eq!(placed(&others, "x", 0), slots(&[("x", -900.0)]));
+        assert_eq!(placed(&others, "x", 1), slots(&[("x", 150.0)]));
+        assert_eq!(placed(&others, "x", 3), slots(&[("x", 1300.0)]));
+        // Índice além do fim vale como o fim.
+        assert_eq!(placed(&others, "x", 9), slots(&[("x", 1300.0)]));
+        // Vizinhos na mesma posição (dois canais criados no mesmo instante): renumera todos.
+        let tied = slots(&[("a", 100.0), ("b", 100.0)]);
+        assert_eq!(
+            placed(&tied, "x", 1),
+            slots(&[("a", 1000.0), ("x", 2000.0), ("b", 3000.0)])
+        );
+        // Sem casas decimais sobrando entre os dois: também renumera.
+        let tight = slots(&[("a", 1.0), ("b", f64::from_bits(1.0f64.to_bits() + 1))]);
+        assert_eq!(placed(&tight, "x", 1).len(), 3);
+    }
+
+    #[test]
+    fn icons_fit_the_rules() {
+        assert!(!valid_icon(""));
+        assert!(valid_icon("🎮"));
+        // Emoji composto (várias unidades) ainda cabe; texto longo, não.
+        assert!(valid_icon("🕹️") && valid_icon("👨‍👩‍👧"));
+        assert!(!valid_icon(&"🎮".repeat(9)));
     }
 
     #[test]

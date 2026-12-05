@@ -11,6 +11,7 @@ use lucide_icons::Icon;
 use nimbo_core::admin::{self, ROLE_SLOTS, is_system_channel};
 use nimbo_core::community::{DEFAULT_CATEGORY, Level, Snapshot};
 
+use crate::emoji;
 use crate::images::Images;
 use crate::ops::Op;
 use crate::theme;
@@ -25,6 +26,8 @@ pub enum Tab {
 #[derive(Clone, PartialEq)]
 struct Draft {
     name: String,
+    /// Emoji ao lado do nome (vazio: o desenho padrão).
+    icon: String,
     description: String,
     category_id: String,
     private: bool,
@@ -69,10 +72,11 @@ impl Settings {
     }
 
     fn read(data: &Snapshot, category: bool, id: &str) -> Option<Draft> {
-        let (name, description, category_id, level, roles) = if category {
+        let (name, icon, description, category_id, level, roles) = if category {
             let item = data.categories.get(id)?;
             (
                 item.name.clone(),
+                item.icon.clone(),
                 String::new(),
                 String::new(),
                 data.category_access.get(id),
@@ -82,6 +86,7 @@ impl Settings {
             let item = data.channels.get(id)?;
             (
                 item.name.clone(),
+                item.icon.clone(),
                 item.description.clone(),
                 item.category_id.clone(),
                 data.channel_access.get(id),
@@ -91,6 +96,7 @@ impl Settings {
         let roles = roles.cloned().unwrap_or_default();
         Some(Draft {
             name,
+            icon,
             description,
             category_id,
             private: !roles.is_empty(),
@@ -388,6 +394,8 @@ impl Settings {
                     .color(theme::MUTED),
             );
         }
+        ui.add_space(18.0);
+        self.icon_choice(ui, data, width);
         if self.category {
             return;
         }
@@ -449,6 +457,64 @@ impl Settings {
                     );
                 }
             });
+    }
+
+    /// O emoji que aparece ao lado do nome, na barra de canais. Nos lugares que vêm com o Nimbo, só o
+    /// proprietário escolhe (as regras recusam os outros).
+    fn icon_choice(&mut self, ui: &mut Ui, data: &Snapshot, width: f32) {
+        Self::field_label(ui, "EMOJI");
+        let locked = self.fixed() && !data.owner;
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            let (mark, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+            ui.painter().rect_filled(mark, 8.0, theme::PANEL);
+            ui.painter()
+                .rect_stroke(mark, 8.0, (1.0, theme::BORDER), egui::StrokeKind::Inside);
+            if self.draft.icon.is_empty() {
+                let glyph = if self.category {
+                    Icon::Hash
+                } else {
+                    Icon::MonitorPlay
+                };
+                icon(ui.painter(), mark.center(), glyph, 18.0, theme::MUTED);
+            } else {
+                emoji::draw(ui.painter(), mark.center(), &self.draft.icon, 20.0);
+            }
+            ui.add_space(4.0);
+            let note = if locked {
+                "Só o proprietário escolhe o emoji dos lugares que vêm com o Nimbo."
+            } else if self.draft.icon.is_empty() {
+                "Sem emoji: fica o desenho padrão."
+            } else {
+                "Aparece ao lado do nome, na barra de canais."
+            };
+            ui.label(
+                egui::RichText::new(note)
+                    .font(theme::regular(12.5))
+                    .color(theme::MUTED),
+            );
+            if !locked && !self.draft.icon.is_empty() {
+                ui.add_space(6.0);
+                let link = ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new("Tirar")
+                                .font(theme::semibold(12.5))
+                                .color(theme::PRIMARY),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                clear = link.clicked();
+            }
+        });
+        if clear {
+            self.draft.icon.clear();
+        }
+        if !locked {
+            ui.add_space(8.0);
+            emoji::grid(ui, &emoji::PLACE, &mut self.draft.icon, width);
+        }
     }
 
     fn permissions(&mut self, ui: &mut Ui, data: &Snapshot, images: &mut Images) {
@@ -840,6 +906,13 @@ impl Settings {
                     category: new.category_id.clone(),
                     own_roles: !old.roles.is_empty(),
                 }
+            });
+        }
+        if new.icon != old.icon {
+            ops.push(Op::SetIcon {
+                category: self.category,
+                id: self.id.clone(),
+                icon: new.icon.clone(),
             });
         }
         // Cargos antes do nível: ao trancar, ninguém fica vendo no meio do caminho.

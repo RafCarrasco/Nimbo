@@ -138,7 +138,7 @@ fn owner_view(db: &Db) -> Result<Json, AnyError> {
 /// que o banco recusa, e o que cada um enxerga de cargos (só o proprietário conhece).
 fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
     use nimbo_core::admin;
-    use nimbo_core::community::{Community, Level};
+    use nimbo_core::community::{Community, Level, Snapshot};
 
     let (owner, db_o) = account(project, &format!("core-o{stamp}"))?;
     let (moderator, db_m) = account(project, &format!("core-m{stamp}"))?;
@@ -493,6 +493,268 @@ fn admin_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         moderator_seat.leave();
         step(
             "ordens: a equipe move e desconecta quem está no canal, nunca o proprietário; só a própria conta lê e cumpre a ordem dela, uma vez; sessão que não obedece é removida",
+        );
+
+        // Emoji e ordem: a equipe escolhe o emoji e arrasta o que enxerga; nos lugares que vêm com o
+        // Nimbo, só o proprietário. Arrastar grava só o que foi arrastado.
+        let seen_by_moderator = Community::start(&db_m, &moderator.uid, || {});
+        let open = |name: &str| {
+            admin::create_category(&db_o, &owner.uid, name, &[])
+                .map_err(|e| format!("create_category: {e}"))
+        };
+        let first = open("ordem um")?;
+        let second = open("ordem dois")?;
+        let grouped = admin::create_category(
+            &db_o,
+            &owner.uid,
+            "ordem do grupo",
+            std::slice::from_ref(&role),
+        )
+        .map_err(|e| format!("create_category: {e}"))?;
+        let mut made = Vec::new();
+        for name in ["canal um", "canal dois", "canal três"] {
+            made.push(
+                admin::create_channel(&db_m, &moderator.uid, name, "", &first)
+                    .map_err(|e| format!("create_channel: {e}"))?,
+            );
+        }
+        admin::set_icon(&db_m, false, &made[0], "🎮").map_err(|e| format!("set_icon: {e}"))?;
+        admin::set_icon(&db_m, true, &first, "🏆").map_err(|e| format!("set_icon: {e}"))?;
+        denied(
+            admin::set_icon(&db_x, false, &made[0], "🔥"),
+            "membro escolher o emoji de um canal",
+        )?;
+        denied(
+            admin::set_icon(&db_x, true, &first, "🔥"),
+            "membro escolher o emoji de uma categoria",
+        )?;
+        denied(
+            admin::set_icon(&db_m, false, "geral", "🔥"),
+            "administrador escolher o emoji de um canal padrão",
+        )?;
+        denied(
+            admin::set_icon(&db_m, true, "lives", "🔥"),
+            "administrador escolher o emoji da categoria padrão",
+        )?;
+        admin::set_icon(&db_o, false, "geral", "⭐").map_err(|e| format!("set_icon: {e}"))?;
+        admin::set_icon(&db_o, true, "lives", "🏠").map_err(|e| format!("set_icon: {e}"))?;
+        if admin::set_icon(&db_o, false, &made[0], &"🎮".repeat(9)).is_ok() {
+            return Err("o app aceitou um emoji comprido demais".into());
+        }
+        denied(
+            db_o.set(
+                &format!("community/channels/{}/icon", made[0]),
+                json!("12345678901234567"),
+            ),
+            "emoji com mais de 16 unidades",
+        )?;
+        denied(
+            db_o.set("community/systemIcons/outro", json!("⭐")),
+            "emoji de um lugar fixo que não existe",
+        )?;
+        let shows = |data: &Snapshot, channel: &str, geral: &str, lives: &str| {
+            let of_channel = |id: &str| data.channels.get(id).map(|item| item.icon.as_str());
+            let of_category = |id: &str| data.categories.get(id).map(|item| item.icon.as_str());
+            of_channel(&made[0]) == Some(channel)
+                && of_category(&first) == Some("🏆")
+                && of_channel("geral") == Some(geral)
+                && of_category("lives") == Some(lives)
+        };
+        wait_until(
+            "o membro vê os emojis do canal, da categoria e dos lugares fixos",
+            || shows(&seen_by_member.snapshot(), "🎮", "⭐", "🏠"),
+        )?;
+        admin::set_icon(&db_m, false, &made[0], "").map_err(|e| format!("set_icon: {e}"))?;
+        admin::set_icon(&db_o, false, "geral", "").map_err(|e| format!("set_icon: {e}"))?;
+        admin::set_icon(&db_o, true, "lives", "").map_err(|e| format!("set_icon: {e}"))?;
+        wait_until("os emojis tirados somem para o membro", || {
+            shows(&seen_by_member.snapshot(), "", "", "")
+        })?;
+        if !admin_get("community/systemIcons")?.is_null() {
+            return Err("tirar o emoji dos lugares fixos deixou sobra".into());
+        }
+
+        // Ordem dos canais: o que cada conta vê, na ordem da barra.
+        let slots_in = |data: &Snapshot, category: &str| -> Vec<(String, f64)> {
+            data.ordered_channels()
+                .into_iter()
+                .filter(|(_, channel)| channel.category_id == category)
+                .map(|(id, channel)| (id.clone(), channel.slot()))
+                .collect()
+        };
+        let neighbours = |category: &str, dragged: &str| -> Vec<(String, f64)> {
+            slots_in(&seen_by_moderator.snapshot(), category)
+                .into_iter()
+                .filter(|(id, _)| id != dragged)
+                .collect()
+        };
+        let everyone_sees = |category: &str, want: &[&String]| {
+            [&seen_by_member, &seen_by_owner, &seen_by_moderator]
+                .iter()
+                .all(|seen| {
+                    slots_in(&seen.snapshot(), category)
+                        .iter()
+                        .map(|(id, _)| id)
+                        .eq(want.iter().copied())
+                })
+        };
+        let position_of = |id: &str| admin_get(&format!("community/channels/{id}/order"));
+        wait_until(
+            "todos veem os três canais na ordem em que nasceram",
+            || everyone_sees(&first, &[&made[0], &made[1], &made[2]]),
+        )?;
+        // O terceiro para o começo: só ele ganha posição.
+        let others = neighbours(&first, &made[2]);
+        denied(
+            admin::place_channel(&db_x, &made[2], &first, &others, 0, Some((&first, false))),
+            "membro arrastar canal",
+        )?;
+        admin::place_channel(&db_m, &made[2], &first, &others, 0, Some((&first, false)))
+            .map_err(|e| format!("place_channel: {e}"))?;
+        if position_of(&made[2])?.as_f64() != Some(others[0].1 - 1000.0)
+            || !position_of(&made[0])?.is_null()
+            || !position_of(&made[1])?.is_null()
+        {
+            return Err("arrastar para o começo não gravou só o canal arrastado".into());
+        }
+        wait_until("todos veem o terceiro canal em cima", || {
+            everyone_sees(&first, &[&made[2], &made[0], &made[1]])
+        })?;
+        // O segundo para o meio: fica entre os dois vizinhos.
+        let others = neighbours(&first, &made[1]);
+        admin::place_channel(&db_m, &made[1], &first, &others, 1, Some((&first, false)))
+            .map_err(|e| format!("place_channel: {e}"))?;
+        if position_of(&made[1])?.as_f64() != Some((others[0].1 + others[1].1) / 2.0) {
+            return Err("arrastar para o meio não pôs o canal entre os vizinhos".into());
+        }
+        wait_until("todos veem o segundo canal no meio", || {
+            everyone_sees(&first, &[&made[2], &made[1], &made[0]])
+        })?;
+        // Sem espaço entre os vizinhos (posições iguais), a categoria inteira é renumerada.
+        for id in [&made[2], &made[1]] {
+            admin("PUT", &format!("community/channels/{id}/order"), &json!(5))?;
+        }
+        wait_until("a equipe vê os dois canais na mesma posição", || {
+            let data = seen_by_moderator.snapshot();
+            [&made[2], &made[1]].iter().all(|id| {
+                data.channels
+                    .get(*id)
+                    .is_some_and(|item| item.order == Some(5.0))
+            })
+        })?;
+        let others = neighbours(&first, &made[0]);
+        admin::place_channel(&db_m, &made[0], &first, &others, 1, Some((&first, false)))
+            .map_err(|e| format!("place_channel: {e}"))?;
+        for (id, slot) in [
+            (&others[0].0, 1000.0),
+            (&made[0], 2000.0),
+            (&others[1].0, 3000.0),
+        ] {
+            if position_of(id)?.as_f64() != Some(slot) {
+                return Err("sem espaço entre os vizinhos, os canais não foram renumerados".into());
+            }
+        }
+        // Soltar em outra categoria: muda de categoria, com o índice junto, e ganha posição nela.
+        admin::place_channel(&db_m, &made[0], &second, &[], 0, Some((&first, false)))
+            .map_err(|e| format!("place_channel: {e}"))?;
+        if admin_get(&format!("community/channels/{}/categoryId", made[0]))? != second.as_str()
+            || admin_get(&format!("community/categoryChannels/{second}/{}", made[0]))? != true
+            || !admin_get(&format!("community/categoryChannels/{first}/{}", made[0]))?.is_null()
+            || position_of(&made[0])?.as_f64() != Some(1000.0)
+        {
+            return Err(
+                "soltar o canal em outra categoria não levou categoria, índice e posição".into(),
+            );
+        }
+        if admin::place_channel(&db_o, "geral", "lives", &[], 0, None).is_ok() {
+            return Err("um canal padrão foi arrastado".into());
+        }
+        wait_until("o membro vê o canal na outra categoria", || {
+            everyone_sees(&second, &[&made[0]])
+        })?;
+
+        // Ordem das categorias: a aberta leva a posição também no índice; a de um grupo, nunca.
+        let categories_of = |data: &Snapshot| -> Vec<(String, f64)> {
+            data.ordered_categories()
+                .into_iter()
+                .filter(|(id, _)| [&first, &second, &grouped].contains(id))
+                .map(|(id, category)| (id.clone(), category.order))
+                .collect()
+        };
+        let others_of = |dragged: &str| -> Vec<(String, f64)> {
+            categories_of(&seen_by_moderator.snapshot())
+                .into_iter()
+                .filter(|(id, _)| id != dragged)
+                .collect()
+        };
+        let category_order = |id: &str| admin_get(&format!("community/categories/{id}/order"));
+        let in_index = |id: &str| admin_get(&format!("community/categoryIds/{id}"));
+        wait_until(
+            "a equipe vê as três categorias na ordem em que nasceram",
+            || {
+                categories_of(&seen_by_moderator.snapshot())
+                    .iter()
+                    .map(|(id, _)| id)
+                    .eq([&first, &second, &grouped])
+            },
+        )?;
+        let others = others_of(&grouped);
+        let known = seen_by_moderator.snapshot().category_roles;
+        denied(
+            admin::place_category(&db_x, &grouped, &others, 0, &known),
+            "membro arrastar categoria",
+        )?;
+        admin::place_category(&db_m, &grouped, &others, 0, &known)
+            .map_err(|e| format!("place_category (do grupo): {e}"))?;
+        if category_order(&grouped)?.as_f64() != Some(others[0].1 - 1000.0)
+            || !in_index(&grouped)?.is_null()
+        {
+            return Err("a categoria do grupo não foi para cima, ou entrou na lista aberta".into());
+        }
+        // Quem esquece que a categoria é de um grupo é recusado pelo servidor: ela não vaza no índice.
+        denied(
+            admin::place_category(&db_o, &grouped, &others, 0, &Default::default()),
+            "pôr a categoria de um grupo na lista aberta",
+        )?;
+        wait_until("a equipe vê a categoria do grupo em cima", || {
+            categories_of(&seen_by_moderator.snapshot())
+                .iter()
+                .map(|(id, _)| id)
+                .eq([&grouped, &first, &second])
+        })?;
+        let others = others_of(&second);
+        admin::place_category(&db_m, &second, &others, 1, &known)
+            .map_err(|e| format!("place_category (aberta): {e}"))?;
+        let middle = (others[0].1 + others[1].1) / 2.0;
+        if category_order(&second)?.as_f64() != Some(middle)
+            || in_index(&second)?.as_f64() != Some(middle)
+            || in_index(&first)?.as_f64() != category_order(&first)?.as_f64()
+        {
+            return Err("a categoria aberta não levou a posição nova para o índice".into());
+        }
+        if admin::place_category(&db_o, "lives", &others, 0, &known).is_ok() {
+            return Err("a categoria padrão foi arrastada".into());
+        }
+        wait_until("o membro vê as categorias abertas na ordem nova", || {
+            categories_of(&seen_by_member.snapshot())
+                .iter()
+                .map(|(id, _)| id)
+                .eq([&grouped, &second, &first])
+        })?;
+        drop(seen_by_moderator);
+        admin::delete_channel(&db_o, &made[0], &second, &[])
+            .map_err(|e| format!("delete_channel: {e}"))?;
+        for id in &made[1..] {
+            admin::delete_channel(&db_o, id, &first, &[])
+                .map_err(|e| format!("delete_channel: {e}"))?;
+        }
+        for id in [&first, &second] {
+            admin::delete_category(&db_o, id, &[]).map_err(|e| format!("delete_category: {e}"))?;
+        }
+        admin::delete_category(&db_o, &grouped, std::slice::from_ref(&role))
+            .map_err(|e| format!("delete_category: {e}"))?;
+        step(
+            "emoji e ordem: a equipe escolhe o emoji e arrasta o que enxerga, nunca os lugares que vêm com o Nimbo (esses, só o proprietário); arrastar grava só o que foi arrastado, e a categoria de um grupo não entra na lista aberta",
         );
 
         // Aprovação já num cargo, revogação, sessão abandonada e exclusão do cargo.
