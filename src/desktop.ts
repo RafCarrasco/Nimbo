@@ -69,7 +69,9 @@ type DesktopBridge = {
       // audio: "system" = tudo menos o próprio Nimbo; { app: pid } = só aquele programa; sem o campo, sem som.
       // watch: processo do jogo, para saber quando ele sai da frente ou fecha (ver state).
       options?: { audio?: 'system' | { app: number }; watch?: number },
-    ): Promise<Result<null>>;
+      // App 0.6.4+: `monitor` diz se a captura acabou sendo de um monitor inteiro (a janela pedida cobre a
+      // tela, como um jogo que estava minimizado e voltou em tela cheia). Antes disso, não vem valor.
+    ): Promise<Result<{ monitor?: boolean } | null>>;
     // Live pausada: quem assiste vê uma tela escura no lugar da captura.
     pause?(paused: boolean): Promise<Result<null>>;
     // capturing: a fonte ainda existe. foreground: o jogo vigiado está na frente (null = não se sabe

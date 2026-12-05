@@ -56,6 +56,23 @@ fn primary_monitor() -> usize {
         .map_or(1, |m| m.index)
 }
 
+/// O monitor em que a janela está, pelo índice que o `media.start` usa.
+fn monitor_of(hwnd: isize) -> Option<usize> {
+    let geometry = window_info(hwnd).ok()?;
+    list_monitors()
+        .into_iter()
+        .find(|m| m.rect == geometry.monitor)
+        .map(|m| m.index)
+}
+
+/// O monitor que a janela cobre inteiro agora; `None` se ela não está em tela cheia. O
+/// `media.start` confere de novo na hora de capturar: um jogo minimizado na lista volta em tela cheia.
+pub fn covered_monitor(hwnd: isize) -> Option<usize> {
+    window_info(hwnd)
+        .is_ok_and(|geometry| geometry.fullscreen)
+        .then(|| monitor_of(hwnd).unwrap_or_else(primary_monitor))
+}
+
 /// Jogo em tela cheia (ou sem janela listável) é transmitido pelo monitor dele: capturar a janela
 /// de um jogo em tela cheia costuma dar imagem preta ou congelada.
 fn capture_for(source: &PickerSource) -> Capture {
@@ -63,13 +80,7 @@ fn capture_for(source: &PickerSource) -> Capture {
         SourceKind::Screen => Capture::Monitor(source.monitor),
         SourceKind::Game => Capture::Monitor(primary_monitor()),
         SourceKind::Window if source.fullscreen && source.game => {
-            let monitor = window_info(source.hwnd).ok().and_then(|geometry| {
-                list_monitors()
-                    .into_iter()
-                    .find(|m| m.rect == geometry.monitor)
-                    .map(|m| m.index)
-            });
-            Capture::Monitor(monitor.unwrap_or_else(primary_monitor))
+            Capture::Monitor(monitor_of(source.hwnd).unwrap_or_else(primary_monitor))
         }
         SourceKind::Window => Capture::Window(source.hwnd),
     }

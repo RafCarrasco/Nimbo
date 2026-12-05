@@ -44,6 +44,23 @@ export async function frontSource(): Promise<NativeSource | null> {
   return result?.ok ? result.value : null;
 }
 
+// O que o motor está capturando agora (um motor por app: uma fonte só). Null sem live, ou quando a live
+// começou sem escolha (app antigo: tela principal).
+let capturing: NativeSource | null = null;
+export const nativeSource = () => capturing;
+
+/**
+ * O atalho de transmitir foi apertado com a live no ar: ela passa para `front`, a janela em que a pessoa
+ * está? Só quando é outra janela que não a transmitida. Com uma tela inteira no ar o atalho encerra: o que
+ * está na frente já aparece na live.
+ */
+export function switchesTo(current: NativeSource | null, front: NativeSource | null) {
+  if (!current || !front || current.kind === 'screen' || front.id === current.id) return false;
+  const [now, next] = [current.source, front.source];
+  // Jogo em tela cheia é capturado pelo monitor: outro programa em tela cheia no mesmo monitor já aparece.
+  return 'monitor' in now ? !('monitor' in next) || now.monitor !== next.monitor : !('window' in next) || now.window !== next.window;
+}
+
 // Prévia local de cada live nativa: é uma conexão de espectador com o próprio motor.
 const previews = new WeakMap<MediaStream, { pc: RTCPeerConnection; id: number; sound: boolean; game: string }>();
 // Nome do jogo transmitido (só quando a fonte escolhida é um jogo: título de janela qualquer pode
@@ -102,6 +119,10 @@ export async function captureScreenNative(
   const watched = chosen?.kind === 'window' ? chosen.pid : undefined;
   const started = await media.start(source, quality, { audio: sound, watch: watched });
   if (!started.ok) throw new Error(started.error);
+  capturing = chosen;
+  // O app 0.6.4 em diante diz por onde capturou: a janela pedida pode ter virado o monitor dela (jogo
+  // que estava minimizado e voltou em tela cheia). App anterior: vale o que foi pedido.
+  const wholeMonitor = started.value?.monitor ?? (source !== null && 'monitor' in source);
   const pc = new RTCPeerConnection();
   try {
     pc.addTransceiver('video', { direction: 'recvonly' });
@@ -121,7 +142,7 @@ export async function captureScreenNative(
     const game = chosen?.game ? (chosen.title || '').trim().slice(0, 48) : '';
     previews.set(stream, { pc, id: answer.value.id, sound: Boolean(sound), game });
     activePreviews++;
-    followCapture(stream, chosen?.title || 'Tela', Boolean(watched) && source !== null && 'monitor' in source, Boolean(chosen?.game));
+    followCapture(stream, chosen?.title || 'Tela', Boolean(watched) && wholeMonitor, Boolean(chosen?.game));
     return stream;
   } catch (e) {
     pc.close();
@@ -189,6 +210,7 @@ export function releaseNativePreview(stream: MediaStream) {
 
 export function stopNative(stream: MediaStream) {
   releaseNativePreview(stream);
+  capturing = null;
   quiet(nativeMedia?.stop());
 }
 

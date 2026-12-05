@@ -13,7 +13,9 @@ import {
   systemAlertsSupported,
 } from '../lib/liveAlerts';
 import {
+  firesWhileTyping,
   holdShortcutsUntilReleased,
+  keyCode,
   pauseShortcuts,
   readKeys,
   setShortcut,
@@ -89,24 +91,30 @@ function Shortcuts() {
     // Em pausa, o atalho que já existe chega aqui como tecla em vez de disparar a ação.
     pauseShortcuts(true);
     const stop = () => setRecording(null);
+    // `pressed`: a tecla ainda está no fundo.
+    const record = (e: KeyboardEvent, pressed: boolean) => {
+      const keys = readKeys(e);
+      if ('held' in keys) return setHeld(keys.held);
+      if ('error' in keys) return setRefused(keys.error);
+      // Os atalhos só voltam quando a tecla for solta (senão o atalho novo disparava na hora).
+      if (pressed) holdShortcutsUntilReleased(keyCode(e));
+      const taken = setShortcut(recording, keys.accelerator);
+      if (taken) toast.info(`${shortcutName(taken)} ficou sem atalho: a combinação agora é de ${shortcutName(recording)}.`);
+      stop();
+    };
     const down = (e: KeyboardEvent) => {
       // A tecla é do atalho: não fecha a janela (Esc), não recarrega (F5), não abre menu (Alt).
       e.preventDefault();
       e.stopImmediatePropagation();
       if (e.repeat) return;
       if (e.key === 'Escape') return stop();
-      const keys = readKeys(e);
-      if ('held' in keys) return setHeld(keys.held);
-      if ('error' in keys) return setRefused(keys.error);
-      // A tecla ainda está no fundo: os atalhos só voltam quando ela for solta (senão o atalho novo disparava).
-      holdShortcutsUntilReleased(e.code);
-      const taken = setShortcut(recording, keys.accelerator);
-      if (taken) toast.info(`${shortcutName(taken)} ficou sem atalho: a combinação agora é de ${shortcutName(recording)}.`);
-      stop();
+      record(e, true);
     };
     const up = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopImmediatePropagation();
+      // O Print Screen só avisa a página quando é solto: é aí que ele vira o atalho.
+      if (e.code === 'PrintScreen') return record(e, false);
       const keys = readKeys(e);
       if ('held' in keys) setHeld(keys.held);
     };
@@ -141,7 +149,8 @@ function Shortcuts() {
     <>
       <small className="muted">
         Valem com o Nimbo atrás de outro programa, até de um jogo em tela cheia. Clique no botão de uma ação e
-        aperte a combinação: Ctrl ou Alt (com Shift, se quiser) e uma tecla, ou uma tecla de função sozinha.
+        aperte a tecla que quiser, sozinha ou com Ctrl, Alt e Shift: qualquer tecla do teclado serve, menos a
+        tecla Windows. Esc desiste.
       </small>
       {SHORTCUTS.map(([action, title, hint]) => {
         const accelerator = bindings[action];
@@ -159,7 +168,10 @@ function Shortcuts() {
                   </small>
                 )}
                 {!on && !problem && shared[action] && (
-                  <small className="muted">Outro programa também usa essa tecla: ela vale nos dois.</small>
+                  <small className="muted">
+                    O Nimbo só escuta essa tecla: ela continua valendo nos outros programas.
+                    {accelerator && firesWhileTyping(accelerator) && ' É tecla de escrever: o atalho dispara também quando você digita.'}
+                  </small>
                 )}
               </span>
               <button
@@ -184,9 +196,11 @@ function Shortcuts() {
         );
       })}
       <small className="muted">
-        A combinação escolhida deixa de chegar aos outros programas enquanto o Nimbo estiver aberto: escolha uma
-        que você não use no jogo. Quando o Windows não deixa o Nimbo ficar com ela (o F12, ou uma que outro
-        programa já pegou), ela vale nos dois. Os atalhos ficam guardados neste aparelho.
+        Combinação com Ctrl ou Alt e tecla de função ficam só com o Nimbo enquanto ele estiver aberto, sem
+        chegar aos outros programas: escolha uma que você não use no jogo. Tecla sozinha (uma letra, o Num
+        Lock), combinação que quase todo programa usa (Ctrl+C, Alt+F4) e as que o Windows não deixa pegar (o
+        F12, ou uma que outro programa já pegou) o Nimbo só escuta: valem nele e continuam valendo nos outros
+        programas. Os atalhos ficam guardados neste aparelho.
       </small>
     </>
   );

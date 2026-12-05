@@ -335,6 +335,10 @@ fn next_step(
 /// Servidores STUN: os mesmos do site, para descobrir o endereço público.
 const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 
+/// Começo do erro de quando o Windows recusa criar a captura (ver `Engine::launch`). Pode ser
+/// passageiro (janela ou monitor no meio de uma mudança), então quem chama pode tentar de novo.
+pub const CAPTURE_REFUSED: &str = "captura falhou";
+
 /// O que capturar.
 #[derive(Clone, Copy, Debug)]
 pub enum Source {
@@ -1307,7 +1311,7 @@ impl Engine {
             ColorFormat::Bgra8,
             self.shared.clone(),
         );
-        Capture::start_free_threaded(settings).map_err(|e| format!("captura falhou: {e}").into())
+        Capture::start_free_threaded(settings).map_err(|e| format!("{CAPTURE_REFUSED}: {e}").into())
     }
 
     fn stop_capture(&self) {

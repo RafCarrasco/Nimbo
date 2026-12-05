@@ -9,6 +9,9 @@ import { newer } from './changelog';
 const startsInFront = Boolean(desktop?.media?.front);
 // Do 0.6.3 em diante, sem janela para transmitir na frente (o próprio Nimbo), ele responde com o jogo aberto.
 const findsOpenGame = Boolean(desktop?.appVersion && !newer('0.6.3', desktop.appVersion));
+// Do 0.6.4 em diante qualquer tecla do teclado serve de atalho: as que fazem falta nos outros programas
+// (uma letra sozinha, o Num Lock, o Ctrl+C) o app só escuta, sem tirar de ninguém.
+const anyKey = Boolean(desktop?.appVersion && !newer('0.6.4', desktop.appVersion));
 // [ação, nome, o que faz]. O nome da ação vai para o app: só letras minúsculas.
 export const SHORTCUTS = [
   [
@@ -16,9 +19,13 @@ export const SHORTCUTS = [
     'Transmitir a tela',
     !startsInFront
       ? 'Começa ou encerra a sua transmissão. Para começar, o Nimbo vem para a frente para você escolher o que mostrar.'
-      : findsOpenGame
-        ? 'Começa ou encerra a sua transmissão. Começa pela janela em que você está, sem sair dela. Com o próprio Nimbo na frente, começa pelo jogo que estiver aberto; sem jogo aberto, abre a escolha do que mostrar.'
-        : 'Começa ou encerra a sua transmissão. Começa pela janela em que você está, sem sair dela; com o próprio Nimbo na frente, abre a escolha do que mostrar.',
+      : [
+          'Começa ou encerra a sua transmissão. Começa pela janela em que você está, sem sair dela.',
+          findsOpenGame
+            ? 'Com o próprio Nimbo na frente, começa pelo jogo que estiver aberto; sem jogo aberto, abre a escolha do que mostrar.'
+            : 'Com o próprio Nimbo na frente, abre a escolha do que mostrar.',
+          'Com a live no ar, apertar em outra janela passa a live para ela; na janela transmitida ou no Nimbo, encerra.',
+        ].join(' '),
   ],
   ['camera', 'Webcam', 'Liga ou desliga a sua webcam no canal.'],
   ['leave', 'Sair do canal', 'Desconecta você do canal em que está.'],
@@ -44,9 +51,8 @@ export type Bindings = Partial<Record<ShortcutAction, string>>;
 const isAction = (value: string): value is ShortcutAction => SHORTCUTS.some(([id]) => id === value);
 export const shortcutName = (action: ShortcutAction) => SHORTCUTS.find(([id]) => id === action)![1];
 
-// Teclas com o mesmo nome em qualquer teclado. Acento, cedilha e pontuação mudam de lugar entre o
-// ABNT2 e o americano, e o atalho apareceria com um nome diferente da tecla que a pessoa apertou.
-const NAMED: Record<string, string> = {
+// Teclas com o mesmo nome em qualquer teclado. As primeiras são as que o app aceita desde o 0.6.0.
+const BASIC: Record<string, string> = {
   Space: 'Espaço',
   Insert: 'Insert',
   Delete: 'Delete',
@@ -64,18 +70,78 @@ const NAMED: Record<string, string> = {
   NumpadMultiply: 'Num *',
   NumpadDivide: 'Num /',
 };
+const NAMED: Record<string, string> = {
+  ...BASIC,
+  Tab: 'Tab',
+  Enter: 'Enter',
+  Backspace: 'Backspace',
+  CapsLock: 'Caps Lock',
+  NumLock: 'Num Lock',
+  ScrollLock: 'Scroll Lock',
+  PrintScreen: 'Print Screen',
+  ContextMenu: 'Menu',
+  NumpadEnter: 'Num Enter',
+  NumpadDecimal: 'Num Del',
+  // O ponto do teclado numérico do ABNT2 (o americano não tem essa tecla).
+  NumpadComma: 'Num .',
+  NumpadEqual: 'Num =',
+  AudioVolumeMute: 'Mudo',
+  AudioVolumeDown: 'Volume -',
+  AudioVolumeUp: 'Volume +',
+  MediaPlayPause: 'Tocar/Pausar',
+  MediaStop: 'Parar a música',
+  MediaTrackNext: 'Próxima faixa',
+  MediaTrackPrevious: 'Faixa anterior',
+};
+// Acento, cedilha e pontuação mudam de lugar entre o ABNT2 e o americano: o nome mostrado é o que a tecla
+// escreve no teclado da pessoa (`layout`). Sem essa informação, vale o do teclado americano.
+const SYMBOLS: Record<string, string> = {
+  Backquote: '`',
+  Minus: '-',
+  Equal: '=',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Backslash: '\\',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  IntlBackslash: '\\',
+  IntlRo: '/',
+  IntlYen: '¥',
+};
+type KeyboardLayout = { get(code: string): string | undefined };
+let layout: KeyboardLayout | null = null;
+
+// "constructor" in {} é verdadeiro, e o nome da tecla vem também do que ficou guardado no aparelho.
+const has = (table: Record<string, string>, key: string) => Object.prototype.hasOwnProperty.call(table, key);
 const isFunctionKey = (code: string) => /^F([1-9]|1\d|2[0-4])$/.test(code);
+const isLetterOrDigit = (code: string) => /^(Key[A-Z]|Digit\d|Numpad\d)$/.test(code);
 function keyName(code: string) {
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
   if (/^Digit\d$/.test(code)) return code.slice(5);
   if (/^Numpad\d$/.test(code)) return 'Num ' + code.slice(6);
   if (isFunctionKey(code)) return code;
-  return NAMED[code] ?? '';
+  if (has(SYMBOLS, code)) return (layout?.get(code) || SYMBOLS[code]).toUpperCase();
+  return has(NAMED, code) ? NAMED[code] : '';
 }
 
-const NEEDS_MODIFIER = 'Use Ctrl ou Alt junto com a tecla, ou uma tecla de função (F1 a F24).';
-// Combinações que quase todo programa já usa. O Windows aceitaria registrar, e aí copiar, colar ou
-// fechar janela deixariam de funcionar no computador inteiro enquanto o Nimbo estivesse aberto.
+/**
+ * A tecla de um evento do teclado, pelo nome do `code` (a posição dela no teclado). As teclas de mídia de
+ * alguns teclados chegam sem `code`: nelas vale o `key`, que tem o mesmo nome.
+ */
+export function keyCode(event: KeyboardEvent) {
+  return event.code || (has(NAMED, event.key) ? event.key : '');
+}
+
+// O que o app anterior ao 0.6.4 exige: lá toda combinação fica só com o Nimbo, e uma letra sozinha
+// deixaria de ser digitada no computador inteiro.
+const NEEDS_MODIFIER =
+  'Nesta versão do app o atalho precisa de Ctrl ou Alt junto com a tecla, ou ser uma tecla de função (F1, F2…). Feche o Nimbo e abra de novo para atualizar: aí qualquer tecla serve.';
+const NEEDS_UPDATE = 'Esta versão do app ainda não aceita essa tecla. Feche o Nimbo e abra de novo para atualizar.';
+// Combinações que quase todo programa já usa. No app anterior ao 0.6.4 o Windows aceitaria registrar, e aí
+// copiar, colar ou fechar janela deixariam de funcionar no computador inteiro com o Nimbo aberto.
 const COMMON = new Set([
   ...'ACFNOPRSTVWXYZ'.split('').map((letter) => 'Ctrl+Key' + letter),
   ...['Ctrl+Shift+KeyZ', 'Ctrl+Shift+KeyT', 'Ctrl+Shift+KeyN', 'Alt+F4', 'Alt+Space', 'Ctrl+Alt+Delete'],
@@ -93,8 +159,12 @@ function problemWith(accelerator: string) {
   const code = parts.pop() ?? '';
   const order = parts.map((mod) => ['Ctrl', 'Alt', 'Shift'].indexOf(mod));
   if (!keyName(code) || order.some((at, i) => at < 0 || (i > 0 && at <= order[i - 1]))) return 'Atalho inválido.';
+  if (accelerator === 'Ctrl+Alt+Delete') return 'O Windows fica com Ctrl + Alt + Delete só para ele. Escolha outro.';
+  if (anyKey) return '';
+  if (!isLetterOrDigit(code) && !isFunctionKey(code) && !has(BASIC, code)) return NEEDS_UPDATE;
   if (!isFunctionKey(code) && !parts.includes('Ctrl') && !parts.includes('Alt')) return NEEDS_MODIFIER;
-  if (COMMON.has(accelerator)) return 'Essa combinação já tem uso em quase todo programa (copiar, colar, fechar…). Escolha outra.';
+  if (COMMON.has(accelerator))
+    return 'Essa combinação já tem uso em quase todo programa (copiar, colar, fechar…). Feche o Nimbo e abra de novo para atualizar, ou escolha outra.';
   if (SHARED_KEYS.has(accelerator) && !sharesKeys)
     return 'Essa tecla já tem uso em quase todo programa. Feche o Nimbo e abra de novo para atualizar, ou escolha outra.';
   return '';
@@ -107,6 +177,17 @@ export function shortcutLabel(accelerator: string) {
   return [...parts, keyName(code) || code].join(' + ');
 }
 
+/**
+ * O atalho é uma tecla de escrever sem Ctrl nem Alt (uma letra, um número, a barra de espaço)? O app só
+ * escuta essas teclas, então o atalho dispara também no meio de um texto: a tela de atalhos avisa.
+ */
+export function firesWhileTyping(accelerator: string) {
+  const parts = accelerator.split('+');
+  const code = parts.pop() ?? '';
+  if (parts.includes('Ctrl') || parts.includes('Alt')) return false;
+  return isLetterOrDigit(code) || has(SYMBOLS, code) || ['Space', 'Enter', 'Backspace', 'Tab'].includes(code);
+}
+
 export type Keys =
   // Só Ctrl, Alt ou Shift por enquanto: falta a tecla.
   | { held: string }
@@ -117,8 +198,9 @@ export function readKeys(event: KeyboardEvent): Keys {
   const mods = [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift'].filter(Boolean) as string[];
   if (['Control', 'Alt', 'Shift', 'AltGraph'].includes(event.key)) return { held: mods.join(' + ') };
   if (event.metaKey || event.key === 'Meta') return { error: 'A tecla Windows não pode fazer parte do atalho.' };
-  if (!keyName(event.code)) return { error: 'Essa tecla não serve para atalho. Use letras, números, F1 a F24, setas ou o teclado numérico.' };
-  const accelerator = [...mods, event.code].join('+');
+  const code = keyCode(event);
+  if (!keyName(code)) return { error: 'O Nimbo não reconhece essa tecla. Escolha outra.' };
+  const accelerator = [...mods, code].join('+');
   const error = problemWith(accelerator);
   return error ? { error } : { accelerator };
 }
@@ -159,6 +241,17 @@ export const shortcutsStore = {
   },
   get: () => state,
 };
+
+// O que cada tecla escreve no teclado desta pessoa, para o nome das teclas de pontuação. Chega depois
+// de a página abrir: quem já mostra os atalhos é avisado para mostrar de novo.
+const keyboard = (navigator as { keyboard?: { getLayoutMap?(): Promise<KeyboardLayout> } }).keyboard;
+void keyboard
+  ?.getLayoutMap?.()
+  .then((map) => {
+    layout = map;
+    change({});
+  })
+  .catch(() => {});
 
 /** O app desta pessoa sabe registrar atalhos globais? (app em Rust 0.6.0 em diante) */
 export const shortcutsAvailable = Boolean(desktop?.shortcuts);
@@ -225,7 +318,7 @@ export function pauseShortcuts(on: boolean) {
 export function holdShortcutsUntilReleased(code: string) {
   release?.();
   const swallow = (e: KeyboardEvent) => {
-    if (e.code !== code) return;
+    if (keyCode(e) !== code) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     if (e.type === 'keyup') done();

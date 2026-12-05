@@ -160,11 +160,12 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   a tela, webcam, sair do canal e mostrar o Nimbo; nenhuma vem com atalho. A pessoa clica no botão da ação e
   aperta a combinação (Esc desiste); a escolha fica no aparelho. A página manda todos de uma vez para o app, que
   registra no Windows e devolve, por ação, se deu ou por que não (outro programa já usa). Cada toque volta para a
-  página, que decide o que fazer: o app não sabe o que é "sair do canal". Regras, conferidas na página e de novo
-  no app: Ctrl ou Alt junto (tecla comum sozinha viraria atalho no meio de uma frase), ou uma tecla de função
-  sozinha; nunca a tecla Windows; só teclas com o mesmo nome em qualquer teclado. A página ainda recusa as
-  combinações que quase todo programa usa (Ctrl+C, Alt+F4...), porque o Windows aceitaria e elas parariam de
-  funcionar no computador inteiro. Gravando, os atalhos ficam em pausa (senão o atalho antigo dispararia em vez
+  página, que decide o que fazer: o app não sabe o que é "sair do canal". Regras até o app 0.6.3, conferidas na
+  página e de novo no app: Ctrl ou Alt junto (tecla comum sozinha viraria atalho no meio de uma frase), ou uma
+  tecla de função sozinha; nunca a tecla Windows; só teclas com o mesmo nome em qualquer teclado; e a página
+  recusava as combinações que quase todo programa usa (Ctrl+C, Alt+F4...), porque o Windows aceitaria e elas
+  parariam de funcionar no computador inteiro. Do 0.6.4 em diante qualquer tecla serve (ver "Qualquer tecla"
+  abaixo). Gravando, os atalhos ficam em pausa (senão o atalho antigo dispararia em vez
   de ser lido), e a pausa só acaba quando a tecla recém-gravada é solta (`holdShortcutsUntilReleased`; teto de
   4 s): registrado com a tecla ainda no fundo, o atalho novo era disparado pela repetição do teclado, e quem
   segurava a combinação meio segundo via a escolha do que transmitir abrir no meio da configuração (medido em
@@ -180,11 +181,41 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
     gancho só é chamado do app 0.6.2 em diante: o tao pedia ao Windows o teclado "cru" para a janela e, com
     esse pedido de pé, o Windows não chama o gancho do processo que está em foco (medido em 05/12/2026; o
     `device_event_filter(Always)` em `main.rs` desfaz o pedido).
+  - **Qualquer tecla** (app 0.6.4, pedido do dono em 05/12/2026: "o numLock não deixa, tem que deixar ele usar
+    qualquer coisa do pc dele"): toda tecla do teclado serve, sozinha ou com Ctrl, Alt e Shift. Ficam de fora
+    só a tecla Windows, o Ctrl+Alt+Delete (é do Windows) e Ctrl, Alt e Shift sozinhos (só acompanham outra
+    tecla; o Esc desiste da gravação). O que muda é quem fica com a tecla (`shared` em `shortcuts.rs`): a
+    combinação com Ctrl ou Alt e a tecla de função continuam registradas só para o Nimbo; a tecla sozinha ou só
+    com Shift, e as combinações que quase todo programa usa (Ctrl+C, Alt+F4, Alt+Tab), o app só escuta, porque
+    uma letra tomada pelo Nimbo não seria mais digitada em lugar nenhum. A aba avisa embaixo da ação ("o Nimbo
+    só escuta essa tecla"), e que tecla de escrever dispara também no meio de um texto. A escuta reconhece a
+    tecla pela posição física (código de varredura, `Key` em `listen.rs`), que é o que o `KeyboardEvent.code`
+    grava: vale igual no ABNT2 e no americano, e o teclado numérico vale com o Num Lock ligado ou desligado.
+    Num Lock, Pause, Print Screen, Caps Lock e Scroll Lock são reconhecidos pelo código virtual (o Windows os
+    entrega de mais de um jeito). O nome das teclas de pontuação na aba vem do teclado da pessoa
+    (`navigator.keyboard.getLayoutMap`); o Print Screen só avisa a página ao ser solto, e é aí que é gravado.
+    Com app anterior ao 0.6.4 a página mantém as regras antigas e pede a atualização. Botões do mouse não
+    entram: não foram pedidos, e um gancho de mouse roda a cada movimento.
   - **Transmitir a tela pelo atalho** (app 0.6.1): começa pela janela em que a pessoa está, sem trazer o Nimbo
     para a frente. O app anota a janela da frente no toque (`front_window`) e a página pede `media.front()`, que
     devolve o item do seletor para ela (jogo em tela cheia continua indo pelo monitor, com o som só dele). Sem
     janela para transmitir (o próprio Nimbo ou a área de trabalho na frente), abre a escolha como antes: tela
     inteira nunca vai ao ar sem a pessoa escolher. Se a live não começa, o Nimbo vem para a frente com o motivo.
+    - **Troca pelo atalho** (retorno de outra pessoa, repassado pelo dono em 05/12/2026: "se ele muda de app e
+      clica na bind, deveria ir para o outro app"): com a live no ar e outra janela em foco, o atalho passa a
+      live para ela (`switchesTo` em `live/native.ts`, pela mesma troca de fonte do botão Trocar). Encerra
+      como antes quando a janela em foco é a transmitida, quando o foco está no Nimbo e quando o que está no ar
+      é uma tela inteira (o que está na frente já aparece). É decisão da página: vale com app 0.6.1 em diante.
+    - **Começo da captura** (app 0.6.4, `media_start`): a janela minimizada volta para a tela e o app espera
+      ela voltar de verdade (até 4 s; antes eram 350 ms fixos, pouco para um jogo em tela cheia); se a janela
+      cobre o monitor, a captura é do monitor (o jogo que estava minimizado na lista volta em tela cheia, e
+      janela de jogo em tela cheia dá imagem preta) e a resposta diz isso à página (`monitor`), que pausa a
+      live quando o jogo sai da frente. Quando o Windows recusa criar a captura, o app tenta de novo três vezes
+      (2 s no total); se uma troca falha de vez, a live volta para a fonte de antes. Origem: um erro "Parâmetro
+      incorreto (0x80070057)" na live pelo atalho, mandado pelo dono em 05/12/2026 sem dizer a janela. **Não
+      foi reproduzido** (janela minimizada, minúscula, voltando de minimizada, troca rápida de fonte e todas as
+      janelas abertas no PC de teste capturam normalmente), então estas medidas são defesa, não a correção de
+      uma causa conhecida; o aviso de erro agora leva o que o app viu da janela, para achar a causa se voltar.
     - **O jogo aberto** (app 0.6.3, reclamação do dono em 05/12/2026: "ele abre o menu e pede tela, aí fica
       difícil"): sem janela para transmitir na frente, o `media.front()` devolve o jogo aberto, se houver um só
       (`open_game` em `sources.rs`). É o caso de quem voltou do jogo para entrar no canal e aperta o atalho com
