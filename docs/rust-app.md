@@ -523,10 +523,10 @@ Peças novas:
 | N14 | Pessoas e grupos (o que o site ganhou em 03/12/2026) | **Feito no emulador** (04/12/2026): presença, barra de pessoas, menu da pessoa (apelido, expulsar, banir; tirar do grupo e bloquear no grupo), painel "Meu grupo", entrada por convite, tela de acesso bloqueado e o status da pessoa (PR 39: online, ausente, não perturbe, invisível). Detalhes e o que ficou de fora logo abaixo |
 | N15 | Paridade com o site, PRs 42 a 46 (app oficial 0.6.0) | **Feito no emulador** (04/12/2026): mover e desconectar, emoji e ordem de canais e categorias, ausente automático, perfil e cartão da pessoa, configurações num lugar só (aparência, avisos, transmissão), tela do primeiro nome, boas-vindas e atalhos globais. Sem o atalho da webcam (N10). Detalhes abaixo |
 | N16 | O que a 0.6.1 do app oficial mudou | **Feito, sem teste com janela** (04/12/2026): o atalho de transmitir começa pela janela da frente, tecla que já tem dono pode ser atalho (o app só escuta) e invisível fica offline na barra de pessoas mesmo dentro de um canal. Testes unitários, `selftest` e duas contas no emulador; o que abre janela ou depende de tecla de verdade não foi testado. Detalhes abaixo |
-| N17 | Aviso de live por categoria e sino por pessoa (PR 48 do site) | **Feito, sem teste com janela** (05/12/2026): conectada num canal, a conta é avisada das lives que começam nos outros canais da mesma categoria, com Assistir; sino por pessoa no cartão e no menu; os interruptores "Aviso de live" e "Notificação do Windows". Testes unitários, `selftest` e duas e três contas no emulador, sem janela; o que é desenhado e a notificação de verdade não foram testados. Sem som (o nativo não toca sons). Detalhes abaixo |
+| N17 | Aviso de live por categoria e sino por pessoa (PR 48 do site) | **Feito** (05/12/2026): conectada num canal, a conta é avisada das lives que começam nos outros canais da mesma categoria, com Assistir; sino por pessoa no cartão e no menu; os interruptores "Aviso de live" e "Notificação do Windows". Testes unitários, `selftest`, duas e três contas no emulador e, na janela de teste, o aviso com Assistir, o sino e os interruptores; a notificação do Windows de verdade não foi testada. Sem som (o nativo não toca sons). Detalhes abaixo |
 | N18 | O que a 0.6.2 do app oficial mudou (PR 49 do site) | **Feito, sem teste com janela** (05/12/2026): atalho só escutado passa a valer também com o próprio Nimbo na frente (o app desfaz o pedido de teclado "cru" que a biblioteca de janela faz). O defeito da notificação do Windows era do WebView2 e não existe aqui. Um teste de unidade no Windows de verdade, sem janela; o caso em si (tecla de verdade com o Nimbo em foco) não foi testado nem medido no nativo. Detalhes abaixo |
 | N19 | Atalho que disparava ao ser gravado (PR 50 do site) | **Feito** (05/12/2026): depois de gravar, os atalhos só voltam a valer quando a tecla gravada é solta (teto de 4 s; perder o foco também encerra). Testes unitários e quatro casos na janela de teste, com a tecla "segurada" como evento dentro do app; com uma tecla de verdade segurada no teclado não foi testado. Detalhes abaixo |
-| N20 | A janela de teste pedia a frente ao entrar | **Corrigido** (05/12/2026): toda entrada pedia a frente para a janela, e no Windows a biblioteca de janela faz isso com um toque de ALT por software e `SetForegroundWindow`. Valia também para a conta de teste: os testes com janela feitos desde 15/11 tiravam o foco de quem usava o computador. Agora só quem volta do navegador pede a frente, e janela de teste nunca. Teste de unidade e medição por fora (150 s de amostras, nenhuma com a janela de teste na frente). Detalhes abaixo |
+| N20 | A janela de teste pedia a frente ao entrar | **Corrigido** (05/12/2026): toda entrada pedia a frente para a janela, e no Windows a biblioteca de janela faz isso com um toque de ALT por software e `SetForegroundWindow`. Valia também para a conta de teste: os testes com janela feitos desde 15/11 tiravam o foco de quem usava o computador. Agora só quem volta do navegador pede a frente, e janela de teste nunca. Teste de unidade e medição por fora (212 s de amostras, nenhuma com a janela de teste na frente). Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -804,8 +804,9 @@ diferença é a notificação do Windows não sair. O site pede ao navegador a p
 há pergunta, ligar a opção só apresenta o app ao Windows. A webcam ainda não é enviada pelo nativo (N10),
 mas a live de webcam vinda do site é avisada do mesmo jeito.
 
-Como foi testado. O dono estava jogando em tela cheia, então nada que abre janela rodou e nenhuma
-notificação de verdade foi disparada; só o que segue:
+Como foi testado. Na primeira rodada o dono estava jogando em tela cheia, então nada que abre janela
+rodou; a janela foi testada depois, sem jogo na frente (mais abaixo). Nenhuma notificação de verdade foi
+disparada. Sem janela:
 
 - Testes unitários (43 no miolo, 14 novos; 58 na janela, 3 novos; fmt e clippy `-D warnings` limpos). No
   miolo, os sete do site (`tests/live-alerts.test.mjs`) e mais: aviso só na mesma categoria; nada fora de
@@ -830,13 +831,30 @@ notificação de verdade foi disparada; só o que segue:
 | Duda começa uma live em Planilhas (só o grupo Trabalho); Fabio, sem o grupo, e o proprietário conectados em Aberto, na mesma categoria | Fabio: nenhum aviso; o proprietário: "Duda começou uma live em Planilhas" |
 | A live da Bia cai e volta em menos de 30 s | um aviso só |
 
-Não testado, por depender de janela ou de notificação de verdade: o aviso desenhado com o botão Assistir e
-o clique dele levando para o outro canal no app rodando; o sino no cartão e no menu, desenhado e clicado; os
-dois interruptores desenhados; a notificação do Windows aparecer, ficar sem som e o clique nela (o registro
-em `HKCU` nunca foi gravado por este código numa máquina); a recusa do Windows; a conta de "minimizado ou
-atrás de outro programa" e o não perturbe segurando a notificação no app rodando; a live de webcam vinda do
-site. Para rodar esses testes sem pôr nada na tela de quem usa, `--log-alerts` imprime cada aviso (o texto,
-o que o Assistir faria e se a notificação iria) e não mostra notificação de verdade.
+Na janela de teste (05/12/2026, sem jogo na frente): o app como Caio, contra o emulador, fora da tela, sem
+som e com `--log-alerts`; os cliques são eventos entregues dentro do app (`--clicks`), não o mouse de
+verdade, e a live da Bia é anunciada por `nimbo-core golive`. Conferido por foto, pelo registro do
+`--log-alerts` e pelo arquivo de preferências. As primeiras rodadas foram feitas com o app de teste ainda
+pedindo a frente ao entrar (ver "A janela de teste pedia a frente ao entrar"); os casos foram repetidos
+depois da correção, com o mesmo resultado.
+
+| Caso | Resultado |
+| --- | --- |
+| Configurações > Avisos e status | os dois interruptores com os textos do site, "Aviso de live" ligado e "Notificação do Windows" desligada de fábrica; um clique em cada um troca o desenho e grava `liveAlerts: false` e `systemAlerts: true` nas preferências |
+| Cartão da Bia | "Avisar das lives" marcado, com o texto de ligado; um clique desmarca, mostra "Sino desligado: as lives desta pessoa não geram aviso para você." e grava a Bia em `mutedBells` da conta do Caio |
+| Menu do botão direito na Bia | "Avisar das lives" com a marca; um clique desliga o sino (a Bia entra em `mutedBells`) e, com ele desligado, outro clique religa (`mutedBells` vazio de novo) |
+| Caio em Geral; Bia começa uma live em Competitivo | aviso "Bia começou uma live em Competitivo" com o botão Assistir; Bia "AO VIVO" em Competitivo na barra lateral |
+| Clique em Assistir | Caio passa para Competitivo com a live da Bia aberta no palco ("Conectando à transmissão…": a live de teste é só o anúncio, sem vídeo) |
+| Caio em Competitivo; Bia começa uma live ali | aviso "Bia começou uma live"; o Assistir abriria no palco (não clicado) |
+| Sino da Bia desligado pelo cartão segundos antes da live, com Caio em outro canal e no mesmo canal | a live aparece na barra lateral; nenhum aviso |
+| "Aviso de live" desligado nas configurações segundos antes da live em outro canal | a live aparece na barra lateral; nenhum aviso |
+| "Notificação do Windows" ligada pelo roteiro, com a janela de teste atrás de outro programa | o registro diz que a notificação iria (`"notificacao": true`); com a opção desligada, `false` |
+
+Não testado, por depender de notificação de verdade: a notificação do Windows aparecer, ficar sem som e o
+clique nela (o registro em `HKCU` nunca foi gravado por este código numa máquina: com `--log-alerts` o app
+não escreve nele); a recusa do Windows; o não perturbe e a janela minimizada segurando ou soltando a
+notificação no app rodando; a live de webcam vinda do site. `--log-alerts` imprime cada aviso (o texto, o
+que o Assistir faria e se a notificação iria) e não mostra notificação de verdade.
 
 ### O que a 0.6.2 do app oficial mudou, no nativo (05/12/2026)
 
@@ -944,7 +962,7 @@ Como foi testado (sem jogo na frente):
 - Um teste de unidade novo (62 na janela; fmt e clippy `-D warnings` limpos): a janela comum pode pedir a
   frente; a de `--position` e a de `--press`, não.
 - Medido por fora, com o binário corrigido: um programa à parte leu, uma vez por segundo, qual programa
-  estava na frente durante os testes com janela. Em 150 segundos de amostras (oito aberturas do app de
+  estava na frente durante os testes com janela. Em 212 segundos de amostras (onze aberturas do app de
   teste), a janela de teste não esteve na frente nenhuma vez.
 - Por dentro: com "Notificação do Windows" ligada pelo roteiro, o registro passou de `"notificacao": false`
   (antes) para `"notificacao": true` (a janela sabe que não está na frente).
