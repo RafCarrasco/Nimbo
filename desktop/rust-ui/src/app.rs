@@ -10,9 +10,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Rect, Sense, TextureHandle, Ui, pos2, vec2};
@@ -22,7 +22,7 @@ use nimbo_core::auth::{self, Session};
 use nimbo_core::community::{Community, DEFAULT_CATEGORY, Level, Snapshot};
 use nimbo_core::config::Project;
 use nimbo_core::group;
-use nimbo_core::presence::{PersonStatus, Presence};
+use nimbo_core::presence::{AutoIdle, IDLE_MINUTES, PersonStatus, Presence};
 use nimbo_core::room::{self, Room, RoomSnapshot, Signal};
 use nimbo_core::rtdb::{Db, Event, Status};
 use nimbo_media::engine::{AudioSource, Source};
@@ -40,6 +40,7 @@ use crate::menu::{self, Entry, Item, Place};
 use crate::ops::{Done, Op};
 use crate::people::{self, People};
 use crate::picker::{Choice, Picker};
+use crate::prefs::{self, Prefs};
 use crate::script::Script;
 use crate::session_store;
 use crate::settings::{self, Settings};
@@ -115,6 +116,11 @@ pub struct Args {
     pub invite: Option<String>,
     /// Barra de pessoas aberta ou fechada ao abrir (sem isto, depende da largura da janela).
     pub people: Option<bool>,
+    /// Ausente automático depois de tantos segundos, para testar (sem isto, 10 min).
+    pub idle_after: Option<u64>,
+    /// O ausente automático conta só o que acontece na janela do app (o roteiro de cliques conta como
+    /// mexer), em vez do computador inteiro: os testes não dependem de quem está usando a máquina.
+    pub idle_window: bool,
 }
 
 const PRODUCTION_SITE: &str = "https://golive-ad118.web.app";
@@ -378,6 +384,8 @@ struct Account {
     online: bool,
     /// Marca de "online" na comunidade, só enquanto a conta está aprovada.
     presence: Option<Presence>,
+    /// Ausente automático, só com a conta aprovada e a escolha em "online".
+    auto_idle: Option<AutoIdle>,
     community: Option<Community>,
     room: Option<Arc<Room>>,
     lives: Option<Lives>,
@@ -396,6 +404,7 @@ impl Drop for Account {
         // servidor cumpre os pedidos feitos ao entrar.
         self.room = None;
         self.presence = None;
+        self.auto_idle = None;
         self.db.close();
     }
 }
@@ -460,6 +469,10 @@ pub struct Nimbo {
     people_open: Option<bool>,
     /// Canal ou categoria que a equipe está arrastando na barra lateral.
     place_drag: Option<Drag>,
+    /// Escolhas guardadas neste aparelho.
+    prefs: Prefs,
+    /// Última vez que alguém mexeu na janela (o relógio do ausente automático nos testes).
+    last_input: Arc<Mutex<Instant>>,
 }
 
 /// Sobre o que é o menu do botão direito.
@@ -497,6 +510,7 @@ impl Nimbo {
             Project::emulator()
         };
         let videos = Videos::new(cc.wgpu_render_state.as_ref(), args.cpu_video);
+        let prefs = prefs::load(project.emulator);
         let mut app = Self {
             args,
             project,
@@ -542,6 +556,8 @@ impl Nimbo {
             invite_note: String::new(),
             people_open: None,
             place_drag: None,
+            prefs,
+            last_input: Arc::new(Mutex::new(Instant::now())),
         };
         app.invite = app.args.invite.as_deref().and_then(group::invite_code);
         if app.args.invite.is_some() && app.invite.is_none() {
@@ -694,6 +710,7 @@ impl Nimbo {
             banned: false,
             online: false,
             presence: None,
+            auto_idle: None,
             community: None,
             room: None,
             lives: None,
@@ -843,7 +860,10 @@ impl Nimbo {
     /// depois de o banco dizer o status que ela escolheu: quem está invisível não grava sessão
     /// nenhuma, nem por um instante ao abrir. Ficar invisível com o app aberto tira a marca e desfaz
     /// o que estava combinado para a queda da conexão (igual a fechar o Nimbo).
-    fn sync_presence(account: &mut Account) {
+    fn sync_presence(&mut self) {
+        let Some(account) = &mut self.account else {
+            return;
+        };
         let status = account.community.as_ref().and_then(Community::own_status);
         let shown =
             account.approved == Some(true) && status.is_some_and(PersonStatus::shows_presence);
@@ -852,6 +872,30 @@ impl Nimbo {
         } else if !shown && let Some(presence) = account.presence.take() {
             std::thread::spawn(move || presence.stop());
         }
+        // Ausente automático: só para quem está "online". Quem escolheu ausente, não perturbe ou
+        // invisível não é tocado (a marca é a da escolha).
+        if account.approved != Some(true) || status != Some(PersonStatus::Online) {
+            account.auto_idle = None;
+            return;
+        }
+        let auto = account.auto_idle.get_or_insert_with(|| {
+            let (db, uid) = (&account.db, &account.session.uid);
+            let after = Duration::from_secs(self.args.idle_after.unwrap_or(IDLE_MINUTES * 60));
+            if self.args.idle_window {
+                let last = Arc::clone(&self.last_input);
+                AutoIdle::start(db, uid, after, move || {
+                    last.lock().expect("última entrada").elapsed()
+                })
+            } else {
+                AutoIdle::start(db, uid, after, crate::idle::system_idle)
+            }
+        });
+        // Transmitindo, ninguém fica ausente (a pessoa está jogando, com o Nimbo atrás do jogo).
+        let broadcasting = account
+            .lives
+            .as_ref()
+            .is_some_and(|lives| lives.broadcasting.is_some());
+        auto.set(self.prefs.auto_idle, broadcasting);
     }
 
     /// Pede a entrada, fora da thread que desenha. Com convite, o pedido vai também para a fila do
@@ -1087,6 +1131,10 @@ impl Nimbo {
                         .people_open
                         .unwrap_or(ctx.content_rect().width() >= PEOPLE_FROM_WIDTH);
                     self.people_open = Some(!open);
+                }
+                Action::AutoIdle(on) => {
+                    self.prefs.auto_idle = on;
+                    prefs::save(self.project.emulator, &self.prefs);
                 }
                 Action::UseInvite => {
                     self.dialog = Some(
@@ -1460,6 +1508,15 @@ impl Nimbo {
                     let action = (status != current).then_some(Action::Run(Op::SetStatus(status)));
                     items.push((Item::Action(entry), action));
                 }
+                items.push((Item::Separator, None));
+                let on = self.prefs.auto_idle;
+                items.push((
+                    Item::Action(Entry::check("Ausente automático", on).hint(&format!(
+                        "Depois de {IDLE_MINUTES} min sem mexer no computador você aparece como \
+                         ausente, e volta ao mexer. Transmitindo, não. Fica guardado neste aparelho."
+                    ))),
+                    Some(Action::AutoIdle(!on)),
+                ));
             }
             MenuTarget::Person { channel, uid } => {
                 let profile = data.profiles.get(uid);
@@ -2194,15 +2251,26 @@ impl eframe::App for Nimbo {
                 ctx.request_repaint_after(Duration::from_millis(30));
             }
         }
+        let touched = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::PointerMoved(_)
+                    | egui::Event::PointerButton { .. }
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Key { .. }
+                    | egui::Event::Text(_)
+            )
+        });
+        if touched {
+            *self.last_input.lock().expect("última entrada") = Instant::now();
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain(&ctx);
         // A marca de online segue a aprovação e o status que a conta escolheu.
-        if let Some(account) = &mut self.account {
-            Self::sync_presence(account);
-        }
+        self.sync_presence();
         let mut actions = Vec::new();
         let mut ready = false;
         match &self.account {
@@ -2405,12 +2473,17 @@ impl eframe::App for Nimbo {
         // Com roteiro de cliques, a foto espera o roteiro acabar.
         let ready = ready && self.script.as_ref().is_none_or(Script::done);
         self.screenshot(ui, ready);
-        if self
-            .args
-            .exit_after
-            .is_some_and(|seconds| self.started.elapsed() >= Duration::from_secs(seconds))
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if let Some(seconds) = self.args.exit_after {
+            if self.started.elapsed() >= Duration::from_secs(seconds) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // Sem nada na tela mudando, não haveria um quadro para ver que a hora chegou.
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        // O roteiro anda de quadro em quadro: pedir daqui, de dentro do quadro, não se perde.
+        if self.script.as_ref().is_some_and(|script| !script.done()) {
+            ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
 }

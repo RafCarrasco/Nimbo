@@ -79,6 +79,8 @@ pub enum Action {
     StatusMenu {
         at: Pos2,
     },
+    /// Liga ou desliga o ausente automático (a escolha fica neste aparelho).
+    AutoIdle(bool),
     /// Abre a caixa para colar o convite de um grupo.
     UseInvite,
     /// Copia um texto (o link do convite) e avisa.

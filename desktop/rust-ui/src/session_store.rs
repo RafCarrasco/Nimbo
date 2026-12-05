@@ -17,10 +17,15 @@ pub struct Saved {
     pub name: String,
 }
 
-/// Uma pasta por ambiente: a sessão dos emuladores não se mistura com a de verdade.
-fn file(emulator: bool) -> Option<PathBuf> {
+/// A pasta do app neste aparelho (a sessão e as escolhas guardadas).
+pub fn folder() -> Option<PathBuf> {
     let base = std::env::var_os("NIMBO_NATIVE_DATA").or_else(|| std::env::var_os("APPDATA"))?;
-    Some(PathBuf::from(base).join("Nimbo Nativo").join(if emulator {
+    Some(PathBuf::from(base).join("Nimbo Nativo"))
+}
+
+/// Um arquivo por ambiente: a sessão dos emuladores não se mistura com a de verdade.
+fn file(emulator: bool) -> Option<PathBuf> {
+    Some(folder()?.join(if emulator {
         "sessao-emulador.bin"
     } else {
         "sessao.bin"

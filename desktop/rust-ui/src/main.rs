@@ -28,6 +28,7 @@ mod app;
 mod dialogs;
 mod emoji;
 mod group_panel;
+mod idle;
 mod images;
 mod live;
 // O login pelo navegador é o do app atual, sem cópia: mesma porta local, mesmo código de uso único.
@@ -38,6 +39,7 @@ mod menu;
 mod ops;
 mod people;
 mod picker;
+mod prefs;
 mod script;
 mod session_store;
 mod settings;
@@ -73,6 +75,13 @@ fn main() -> eframe::Result {
             "--shot-after" => {
                 args.shot_after = list.next().and_then(|seconds| seconds.parse().ok())
             }
+            // Ausente automático depois de tantos segundos (para testar; no uso normal são 10 min) e,
+            // com `--idle-window`, contando só o que acontece na janela (o roteiro de cliques conta
+            // como mexer) em vez do computador inteiro.
+            "--idle-after" => {
+                args.idle_after = list.next().and_then(|seconds| seconds.parse().ok())
+            }
+            "--idle-window" => args.idle_window = true,
             "--cpu-video" => args.cpu_video = true,
             "--pick" => args.pick = true,
             // Telas abertas sem clicar, para as fotos de teste (ver `Args` em app.rs).

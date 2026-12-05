@@ -11,14 +11,19 @@
 //! viram a marca pública `community/presence/{uid}/status`. Quem está invisível não marca presença
 //! nenhuma: o app lê a escolha ANTES de começar `Presence` e chama `stop` quando a pessoa fica
 //! invisível com ele aberto.
+//!
+//! E o "ausente automático" (`AutoIdle`): quem está online e fica um tempo sem mexer no computador
+//! passa a aparecer como ausente, e volta ao mexer. Só a marca pública muda; a escolha continua
+//! "online".
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use crate::Json;
-use crate::rtdb::{Db, DbError, Status};
+use crate::rtdb::{Db, DbError, Event, ListenId, Status};
 
 struct Inner {
     db: Db,
@@ -113,6 +118,148 @@ pub fn set_status(db: &Db, uid: &str, status: PersonStatus) -> Result<(), DbErro
         changes.insert(format!("presence/{uid}/status"), status.stored());
     }
     db.update("community", Json::Object(changes))
+}
+
+/// Minutos sem mexer até a conta aparecer como ausente (`IDLE_MINUTES` do site).
+pub const IDLE_MINUTES: u64 = 10;
+/// Marca de ausente com a pessoa mexendo aqui: é desfeita depois deste tempo.
+const UNDO_AFTER: Duration = Duration::from_millis(1500);
+
+/// O que o ausente automático sabe: `away`, aqui a pessoa está parada; `marked`, o que está gravado
+/// no banco (`useAutoIdle` do site).
+#[derive(Default)]
+struct IdleState {
+    away: bool,
+    marked: bool,
+    undo_at: Option<Instant>,
+}
+
+impl IdleState {
+    /// A pessoa está parada (`away`) ou não, agora. Devolve o que gravar: `Some(true)` põe a marca de
+    /// ausente, `Some(false)` tira.
+    fn tick(&mut self, now: Instant, away: bool) -> Option<bool> {
+        if self.away != away {
+            self.away = away;
+            if self.marked != away {
+                // Como se a resposta já tivesse chegado: a próxima olhada não grava de novo.
+                self.marked = away;
+                self.undo_at = None;
+                return Some(away);
+            }
+        }
+        if self.undo_at.is_some_and(|at| now >= at) {
+            self.undo_at = None;
+            if self.marked && !self.away {
+                self.marked = false;
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// A marca mudou no banco. De ausente com a pessoa mexendo aqui: ficou de uma sessão que fechou
+    /// parada, ou veio de outro aparelho da conta. É desfeita depois de um instante: se foi a própria
+    /// pessoa que acabou de escolher "ausente", até lá o app já largou o ausente automático e a marca
+    /// dela fica.
+    fn on_mark(&mut self, now: Instant, idle: bool) {
+        self.marked = idle;
+        self.undo_at = (idle && !self.away).then(|| now + UNDO_AFTER);
+    }
+}
+
+struct IdleShared {
+    enabled: AtomicBool,
+    busy: AtomicBool,
+    stopped: AtomicBool,
+    state: Mutex<IdleState>,
+}
+
+/// Ausente automático: enquanto existir, põe e tira a marca pública de ausente conforme a pessoa
+/// para e volta a mexer. Só deve existir com a conta aprovada e a escolha em "online": quem escolheu
+/// ausente, não perturbe ou invisível não é tocado. Ao sumir não grava nada (se a pessoa escolheu
+/// outro status, quem grava a marca é essa escolha: `set_status`).
+///
+/// A mesma conta pode estar aberta em mais de um lugar: quem está mexendo desfaz a marca posta por
+/// outro lugar que ficou parado.
+pub struct AutoIdle {
+    shared: Arc<IdleShared>,
+    db: Db,
+    listen: ListenId,
+}
+
+impl AutoIdle {
+    /// `after`: tempo parado até marcar. `idle_for`: há quanto tempo ninguém mexe (no computador
+    /// inteiro, para não marcar ausente quem está jogando com o Nimbo atrás do jogo). Não bloqueia:
+    /// uma thread própria olha de tempos em tempos, também com a janela escondida.
+    pub fn start(
+        db: &Db,
+        uid: &str,
+        after: Duration,
+        idle_for: impl Fn() -> Duration + Send + 'static,
+    ) -> AutoIdle {
+        let shared = Arc::new(IdleShared {
+            enabled: AtomicBool::new(true),
+            busy: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            state: Mutex::new(IdleState::default()),
+        });
+        let mark = format!("community/presence/{uid}/status");
+        let watching = Arc::clone(&shared);
+        let listen = db.listen(&mark, move |event| {
+            let idle = matches!(event, Event::Value(value) if value.as_str() == Some("idle"));
+            watching
+                .state
+                .lock()
+                .expect("ausente automático")
+                .on_mark(Instant::now(), idle);
+        });
+        let (ticking, writer) = (Arc::clone(&shared), db.clone());
+        let every = (after / 2).clamp(Duration::from_millis(100), Duration::from_secs(1));
+        std::thread::spawn(move || {
+            // O tempo parado conta, no máximo, desde que o app abriu ou parou de transmitir.
+            let mut last = Instant::now();
+            loop {
+                std::thread::sleep(every);
+                if ticking.stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                // Transmitindo, ninguém fica ausente.
+                if ticking.busy.load(Ordering::Relaxed) {
+                    last = Instant::now();
+                }
+                let away = ticking.enabled.load(Ordering::Relaxed)
+                    && idle_for().min(last.elapsed()) >= after;
+                let write = ticking
+                    .state
+                    .lock()
+                    .expect("ausente automático")
+                    .tick(Instant::now(), away);
+                if let Some(idle) = write {
+                    let value = if idle { json!("idle") } else { Json::Null };
+                    writer.set_then(&mark, value, |_| {});
+                }
+            }
+        });
+        AutoIdle {
+            shared,
+            db: db.clone(),
+            listen,
+        }
+    }
+
+    /// `enabled`: a pessoa deixou o ausente automático ligado (a escolha fica no aparelho). `busy`:
+    /// está transmitindo.
+    pub fn set(&self, enabled: bool, busy: bool) {
+        self.shared.enabled.store(enabled, Ordering::Relaxed);
+        self.shared.busy.store(busy, Ordering::Relaxed);
+    }
+}
+
+impl Drop for AutoIdle {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Relaxed);
+        self.db.unlisten(self.listen);
+    }
 }
 
 impl Presence {
@@ -220,6 +367,43 @@ fn session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_idle_marks_once_and_undoes_a_mark_left_by_another_place() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut state = IdleState::default();
+        // Mexendo: nada a gravar. Parou: marca uma vez só, mesmo antes de o banco responder.
+        assert_eq!(state.tick(at(0), false), None);
+        assert_eq!(state.tick(at(10), true), Some(true));
+        assert_eq!(state.tick(at(20), true), None);
+        state.on_mark(at(30), true);
+        assert_eq!(state.tick(at(40), true), None);
+        // Voltou a mexer: tira, uma vez só.
+        assert_eq!(state.tick(at(50), false), Some(false));
+        assert_eq!(state.tick(at(60), false), None);
+        state.on_mark(at(70), false);
+        assert_eq!(state.tick(at(5000), false), None);
+
+        // Marca que apareceu com a pessoa mexendo aqui (outro aparelho parado, ou uma sessão que
+        // fechou ausente): desfeita depois de um instante, não na hora.
+        state.on_mark(at(6000), true);
+        assert_eq!(state.tick(at(6100), false), None);
+        assert_eq!(state.tick(at(7600), false), Some(false));
+        assert_eq!(state.tick(at(7700), false), None);
+
+        // Se a marca sai sozinha antes do prazo, não há o que desfazer.
+        state.on_mark(at(8000), true);
+        state.on_mark(at(8100), false);
+        assert_eq!(state.tick(at(10000), false), None);
+
+        // Parado aqui também: a marca do outro lugar fica (é verdade para os dois).
+        state.on_mark(at(11000), true);
+        assert_eq!(state.tick(at(11100), true), None);
+        assert_eq!(state.tick(at(13000), true), None);
+        // E quem volta a mexer aqui tira.
+        assert_eq!(state.tick(at(13100), false), Some(false));
+    }
 
     #[test]
     fn status_reads_only_what_the_rules_accept() {

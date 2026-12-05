@@ -871,7 +871,7 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
     use nimbo_core::admin;
     use nimbo_core::community::{Community, Level};
     use nimbo_core::group::{self, GroupWatch, ManagerPerms};
-    use nimbo_core::presence::{self, PersonStatus, Presence};
+    use nimbo_core::presence::{self, AutoIdle, PersonStatus, Presence};
 
     let member_name = format!("grp-x{stamp}");
     let (owner, db_o) = account(project, &format!("grp-o{stamp}"))?;
@@ -1186,6 +1186,84 @@ fn group_checks(project: &Project, stamp: u128) -> Result<(), AnyError> {
         drop(presence);
         step(
             "status: só a própria conta escolhe e lê; ausente e não perturbe viram marca pública; invisível tira a sessão e não regrava a última vez",
+        );
+
+        // Ausente automático: quem está online e para de mexer ganha a marca de ausente, e perde ao
+        // voltar. A escolha da pessoa continua "online".
+        let presence = Presence::start(&db_x, &member.uid);
+        let still = std::sync::Arc::new(AtomicBool::new(false));
+        let source = std::sync::Arc::clone(&still);
+        let auto = AutoIdle::start(&db_x, &member.uid, Duration::from_millis(300), move || {
+            if source.load(Ordering::Relaxed) {
+                Duration::from_secs(3600)
+            } else {
+                Duration::ZERO
+            }
+        });
+        let pause = || std::thread::sleep(Duration::from_millis(900));
+        let unmarked = || admin_get(&mark).is_ok_and(|value| value.is_null());
+        pause();
+        if !unmarked() {
+            return Err("quem está mexendo foi marcado como ausente".into());
+        }
+        still.store(true, Ordering::Relaxed);
+        wait_until(
+            "quem para de mexer aparece como ausente para o grupo",
+            || shown_to_keeper(&|p| p.online && p.status == Some(PersonStatus::Idle)),
+        )?;
+        if !admin_get(&prefs)?.is_null() {
+            return Err("o ausente automático mexeu na escolha da pessoa".into());
+        }
+        still.store(false, Ordering::Relaxed);
+        wait_until("quem volta a mexer deixa de aparecer ausente", || {
+            shown_to_keeper(&|p| p.online && p.status.is_none())
+        })?;
+        // Transmitindo, ou com o ausente automático desligado, ninguém é marcado.
+        auto.set(true, true);
+        still.store(true, Ordering::Relaxed);
+        pause();
+        auto.set(false, false);
+        pause();
+        if !unmarked() {
+            return Err(
+                "marcou ausente quem transmitia, ou com o ausente automático desligado".into(),
+            );
+        }
+        // Ligar de novo marca; desligar com a marca posta tira.
+        auto.set(true, false);
+        wait_until("ligado de novo, quem está parado é marcado", || {
+            admin_get(&mark).is_ok_and(|value| value == "idle")
+        })?;
+        auto.set(false, false);
+        wait_until("desligar tira a marca que ele pôs", unmarked)?;
+        // Marca de ausente que ficou de outro lugar (outro aparelho parado, sessão que fechou ausente),
+        // com a pessoa mexendo aqui: desfeita depois de um instante.
+        still.store(false, Ordering::Relaxed);
+        auto.set(true, false);
+        pause();
+        admin("PUT", &mark, &json!("idle"))?;
+        wait_until("a marca que ficou de outro lugar é desfeita", unmarked)?;
+        // "Não perturbe" não é do ausente automático: fica como está.
+        admin("PUT", &mark, &json!("dnd"))?;
+        std::thread::sleep(Duration::from_millis(2200));
+        if admin_get(&mark)? != "dnd" {
+            return Err("o ausente automático mexeu numa marca de não perturbe".into());
+        }
+        admin("DELETE", &mark, &Json::Null)?;
+        // Depois de largado, não grava mais nada.
+        drop(auto);
+        still.store(true, Ordering::Relaxed);
+        pause();
+        if !unmarked() {
+            return Err("o ausente automático gravou depois de largado".into());
+        }
+        if db_g.set(&mark, json!("idle")) != Err(DbError::Denied) {
+            return Err("outra conta gravou a marca de ausente de alguém".into());
+        }
+        presence.stop();
+        drop(presence);
+        step(
+            "ausente automático: quem para de mexer vira ausente e volta ao mexer, sem mudar a escolha; não marca transmitindo nem desligado; desfaz a marca que ficou de outro lugar",
         );
 
         // Quem enxerga quem: cada conta só conhece as pessoas dos grupos dela.
