@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use egui::{Align2, CursorIcon, Sense, Ui, pos2, vec2};
 use lucide_icons::Icon;
-use nimbo_media::engine::{AudioSource, Source};
+use nimbo_media::engine::{AudioSource, Quality, Source};
 use sources::{PickerSource, SourceKind, list_monitors, picker_sources, window_info};
 
 use crate::live::Capture;
@@ -95,6 +95,9 @@ impl Picker {
                     game: source.game,
                     capture: Capture {
                         source: source_for(source),
+                        // Quem abre o seletor troca pela qualidade e pelo som escolhidos em
+                        // "Transmissão".
+                        quality: Quality::default(),
                         audio: Some(default_audio(source)),
                         game: if source.game {
                             source.title.trim().chars().take(48).collect()

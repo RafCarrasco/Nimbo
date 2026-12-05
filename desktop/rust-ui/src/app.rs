@@ -23,6 +23,7 @@ use nimbo_core::community::{Community, CustomStatus, DEFAULT_CATEGORY, Level, Sn
 use nimbo_core::config::Project;
 use nimbo_core::group;
 use nimbo_core::presence::{AutoIdle, IDLE_MINUTES, PersonStatus, Presence};
+use nimbo_core::profile::{self, NICKNAME_MAX};
 use nimbo_core::room::{self, Room, RoomSnapshot, Signal};
 use nimbo_core::rtdb::{Db, Event, Status};
 use nimbo_media::engine::{AudioSource, Source};
@@ -52,6 +53,7 @@ use crate::stage::{Stage, notice_bar};
 use crate::theme;
 use crate::user_settings::{self, UserSettings};
 use crate::video::Videos;
+use crate::welcome;
 use crate::widgets::{Dot, Kind, button, icon, text_field};
 
 /// Como este app se apresenta aos outros no canal e no diagnóstico (o site mostra "0.5.5 (Rust)").
@@ -485,8 +487,24 @@ pub struct Nimbo {
     custom_cleared: f64,
     /// Escolhas guardadas neste aparelho.
     prefs: Prefs,
+    /// Tela "Seu nome no Nimbo" (conta sem perfil): o que está digitado, se o campo já ganhou o
+    /// cursor e quando o nome foi mandado gravar.
+    first_name: String,
+    first_name_focused: bool,
+    naming: Option<Instant>,
+    /// As boas-vindas, que aparecem uma vez, depois de a pessoa escolher o primeiro nome.
+    greeting: Greeting,
     /// Última vez que alguém mexeu na janela (o relógio do ausente automático nos testes).
     last_input: Arc<Mutex<Instant>>,
+}
+
+/// Em que ponto estão as boas-vindas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Greeting {
+    No,
+    /// A pessoa acabou de escolher o nome: aparecem assim que o perfil chegar do banco.
+    AfterName,
+    Open,
 }
 
 /// Sobre o que é o menu do botão direito.
@@ -525,6 +543,11 @@ impl Nimbo {
         };
         let videos = Videos::new(cc.wgpu_render_state.as_ref(), args.cpu_video);
         let prefs = prefs::load(project.emulator);
+        // O tamanho da interface é o das configurações: o atalho de zoom do teclado fica desligado
+        // para não haver dois lugares mandando nele.
+        cc.egui_ctx
+            .options_mut(|options| options.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(prefs.zoom as f32 / 100.0);
         let mut app = Self {
             args,
             project,
@@ -575,6 +598,10 @@ impl Nimbo {
             custom_dialog: None,
             user_settings: None,
             custom_cleared: 0.0,
+            first_name: String::new(),
+            first_name_focused: false,
+            naming: None,
+            greeting: Greeting::No,
             prefs,
             last_input: Arc::new(Mutex::new(Instant::now())),
         };
@@ -1040,6 +1067,10 @@ impl Nimbo {
                 }
                 Action::SignOut => {
                     self.account = None;
+                    self.first_name.clear();
+                    self.first_name_focused = false;
+                    self.naming = None;
+                    self.greeting = Greeting::No;
                     session_store::clear(self.project.emulator);
                 }
                 Action::Join(channel) => self.join(ctx, channel, None),
@@ -1290,6 +1321,11 @@ impl Nimbo {
             people_open,
             place_drag,
             custom_cleared,
+            prefs,
+            first_name,
+            first_name_focused,
+            naming,
+            greeting,
             ..
         } = self;
         let Some(account) = account.as_mut() else {
@@ -1392,6 +1428,7 @@ impl Nimbo {
                 });
                 let capture = Capture {
                     source: Source::Window(window),
+                    quality: prefs.quality(),
                     audio,
                     game: String::new(),
                 };
@@ -1461,6 +1498,62 @@ impl Nimbo {
             });
             return ready;
         }
+        // Primeira vez da conta: ela escolhe o nome antes de tudo (`NicknameScreen` no site), e as
+        // boas-vindas aparecem em seguida, uma vez só.
+        if data.chosen_name(&data.uid).is_none() {
+            let sending = naming.is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+            let problem = profile::nickname_error(first_name);
+            let mut send = false;
+            gate(ui, logo, 366.0, |ui| {
+                ui.label(egui::RichText::new("Seu nome no Nimbo").font(theme::bold(24.0)));
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Escolha um nickname para aparecer nos canais e nas transmissões.",
+                    )
+                    .color(theme::MUTED),
+                );
+                ui.add_space(18.0);
+                let width = ui.available_width();
+                let field = text_field(
+                    ui,
+                    first_name,
+                    width,
+                    NICKNAME_MAX,
+                    "Como seus amigos vão te chamar?",
+                );
+                if !*first_name_focused {
+                    *first_name_focused = true;
+                    field.request_focus();
+                }
+                let enter = (field.has_focus() || field.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(6.0);
+                // O aviso só aparece depois que a pessoa começou a escrever.
+                let shown = problem.filter(|_| !first_name.trim().is_empty());
+                ui.label(
+                    egui::RichText::new(shown.unwrap_or(""))
+                        .font(theme::regular(12.5))
+                        .color(theme::DANGER),
+                );
+                ui.add_space(6.0);
+                let ready = problem.is_none() && !sending;
+                send = (button(ui, "Continuar", None, Kind::Primary, ready).clicked() || enter)
+                    && ready;
+            });
+            if send {
+                *naming = Some(Instant::now());
+                *greeting = Greeting::AfterName;
+                actions.push(Action::Run(Op::FirstName(first_name.trim().to_owned())));
+            }
+            if sending {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+            return ready;
+        }
+        if *greeting == Greeting::AfterName {
+            *greeting = Greeting::Open;
+        }
         // Tela cheia: só a live, sem a barra.
         let full = fullscreen
             .clone()
@@ -1489,6 +1582,7 @@ impl Nimbo {
                 people_open: people_shown,
                 hover: None,
                 drag: place_drag,
+                compact: prefs.compact,
             };
             sidebar.show(ui, actions);
             // A prévia ao lado da barra espera o mouse parar um instante em quem está ao vivo.
@@ -1503,6 +1597,7 @@ impl Nimbo {
                     data: &data,
                     images,
                     now_ms,
+                    compact: prefs.compact,
                 }
                 .show(ui, actions);
             }
@@ -2072,9 +2167,30 @@ impl Nimbo {
         }
         if self.user_settings.is_some() {
             let custom = self.own_custom(&data);
+            let live = self
+                .account
+                .as_ref()
+                .and_then(|account| account.lives.as_ref())
+                .is_some_and(|lives| lives.broadcasting.is_some());
+            let before = self.prefs.clone();
             let event = self.user_settings.as_mut().and_then(|window| {
-                window.show(ctx, &data, &mut self.images, custom.as_ref(), APP_LABEL)
+                window.show(
+                    ctx,
+                    &data,
+                    &mut self.images,
+                    custom.as_ref(),
+                    APP_LABEL,
+                    &mut self.prefs,
+                    live,
+                )
             });
+            // As escolhas do aparelho valem na hora e ficam guardadas.
+            if self.prefs != before {
+                prefs::save(self.project.emulator, &self.prefs);
+                if self.prefs.zoom != before.zoom {
+                    ctx.set_zoom_factor(self.prefs.zoom as f32 / 100.0);
+                }
+            }
             match event {
                 Some(user_settings::Event::Close) => self.user_settings = None,
                 Some(user_settings::Event::AskClose) if self.dialog.is_none() => {
@@ -2093,6 +2209,17 @@ impl Nimbo {
                     actions.push(Action::SignOut);
                 }
                 _ => {}
+            }
+        }
+        if self.greeting == Greeting::Open {
+            let name = data.chosen_name(&data.uid).unwrap_or_default().to_owned();
+            match welcome::show(ctx, &name) {
+                Some(welcome::Event::Close) => self.greeting = Greeting::No,
+                Some(welcome::Event::Profile) => {
+                    self.greeting = Greeting::No;
+                    actions.push(Action::EditProfile);
+                }
+                None => {}
             }
         }
         if let Some(event) = self
@@ -2663,10 +2790,13 @@ impl eframe::App for Nimbo {
         self.act(&ctx, actions);
         if let Some(choice) = self.picker.as_mut().and_then(|picker| picker.show(&ctx)) {
             self.picker = None;
-            if let Choice::Start(capture) = choice
+            if let Choice::Start(mut capture) = choice
                 && let Some(account) = self.account.as_mut()
                 && let (Some(room), Some(lives)) = (&account.room, account.lives.as_mut())
             {
+                // A qualidade e o som são os escolhidos em Configurações > Transmissão.
+                capture.quality = self.prefs.quality();
+                capture.audio = self.prefs.sound(capture.audio);
                 Self::start_broadcast(lives, room, &account.session.uid, capture, &ctx);
             }
         }

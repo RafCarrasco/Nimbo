@@ -16,6 +16,8 @@ use nimbo_core::rtdb::{Db, DbError};
 pub enum Op {
     /// O status da própria conta (online, ausente, não perturbe, invisível).
     SetStatus(PersonStatus),
+    /// O primeiro nome da conta (a tela "Seu nome no Nimbo").
+    FirstName(String),
     /// Nome, cor do cartão e "sobre mim" da própria conta.
     SaveProfile {
         name: String,
@@ -308,6 +310,10 @@ impl Op {
         let result = match self {
             // Sem aviso quando dá certo: a bolinha da própria conta já mostra a troca.
             Op::SetStatus(status) => presence::set_status(db, me, status).map(|()| String::new()),
+            // Sem aviso quando dá certo: a tela do nome some e as boas-vindas aparecem.
+            Op::FirstName(name) => {
+                profile::save_profile(db, me, &name, None).map(|()| String::new())
+            }
             Op::SaveProfile {
                 name,
                 accent,

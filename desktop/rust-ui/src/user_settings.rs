@@ -4,23 +4,36 @@
 
 use std::time::Instant;
 
-use egui::{Color32, CursorIcon, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, Rect, Sense, Ui, pos2, vec2};
 use lucide_icons::Icon;
 use nimbo_core::community::{CustomStatus, Snapshot};
+use nimbo_core::presence::IDLE_MINUTES;
 use nimbo_core::profile::{self, ABOUT_MAX, ACCENTS, NICKNAME_MAX};
 
 use crate::card;
 use crate::images::Images;
 use crate::ops::Op;
+use crate::prefs::{Prefs, StreamAudio, ZOOMS};
 use crate::theme;
-use crate::widgets::{Kind, button_at, button_width, icon, photo, text_field};
+use crate::widgets::{Kind, button_at, button_width, icon, photo, switch, text_field};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Profile,
+    Appearance,
+    Notices,
+    Stream,
 }
 
-const TABS: [(Tab, &str, Icon); 1] = [(Tab::Profile, "Meu perfil", Icon::User)];
+const TABS: [(Tab, &str, Icon); 4] = [
+    (Tab::Profile, "Meu perfil", Icon::User),
+    (Tab::Appearance, "Aparência", Icon::Palette),
+    (Tab::Notices, "Avisos e status", Icon::Bell),
+    (Tab::Stream, "Transmissão", Icon::MonitorPlay),
+];
+
+/// Largura do que se lê e se escolhe em cada aba.
+const COLUMN: f32 = 520.0;
 
 /// O que a pessoa edita do perfil: nome, cor do topo do cartão e "sobre mim".
 #[derive(Clone, PartialEq)]
@@ -71,6 +84,221 @@ fn note(ui: &mut Ui, text: &str) {
     );
 }
 
+/// Uma escolha entre poucas, em botões lado a lado que ocupam a largura toda (`.segmented.wide` do
+/// site). Devolve a que foi clicada, se mudou.
+fn segmented(ui: &mut Ui, id: &str, width: f32, options: &[&str], on: usize) -> Option<usize> {
+    const GAP: f32 = 2.0;
+    let (area, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(area, 9.0, theme::PANEL);
+    painter.rect_stroke(area, 9.0, (1.0, theme::BORDER), egui::StrokeKind::Inside);
+    let inner = area.shrink(3.0);
+    let count = options.len() as f32;
+    let each = (inner.width() - GAP * (count - 1.0)) / count;
+    let mut clicked = None;
+    for (index, label) in options.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            pos2(inner.left() + index as f32 * (each + GAP), inner.top()),
+            vec2(each, inner.height()),
+        );
+        let response = ui
+            .interact(rect, ui.scope_id().with((id, index)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let chosen = index == on;
+        if chosen {
+            painter.rect_filled(rect, 6.0, theme::SURFACE_3);
+        } else if response.hovered() {
+            painter.rect_filled(rect, 6.0, theme::SURFACE);
+        }
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            theme::semibold(13.0),
+            if chosen || response.hovered() {
+                theme::TEXT
+            } else {
+                theme::MUTED
+            },
+        );
+        if response.clicked() && !chosen {
+            clicked = Some(index);
+        }
+    }
+    clicked
+}
+
+/// Cartão com título, explicação e a chave liga/desliga (`Switch` do site). Devolve se foi clicado.
+fn switch_row(ui: &mut Ui, width: f32, title: &str, hint: &str, on: bool) -> bool {
+    const PAD: f32 = 14.0;
+    const SWITCH: egui::Vec2 = vec2(40.0, 24.0);
+    let painter = ui.painter().clone();
+    let room = width - PAD * 2.0 - 14.0 - SWITCH.x;
+    let title = painter.layout_no_wrap(title.to_owned(), theme::semibold(13.5), theme::TEXT);
+    let hint = painter.layout(hint.to_owned(), theme::regular(12.5), theme::MUTED, room);
+    let height = PAD * 2.0 + title.size().y + 3.0 + hint.size().y;
+    let (row, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    painter.rect_filled(row, 10.0, theme::SURFACE);
+    let top = row.top() + PAD;
+    let below = top + title.size().y + 3.0;
+    painter.galley(pos2(row.left() + PAD, top), title, theme::TEXT);
+    painter.galley(pos2(row.left() + PAD, below), hint, theme::MUTED);
+    switch(
+        &painter,
+        Rect::from_min_size(
+            pos2(
+                row.right() - PAD - SWITCH.x,
+                row.center().y - SWITCH.y / 2.0,
+            ),
+            SWITCH,
+        ),
+        on,
+        true,
+    );
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// Aviso amarelo, no alto de uma aba.
+fn warning(ui: &mut Ui, width: f32, text: &str) {
+    let painter = ui.painter().clone();
+    let label = painter.layout(
+        text.to_owned(),
+        theme::regular(12.5),
+        theme::WARNING,
+        width - 24.0,
+    );
+    let (rect, _) = ui.allocate_exact_size(vec2(width, label.size().y + 16.0), Sense::hover());
+    painter.rect_filled(rect, 8.0, theme::WARNING.gamma_multiply(0.12));
+    painter.galley(
+        pos2(rect.left() + 12.0, rect.top() + 8.0),
+        label,
+        theme::WARNING,
+    );
+}
+
+/// Aparência: o tamanho de tudo e o modo compacto. Vale na hora.
+fn appearance(ui: &mut Ui, prefs: &mut Prefs) {
+    let width = ui.available_width().min(COLUMN);
+    ui.set_max_width(width);
+    field_label(ui, "TAMANHO DA INTERFACE");
+    let labels: Vec<String> = ZOOMS.iter().map(|zoom| format!("{zoom}%")).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let on = ZOOMS.iter().position(|zoom| *zoom == prefs.zoom);
+    if let Some(index) = segmented(ui, "tamanho", width, &labels, on.unwrap_or(usize::MAX)) {
+        prefs.zoom = ZOOMS[index];
+    }
+    ui.add_space(8.0);
+    note(
+        ui,
+        "Aumenta ou diminui tudo: textos, botões e listas. O vídeo das lives não muda de qualidade.",
+    );
+    ui.add_space(18.0);
+    if switch_row(
+        ui,
+        width,
+        "Modo compacto",
+        "Linhas mais baixas na lista de canais e de pessoas, para caber mais na tela.",
+        prefs.compact,
+    ) {
+        prefs.compact = !prefs.compact;
+    }
+    ui.add_space(12.0);
+    note(ui, "A aparência fica guardada neste aparelho.");
+    ui.add_space(8.0);
+}
+
+/// Avisos e status: por enquanto, o ausente automático (o app nativo não toca sons).
+fn notices(ui: &mut Ui, prefs: &mut Prefs) {
+    let width = ui.available_width().min(COLUMN);
+    ui.set_max_width(width);
+    if switch_row(
+        ui,
+        width,
+        "Ausente automático",
+        &format!(
+            "Depois de {IDLE_MINUTES} min sem mexer no computador você aparece como ausente, e volta \
+             ao mexer. Transmitindo, não."
+        ),
+        prefs.auto_idle,
+    ) {
+        prefs.auto_idle = !prefs.auto_idle;
+    }
+    ui.add_space(12.0);
+    note(ui, "Esta escolha fica guardada neste aparelho.");
+    ui.add_space(8.0);
+}
+
+/// Transmissão: resolução, quadros por segundo e som da live. `live`: há uma transmissão no ar.
+fn stream(ui: &mut Ui, prefs: &mut Prefs, live: bool) {
+    let width = ui.available_width().min(COLUMN);
+    ui.set_max_width(width);
+    if live {
+        warning(ui, width, "As mudanças valem para a próxima transmissão.");
+        ui.add_space(14.0);
+    }
+    let half = (width - 12.0) / 2.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.vertical(|ui| {
+            field_label(ui, "RESOLUÇÃO");
+            let on = usize::from(prefs.height >= 1080);
+            if let Some(index) = segmented(ui, "resolucao", half, &["720p", "1080p"], on) {
+                prefs.height = [720, 1080][index];
+            }
+        });
+        ui.vertical(|ui| {
+            field_label(ui, "QUADROS POR SEGUNDO");
+            let on = usize::from(prefs.fps >= 60);
+            if let Some(index) = segmented(ui, "quadros", half, &["30 FPS", "60 FPS"], on) {
+                prefs.fps = [30, 60][index];
+            }
+        });
+    });
+    ui.add_space(18.0);
+    field_label(ui, "ÁUDIO");
+    const AUDIO: [StreamAudio; 3] = [
+        StreamAudio::Program,
+        StreamAudio::Computer,
+        StreamAudio::Silent,
+    ];
+    let on = AUDIO.iter().position(|audio| *audio == prefs.audio);
+    if let Some(index) = segmented(
+        ui,
+        "audio",
+        width,
+        &["Jogo ou janela", "Computador", "Sem áudio"],
+        on.unwrap_or(0),
+    ) {
+        prefs.audio = AUDIO[index];
+    }
+    ui.add_space(8.0);
+    note(
+        ui,
+        match prefs.audio {
+            StreamAudio::Program => {
+                "Só o som do jogo ou programa escolhido vai para a live; as vozes do Discord ficam de \
+                 fora. Ao transmitir a tela inteira, vai o som do computador, também sem as vozes dos \
+                 apps de chamada. Se o jogo ficar sem som, use \"Computador\"."
+            }
+            StreamAudio::Computer => {
+                "Todo o som do computador vai para a live, menos as vozes dos apps de chamada \
+                 (Discord, TeamSpeak, Teams, Zoom...): quem está na chamada com você não se ouve. O \
+                 som das lives que você assiste no Nimbo também fica de fora."
+            }
+            StreamAudio::Silent => "Somente vídeo.",
+        },
+    );
+    ui.add_space(18.0);
+    note(
+        ui,
+        "Cada pessoa assistindo usa parte do seu upload. Com muitos espectadores, 720p ou 30 FPS \
+         deixam a live mais estável.",
+    );
+    ui.add_space(12.0);
+    note(ui, "Estas escolhas ficam guardadas neste aparelho.");
+    ui.add_space(8.0);
+}
+
 impl UserSettings {
     pub fn open(data: &Snapshot, tab: Tab) -> Self {
         let draft = Self::read(data);
@@ -109,6 +337,9 @@ impl UserSettings {
     }
 
     /// `custom`: o status personalizado em vigor. `version`: o que aparece no pé da navegação.
+    /// `prefs`: as escolhas deste aparelho, que mudam aqui mesmo (quem chama guarda e aplica).
+    /// `live`: há uma transmissão no ar.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -116,6 +347,8 @@ impl UserSettings {
         images: &mut Images,
         custom: Option<&CustomStatus>,
         version: &str,
+        prefs: &mut Prefs,
+        live: bool,
     ) -> Option<Event> {
         // Sem alteração pendente, a janela acompanha o banco (acabou de salvar, ou mudou em outro
         // aparelho).
@@ -153,7 +386,7 @@ impl UserSettings {
                 );
                 self.nav(ui, nav, version, &mut event);
                 let body = Rect::from_min_max(pos2(nav.right(), rect.top()), rect.max);
-                self.body(ui, body, data, images, custom, &mut event);
+                self.body(ui, body, data, images, custom, prefs, live, &mut event);
             });
         if event.is_none() && modal.should_close() {
             event = Some(self.close());
@@ -234,6 +467,7 @@ impl UserSettings {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn body(
         &mut self,
         ui: &mut Ui,
@@ -241,6 +475,8 @@ impl UserSettings {
         data: &Snapshot,
         images: &mut Images,
         custom: Option<&CustomStatus>,
+        prefs: &mut Prefs,
+        live: bool,
         event: &mut Option<Event>,
     ) {
         let painter = ui.painter().clone();
@@ -296,6 +532,9 @@ impl UserSettings {
             .auto_shrink([false, false])
             .show(&mut inner, |ui| match self.tab {
                 Tab::Profile => self.profile(ui, data, images, custom, event),
+                Tab::Appearance => appearance(ui, prefs),
+                Tab::Notices => notices(ui, prefs),
+                Tab::Stream => stream(ui, prefs, live),
             });
         if unsaved {
             let bar = Rect::from_min_max(
@@ -314,7 +553,7 @@ impl UserSettings {
         custom: Option<&CustomStatus>,
         event: &mut Option<Event>,
     ) {
-        let width = ui.available_width().min(520.0);
+        let width = ui.available_width().min(COLUMN);
         // Como o topo do cartão vai ficar: a faixa na cor escolhida e a foto por cima.
         let (preview, _) = ui.allocate_exact_size(vec2(width, 84.0), Sense::hover());
         let painter = ui.painter().clone();

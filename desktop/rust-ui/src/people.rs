@@ -24,6 +24,8 @@ pub struct People<'a> {
     pub images: &'a mut Images,
     /// Hora do servidor, para o "visto há X".
     pub now_ms: i64,
+    /// Modo compacto: linhas mais baixas.
+    pub compact: bool,
 }
 
 /// O status personalizado, quando é ele que aparece embaixo do nome: só de quem está online, fora de
@@ -220,8 +222,14 @@ impl People<'_> {
     }
 
     fn row(&mut self, ui: &mut Ui, actions: &mut Vec<Action>, person: &Person) {
+        // No modo compacto, linha mais baixa e letras um pouco menores (`.compact .person` no site).
+        let (height, name_size, status_size) = if self.compact {
+            (36.0, 13.0, 11.0)
+        } else {
+            (44.0, 13.5, 12.0)
+        };
         let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         let painter = ui.painter().clone();
         let ring = if response.hovered() {
             painter.rect_filled(rect, 8.0, theme::SURFACE);
@@ -262,7 +270,7 @@ impl People<'_> {
         } else {
             person.name.clone()
         };
-        let name = theme::line(&painter, &shown, theme::semibold(13.5), color, room);
+        let name = theme::line(&painter, &shown, theme::semibold(name_size), color, room);
         match (
             shown_custom(person, self.now_ms),
             status_of(person, self.now_ms),
@@ -273,7 +281,7 @@ impl People<'_> {
                 let status = theme::line(
                     &painter,
                     &custom.text,
-                    theme::regular(12.0),
+                    theme::regular(status_size),
                     theme::MUTED,
                     room - shift,
                 );
@@ -292,7 +300,7 @@ impl People<'_> {
                 painter.galley(pos2(left + shift, below), status, theme::MUTED);
             }
             (None, Some((text, tone))) => {
-                let status = theme::line(&painter, &text, theme::regular(12.0), tone, room);
+                let status = theme::line(&painter, &text, theme::regular(status_size), tone, room);
                 let top = rect.center().y - (name.size().y + status.size().y) / 2.0;
                 let below = top + name.size().y;
                 painter.galley(pos2(left, top), name, color);

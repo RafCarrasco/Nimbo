@@ -240,6 +240,8 @@ pub struct Sidebar<'a> {
     pub hover: Option<Hover>,
     /// O que a equipe está arrastando na barra (fica guardado entre os quadros).
     pub drag: &'a mut Option<Drag>,
+    /// Modo compacto: linhas mais baixas (`.compact` no site).
+    pub compact: bool,
 }
 
 impl Sidebar<'_> {
@@ -376,7 +378,7 @@ impl Sidebar<'_> {
                 continue;
             }
             if !first {
-                ui.add_space(12.0);
+                ui.add_space(if self.compact { 8.0 } else { 12.0 });
             }
             first = false;
             let collapsed = self.collapsed.contains(category_id);
@@ -677,14 +679,15 @@ impl Sidebar<'_> {
             data.channel_roles.get(id),
         );
 
-        ui.add_space(2.0);
+        ui.add_space(if self.compact { 1.0 } else { 2.0 });
         let sortable = staff && allowed && !is_system_channel(id);
         let sense = if sortable {
             Sense::click_and_drag()
         } else {
             Sense::click()
         };
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), sense);
+        let height = if self.compact { 28.0 } else { 34.0 };
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
         if sortable && response.drag_started_by(PointerButton::Primary) {
             *self.drag = Some(Drag {
                 category: false,
@@ -807,14 +810,20 @@ impl Sidebar<'_> {
         if members.is_empty() {
             return rect;
         }
-        ui.add_space(2.0);
+        ui.add_space(if self.compact { 1.0 } else { 2.0 });
         let ctx = ui.ctx().clone();
+        // Linha de quem está no canal e a foto dela.
+        let (line, face) = if self.compact {
+            (24.0, 18.0)
+        } else {
+            (30.0, 22.0)
+        };
         for member in members {
             let profile = data.profiles.get(member);
             let live = here.streams.get(member).copied().unwrap_or_default();
             let on_air = live.screen || live.camera;
             let (row, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                ui.allocate_exact_size(vec2(ui.available_width(), line), Sense::click());
             let item = Rect::from_min_max(pos2(row.left() + 22.0, row.top()), row.max);
             let pointer = ui.rect_contains_pointer(item);
             let hovered = on_air && allowed && pointer;
@@ -830,10 +839,10 @@ impl Sidebar<'_> {
                 .avatars
                 .get(member)
                 .and_then(|source| self.images.get(&ctx, source));
-            let center = pos2(item.left() + 6.0 + 11.0, item.center().y);
+            let center = pos2(item.left() + 6.0 + face / 2.0, item.center().y);
             match profile {
-                Some(name) => photo(&painter, center, 22.0, name, texture.as_ref()),
-                None => avatar(&painter, center, 22.0, ""),
+                Some(name) => photo(&painter, center, face, name, texture.as_ref()),
+                None => avatar(&painter, center, face, ""),
             }
             let mut right = item.right() - 6.0;
             if on_air {
@@ -848,7 +857,7 @@ impl Sidebar<'_> {
                 .role_color(member)
                 .and_then(theme::hex)
                 .unwrap_or(if hovered { theme::TEXT } else { theme::MUTED });
-            let left = item.left() + 6.0 + 22.0 + 8.0;
+            let left = item.left() + 6.0 + face + 8.0;
             let label = theme::line(&painter, &shown, theme::regular(13.0), color, right - left);
             painter.galley(
                 pos2(left, item.center().y - label.size().y / 2.0),
@@ -1082,7 +1091,7 @@ impl Sidebar<'_> {
                 ))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        if icon_button(&mut buttons, Icon::Settings, 32.0, 16.0, "Editar perfil").clicked() {
+        if icon_button(&mut buttons, Icon::Settings, 32.0, 16.0, "Configurações").clicked() {
             actions.push(Action::EditProfile);
         }
         if icon_button(&mut buttons, Icon::LogOut, 32.0, 16.0, "Sair da conta").clicked() {

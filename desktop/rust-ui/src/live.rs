@@ -438,6 +438,8 @@ impl Drop for Watching {
 #[derive(Clone, Debug)]
 pub struct Capture {
     pub source: Source,
+    /// Resolução, quadros por segundo e teto da taxa de bits (as escolhas de "Transmissão").
+    pub quality: Quality,
     pub audio: Option<AudioSource>,
     /// Nome do jogo, quando a fonte é um jogo (vai no anúncio da live, até 48 caracteres). Título de
     /// janela qualquer não vai: pode expor o que a pessoa não quis mostrar.
@@ -557,7 +559,7 @@ impl Broadcasting {
             let stream_id = random_id();
             let started = engine
                 .set_audio(capture.audio)
-                .and_then(|()| engine.start(capture.source, Quality::default()))
+                .and_then(|()| engine.start(capture.source, capture.quality))
                 .map_err(|e| e.to_string())
                 .and_then(|()| {
                     room.publish_stream(

@@ -51,6 +51,7 @@ mod stage;
 mod theme;
 mod user_settings;
 mod video;
+mod welcome;
 mod widgets;
 
 fn main() -> eframe::Result {
