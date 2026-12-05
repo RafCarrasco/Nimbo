@@ -146,9 +146,12 @@ export const shortcutsStore = {
 /** O app desta pessoa sabe registrar atalhos globais? (app em Rust 0.6.0 em diante) */
 export const shortcutsAvailable = Boolean(desktop?.shortcuts);
 
-// Quem recebe os toques (o App, enquanto há conta dentro) e se os atalhos estão em pausa (gravando um
-// atalho nas configurações: sem a pausa, o atalho antigo dispararia a ação em vez de ser lido).
+// Quem recebe os toques (o App, enquanto há conta dentro) e se os atalhos estão em pausa. São duas as
+// razões para a pausa: a pessoa está gravando um atalho nas configurações (sem a pausa, o atalho antigo
+// dispararia a ação em vez de ser lido) e a tecla do atalho recém-gravado ainda está apertada (`release`).
 let handler: ((action: ShortcutAction) => void) | null = null;
+let recording = false;
+let release: (() => void) | null = null;
 let paused = false;
 let queue: Promise<void> = Promise.resolve();
 function apply() {
@@ -182,11 +185,49 @@ export function startShortcuts(run: (action: ShortcutAction) => void) {
   };
 }
 
+function syncPause() {
+  const now = recording || Boolean(release);
+  if (paused === now) return;
+  paused = now;
+  apply();
+}
+
 /** Pausa os atalhos enquanto a pessoa grava um novo. */
 export function pauseShortcuts(on: boolean) {
-  if (paused === on) return;
-  paused = on;
-  apply();
+  recording = on;
+  syncPause();
+}
+
+/**
+ * Acabou de gravar um atalho com a tecla `code` (do `KeyboardEvent.code`), que ainda está apertada: os
+ * atalhos só voltam a valer quando ela for solta. Sem isto, o atalho novo era registrado com a tecla no
+ * fundo e a repetição do teclado já o disparava: quem segurava a combinação um instante via a escolha do
+ * que transmitir abrir no meio da configuração. Até soltar, a tecla também não faz mais nada na página
+ * (o F5 não recarrega). Teto de 4 s e perda do foco: a tecla pode ser solta em outro programa.
+ */
+export function holdShortcutsUntilReleased(code: string) {
+  release?.();
+  const swallow = (e: KeyboardEvent) => {
+    if (e.code !== code) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.type === 'keyup') done();
+  };
+  const done = () => {
+    if (release !== done) return;
+    release = null;
+    clearTimeout(timer);
+    window.removeEventListener('keydown', swallow, true);
+    window.removeEventListener('keyup', swallow, true);
+    window.removeEventListener('blur', done);
+    syncPause();
+  };
+  const timer = setTimeout(done, 4000);
+  window.addEventListener('keydown', swallow, true);
+  window.addEventListener('keyup', swallow, true);
+  window.addEventListener('blur', done);
+  release = done;
+  syncPause();
 }
 
 /**
