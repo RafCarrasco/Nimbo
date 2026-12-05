@@ -50,7 +50,7 @@ use crate::prefs::{self, Prefs};
 use crate::script::Script;
 use crate::session_store;
 use crate::settings::{self, Settings};
-use crate::shortcuts::{Hotkeys, Press, Shortcut};
+use crate::shortcuts::{Hold, Hotkeys, Press, Shortcut};
 use crate::sidebar::{Action, Connection, Drag, Hover, Sidebar};
 use crate::stage::{Stage, notice_bar};
 use crate::theme;
@@ -532,6 +532,9 @@ pub struct Nimbo {
     /// A live no ar começou pelo atalho, com a pessoa em outro programa: se ela não começar, o
     /// Nimbo vem para a frente com o motivo.
     front_live: bool,
+    /// Um atalho acabou de ser gravado e a tecla dele ainda está apertada: os atalhos ficam em
+    /// pausa até ela ser solta.
+    hold: Option<Hold>,
     /// Avisos de live dos outros canais da categoria em que a conta está conectada.
     nearby: Nearby,
     /// Notificações do Windows do aviso de live, e o que os cliques nelas pedem.
@@ -671,6 +674,7 @@ impl Nimbo {
             presses,
             front_lookup: None,
             front_live: false,
+            hold: None,
             nearby: Nearby::default(),
             notifier: Notifier::new(&cc.egui_ctx),
             prefs,
@@ -1338,8 +1342,9 @@ impl Nimbo {
     }
 
     /// Atalhos globais: valem enquanto há conta dentro e ficam em pausa enquanto a pessoa grava um
-    /// (sem a pausa, o atalho antigo dispararia a ação em vez de ser lido). Devolve o que os atalhos
-    /// apertados pedem.
+    /// (sem a pausa, o atalho antigo dispararia a ação em vez de ser lido) e até a tecla do atalho
+    /// recém-gravado ser solta (sem isso, o novo dispararia pela repetição do teclado). Devolve o
+    /// que os atalhos apertados pedem.
     fn sync_hotkeys(&mut self, ctx: &egui::Context) -> Vec<Action> {
         let inside = self
             .account
@@ -1349,7 +1354,19 @@ impl Nimbo {
             .user_settings
             .as_ref()
             .is_some_and(UserSettings::recording);
-        if inside && !recording {
+        if let Some(hold) = self.hold {
+            let now = Instant::now();
+            let (down, focused) = ctx.input(|input| (input.key_down(hold.key()), input.focused));
+            if hold.over(down, focused, now) {
+                self.hold = None;
+                self.report_pause(false);
+            } else {
+                // O teto vale mesmo sem tecla nenhuma chegar.
+                ctx.request_repaint_after(hold.left(now).min(Duration::from_millis(250)));
+            }
+        }
+        let paused = recording || self.hold.is_some();
+        if inside && !paused {
             self.hotkeys.set(&self.prefs.shortcuts);
         } else {
             self.hotkeys.set(&BTreeMap::new());
@@ -1366,6 +1383,12 @@ impl Nimbo {
         }
         let mut actions = Vec::new();
         while let Some(press) = self.hotkeys.pressed() {
+            // Em pausa as teclas já foram soltas no Windows; um toque que ainda estava a caminho
+            // não vale.
+            if paused {
+                self.report_shortcut(press.action, "nada: os atalhos estão em pausa", false);
+                continue;
+            }
             self.shortcut(ctx, press, &mut actions);
         }
         self.sync_front(ctx, &mut actions);
@@ -1378,6 +1401,19 @@ impl Nimbo {
         if self.args.press.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    /// A pausa dos atalhos depois de gravar um, para os testes (`--press`) lerem.
+    fn report_pause(&self, on: bool) {
+        if self.args.press.is_some() {
+            let state = if on {
+                "em pausa até soltar a tecla gravada"
+            } else {
+                "valendo de novo"
+            };
+            let at = self.started.elapsed().as_millis() as u64;
+            println!("{}", json!({ "atalhos": state, "aos_ms": at }));
         }
     }
 
@@ -2542,6 +2578,7 @@ impl Nimbo {
                 .is_some_and(|lives| lives.broadcasting.is_some());
             let before = self.prefs.clone();
             let hotkeys = self.hotkeys.state();
+            let mut recorded = None;
             let event = self.user_settings.as_mut().and_then(|window| {
                 window.show(
                     ctx,
@@ -2554,9 +2591,15 @@ impl Nimbo {
                         live,
                         problems: &hotkeys.problems,
                         shared: &hotkeys.shared,
+                        recorded: &mut recorded,
                     },
                 )
             });
+            // Atalho gravado com a tecla ainda apertada: os atalhos esperam ela ser solta.
+            if let Some(key) = recorded {
+                self.hold = Some(Hold::new(key, Instant::now()));
+                self.report_pause(true);
+            }
             // As escolhas do aparelho valem na hora e ficam guardadas.
             if self.prefs != before {
                 // Ligar a notificação do Windows: é nessa hora que o app se apresenta ao Windows.
@@ -2966,6 +3009,10 @@ impl eframe::App for Nimbo {
             if !script.done() {
                 ctx.request_repaint_after(Duration::from_millis(30));
             }
+        }
+        // A tecla de um atalho recém-gravado, enquanto não é solta, não faz mais nada na janela.
+        if let Some(hold) = self.hold {
+            raw_input.events.retain(|event| !hold.swallows(event));
         }
         let touched = raw_input.events.iter().any(|event| {
             matches!(

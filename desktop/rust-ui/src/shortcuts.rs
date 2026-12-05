@@ -37,6 +37,9 @@ const UNUSABLE: &str = "Essa tecla não serve para atalho. Use letras, números,
 const REPEATED: &str = "Essa combinação já é de outra ação.";
 const NOT_HEARD: &str = "O Windows não deixou o Nimbo usar esse atalho. Escolha outro.";
 
+/// Teto da pausa depois de gravar um atalho: a tecla pode ser solta em outro programa, e aí o
+/// app nunca veria a soltura.
+const HOLD_CAP: Duration = Duration::from_secs(4);
 /// Quanto tempo a janela que estava na frente na hora do atalho ainda vale.
 const FRONT_FOR: Duration = Duration::from_secs(3);
 /// Um atalho escutado foi apertado (a thread do gancho avisa a dos atalhos).
@@ -309,6 +312,45 @@ pub fn read_key(key: Key, modifiers: Modifiers) -> Result<String, &'static str> 
     match problem_with(&accelerator) {
         Some(problem) => Err(problem),
         None => Ok(accelerator),
+    }
+}
+
+/// Um atalho acabou de ser gravado e a tecla dele ainda está apertada: os atalhos só voltam a
+/// valer quando ela é solta (o `holdShortcutsUntilReleased` do site). A gravação lê a tecla ao
+/// apertar; se os atalhos voltassem na hora, o Windows registraria o atalho novo com a tecla no
+/// fundo e a repetição do teclado já o dispararia: quem segurasse a combinação meio segundo veria
+/// a escolha do que transmitir abrir no meio das configurações. Até soltar, a tecla também não
+/// faz mais nada na janela.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hold {
+    key: Key,
+    since: Instant,
+}
+
+impl Hold {
+    pub fn new(key: Key, now: Instant) -> Self {
+        Self { key, since: now }
+    }
+
+    pub fn key(&self) -> Key {
+        self.key
+    }
+
+    /// A pausa acabou: a tecla foi solta, a janela perdeu o foco (a tecla pode ser solta em outro
+    /// programa) ou passou o teto.
+    pub fn over(&self, down: bool, focused: bool, now: Instant) -> bool {
+        !down || !focused || now.saturating_duration_since(self.since) >= HOLD_CAP
+    }
+
+    /// Quanto falta para o teto, para a tela conferir de novo mesmo sem tecla nenhuma chegar.
+    pub fn left(&self, now: Instant) -> Duration {
+        HOLD_CAP.saturating_sub(now.saturating_duration_since(self.since))
+    }
+
+    /// A repetição da tecla segurada, que não chega à janela. A soltura passa: é por ela que a
+    /// pausa acaba.
+    pub fn swallows(&self, event: &egui::Event) -> bool {
+        matches!(event, egui::Event::Key { key, pressed: true, .. } if *key == self.key)
     }
 }
 
@@ -778,6 +820,45 @@ mod tests {
         assert_eq!(label("Ctrl+Shift+KeyL"), "Ctrl + Shift + L");
         assert_eq!(label("Alt+PageUp"), "Alt + Page Up");
         assert_eq!(label("Ctrl+Numpad5"), "Ctrl + Num 5");
+    }
+
+    #[test]
+    fn a_recorded_shortcut_waits_for_its_key_to_be_released() {
+        let start = Instant::now();
+        let hold = Hold::new(Key::F9, start);
+        let after = |ms| start + Duration::from_millis(ms);
+        // Tecla ainda no fundo, janela em foco: os atalhos continuam em pausa, mesmo depois de a
+        // repetição do teclado ter começado (250 a 500 ms).
+        assert!(!hold.over(true, true, start));
+        assert!(!hold.over(true, true, after(1_500)));
+        assert!(!hold.over(true, true, after(3_999)));
+        // Soltou: voltam a valer.
+        assert!(hold.over(false, true, after(80)));
+        // A janela perdeu o foco: a tecla pode ser solta em outro programa.
+        assert!(hold.over(true, false, after(80)));
+        // Teto de 4 s.
+        assert!(hold.over(true, true, after(4_000)));
+        assert_eq!(hold.left(after(1_000)), Duration::from_secs(3));
+        assert_eq!(hold.left(after(9_000)), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_held_key_does_nothing_else_until_it_is_released() {
+        let hold = Hold::new(Key::F9, Instant::now());
+        let key = |key, pressed, repeat| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: Modifiers::CTRL,
+        };
+        // A repetição da tecla gravada não chega à janela.
+        assert!(hold.swallows(&key(Key::F9, true, true)));
+        assert!(hold.swallows(&key(Key::F9, true, false)));
+        // A soltura chega: é por ela que a pausa acaba. Outras teclas e o resto também.
+        assert!(!hold.swallows(&key(Key::F9, false, false)));
+        assert!(!hold.swallows(&key(Key::F8, true, false)));
+        assert!(!hold.swallows(&egui::Event::Text("a".to_owned())));
     }
 
     #[test]

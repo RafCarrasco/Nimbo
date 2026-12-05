@@ -525,6 +525,7 @@ Peças novas:
 | N16 | O que a 0.6.1 do app oficial mudou | **Feito, sem teste com janela** (04/12/2026): o atalho de transmitir começa pela janela da frente, tecla que já tem dono pode ser atalho (o app só escuta) e invisível fica offline na barra de pessoas mesmo dentro de um canal. Testes unitários, `selftest` e duas contas no emulador; o que abre janela ou depende de tecla de verdade não foi testado. Detalhes abaixo |
 | N17 | Aviso de live por categoria e sino por pessoa (PR 48 do site) | **Feito, sem teste com janela** (05/12/2026): conectada num canal, a conta é avisada das lives que começam nos outros canais da mesma categoria, com Assistir; sino por pessoa no cartão e no menu; os interruptores "Aviso de live" e "Notificação do Windows". Testes unitários, `selftest` e duas e três contas no emulador, sem janela; o que é desenhado e a notificação de verdade não foram testados. Sem som (o nativo não toca sons). Detalhes abaixo |
 | N18 | O que a 0.6.2 do app oficial mudou (PR 49 do site) | **Feito, sem teste com janela** (05/12/2026): atalho só escutado passa a valer também com o próprio Nimbo na frente (o app desfaz o pedido de teclado "cru" que a biblioteca de janela faz). O defeito da notificação do Windows era do WebView2 e não existe aqui. Um teste de unidade no Windows de verdade, sem janela; o caso em si (tecla de verdade com o Nimbo em foco) não foi testado nem medido no nativo. Detalhes abaixo |
+| N19 | Atalho que disparava ao ser gravado (PR 50 do site) | **Feito** (05/12/2026): depois de gravar, os atalhos só voltam a valer quando a tecla gravada é solta (teto de 4 s; perder o foco também encerra). Testes unitários e quatro casos na janela de teste, com a tecla "segurada" como evento dentro do app; com uma tecla de verdade segurada no teclado não foi testado. Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -861,6 +862,50 @@ testes nunca simulam teclado. Também **não foi medido no nativo que o defeito 
 que foi medido no app oficial e de o winit fazer o mesmo pedido que o tao. Para conferir à mão: F12 como
 atalho de transmitir a tela, clicar na janela do Nimbo e apertar F12; a escolha do que transmitir deve abrir.
 
+### Atalho que disparava ao ser gravado, no nativo (05/12/2026)
+
+Defeito medido no app oficial 0.6.2 e corrigido no site (PR 50, commit `574ef1f`, no `main` em `d39b6b3`):
+gravar um atalho segurando a combinação meio segundo disparava o atalho novo na hora. A gravação lê a tecla
+ao apertar e os atalhos voltavam a valer em seguida, com a tecla ainda no fundo: o Windows registrava a
+combinação e a repetição do teclado já a disparava (o `MOD_NOREPEAT` só segura as repetições depois do
+primeiro disparo). Como o Nimbo está na frente ao gravar, o atalho de transmitir abria a escolha do que
+transmitir no meio das configurações.
+
+O nativo tinha a mesma condição, por leitura do código: a aba Atalhos lê a tecla ao apertar e, no quadro
+seguinte, `sync_hotkeys` registrava de novo os atalhos. Na tecla só escutada era igual: trocar a lista
+escutada esquece as teclas apertadas, e a repetição seguinte contava como um toque novo. Não foi medido aqui
+com uma tecla de verdade.
+
+A regra agora é a do site (`holdShortcutsUntilReleased`), em `shortcuts::Hold`:
+
+- Gravado o atalho, os atalhos continuam em pausa (soltos no Windows) até a tecla gravada ser solta. Teto de
+  4 s, e perder o foco da janela também encerra: a tecla pode ser solta em outro programa.
+- Até lá, a tecla não faz mais nada na janela: a repetição dela é tirada da entrada (a soltura passa).
+- A pausa é do app, não da janela de configurações: fechar a janela com a tecla segurada não a encerra.
+- Um toque que ainda estava a caminho quando a pausa começou não vale.
+
+Como foi testado:
+
+- Testes unitários (61 na janela, 2 novos; fmt e clippy `-D warnings` limpos): a pausa segue com a tecla no
+  fundo, inclusive depois de 1,5 s; acaba ao soltar, ao perder o foco e no teto de 4 s; a repetição da tecla
+  gravada é engolida, a soltura e as outras teclas não.
+- Na janela de teste (emulador, fora da tela e sem foco roubado), com a tecla "segurada" como evento dentro
+  do app (`segurar-tecla` e `soltar-tecla` do `--clicks`) e os apertos de atalho por `--press`. Nada tocou no
+  teclado de verdade. Gravando Ctrl+Alt+Shift+F24 em "Transmitir a tela":
+
+| Caso | Resultado |
+| --- | --- |
+| Segura 2,5 s e solta | pausa aos 7,0 s; aperto aos 8,5 s: nada; solta aos 9,5 s e os atalhos voltam; aperto aos 10,5 s: atendido |
+| Nunca solta | apertos aos 8,5 s e 10,5 s: nada; os atalhos voltam aos 11,0 s (teto de 4 s); aperto aos 12,0 s: atendido |
+| Toque curto | a pausa dura 7 ms; aperto 1 s depois: atendido |
+| Fecha as configurações com a tecla segurada | a pausa continua; volta ao soltar |
+
+Não testado: uma tecla de verdade segurada no teclado, com o Windows repetindo e entregando o atalho
+registrado. Os testes deste app nunca simulam teclado nem mouse na máquina de quem usa, então o que foi
+conferido é a regra (os atalhos só são registrados depois de a tecla ser solta), não a repetição do Windows.
+Para conferir à mão: gravar um atalho em "Transmitir a tela" segurando a combinação por um segundo e meio;
+a escolha do que transmitir não pode abrir, nem durante nem ao soltar, e um toque seguinte tem de abrir.
+
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
 Dois `nimbo-native` no mesmo canal do emulador, na mesma máquina (i5-14600KF + RTX 5070), compilados em modo
@@ -953,9 +998,11 @@ nome>[:permissoes]` (ou `categoria:`), `--open-menu <nome da pessoa | sem-perfil
 digita sozinho (`esq`, `dir`, `duplo`, `mover`, `tecla:Enter`, `texto:...`, `tudo`).
 
 `--clicks` também arrasta (`arrastar`, `segurar`, `soltar`) e aceita tecla com Ctrl, Alt e Shift
-(`tecla:Ctrl+Alt+Shift+F24`). `--press "5000:screen;7000:leave"` entrega apertos de atalho (`screen`,
+(`tecla:Ctrl+Alt+Shift+F24`). `segurar-tecla:Ctrl+Shift+F9` aperta e não solta, e `soltar-tecla:F9` solta (uma tecla
+segurada, como evento dentro do app). `--press "5000:screen;7000:leave"` entrega apertos de atalho (`screen`,
 `leave`, `show`) direto à linha dos atalhos, sem tocar no teclado; nesse modo a janela não vem para a
-frente e o app imprime uma linha por aperto com o que fez. `--front <janela>` diz qual janela esses
+frente e o app imprime uma linha por aperto com o que fez. Nesse modo ele também imprime quando os
+atalhos entram em pausa por causa de um atalho recém-gravado e quando voltam a valer, com o instante. `--front <janela>` diz qual janela esses
 apertos tratam como "a da frente" (sem isso, nenhuma: a janela da frente de verdade nunca entra num
 teste). `--log-alerts` imprime uma linha por aviso de live (o texto, o que o Assistir faria e se a
 notificação do Windows iria) e não mostra notificação de verdade. `--idle-after <segundos>` encurta o prazo do

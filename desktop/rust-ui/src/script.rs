@@ -7,7 +7,8 @@
 //! `3500:tecla:Escape` (ou com Ctrl, Alt e Shift: `3500:tecla:Ctrl+Shift+L`), `4000:texto:Novo nome`,
 //! `4500:tudo` (Ctrl+A), `5000:mover:120,143` (só passa o mouse), `5500:arrastar:60,150>60,300`
 //! (aperta, leva e solta), `6000:segurar:60,150>60,300` (aperta e leva, sem soltar: a foto pega o
-//! arrasto no meio) e `7000:soltar:60,300`.
+//! arrasto no meio) e `7000:soltar:60,300`. Tecla segurada: `3000:segurar-tecla:Ctrl+Shift+F9`
+//! (aperta e não solta) e `4500:soltar-tecla:F9`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -22,7 +23,25 @@ enum Step {
     Release(Pos2),
     Double(Pos2),
     Key(Key, Modifiers),
+    /// Só aperta (`true`) ou só solta (`false`) a tecla: uma tecla segurada.
+    KeyHalf(Key, Modifiers, bool),
     Text(String),
+}
+
+/// `Ctrl+Shift+F9`: a tecla e os modificadores.
+fn keys(text: &str) -> Option<(Key, Modifiers)> {
+    let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
+    let key = Key::from_name(parts.pop()?)?;
+    let mut modifiers = Modifiers::NONE;
+    for part in parts {
+        modifiers |= match part {
+            "Ctrl" => Modifiers::CTRL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
+            _ => return None,
+        };
+    }
+    Some((key, modifiers))
 }
 
 pub struct Script {
@@ -70,18 +89,16 @@ impl Script {
                 }
                 "soltar" => Step::Release(point(value)?),
                 "tecla" => {
-                    let mut parts: Vec<&str> = value.split('+').map(str::trim).collect();
-                    let key = Key::from_name(parts.pop()?)?;
-                    let mut modifiers = Modifiers::NONE;
-                    for part in parts {
-                        modifiers |= match part {
-                            "Ctrl" => Modifiers::CTRL,
-                            "Alt" => Modifiers::ALT,
-                            "Shift" => Modifiers::SHIFT,
-                            _ => return None,
-                        };
-                    }
+                    let (key, modifiers) = keys(value)?;
                     Step::Key(key, modifiers)
+                }
+                "segurar-tecla" => {
+                    let (key, modifiers) = keys(value)?;
+                    Step::KeyHalf(key, modifiers, true)
+                }
+                "soltar-tecla" => {
+                    let (key, modifiers) = keys(value)?;
+                    Step::KeyHalf(key, modifiers, false)
                 }
                 "tudo" => Step::Key(Key::A, Modifiers::COMMAND),
                 "texto" => Step::Text(value.to_owned()),
@@ -139,6 +156,13 @@ impl Script {
                     self.frames.push_back(vec![event(true)]);
                     self.frames.push_back(vec![event(false)]);
                 }
+                Step::KeyHalf(key, modifiers, pressed) => self.frames.push_back(vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }]),
                 Step::Text(text) => self.frames.push_back(vec![Event::Text(text)]),
                 Step::Move(pos) => self.frames.push_back(vec![Event::PointerMoved(pos)]),
                 Step::Drag(from, to, release) => {
@@ -190,5 +214,13 @@ mod tests {
         ));
         assert!(matches!(drag.steps[1].1, Step::Drag(_, _, false)));
         assert!(Script::parse("100:arrastar:1,2").is_none());
+        let held = Script::parse("100:segurar-tecla:Ctrl+Shift+F9;200:soltar-tecla:F9")
+            .expect("tecla segurada");
+        assert!(matches!(
+            held.steps[0].1,
+            Step::KeyHalf(Key::F9, modifiers, true) if modifiers == Modifiers::CTRL | Modifiers::SHIFT
+        ));
+        assert!(matches!(held.steps[1].1, Step::KeyHalf(Key::F9, _, false)));
+        assert!(Script::parse("100:segurar-tecla:Hyper+F9").is_none());
     }
 }

@@ -74,6 +74,9 @@ pub struct Device<'a> {
     pub problems: &'a BTreeMap<Shortcut, &'static str>,
     /// Atalhos que o app só escuta, porque outro programa também usa a tecla.
     pub shared: &'a BTreeSet<Shortcut>,
+    /// A tecla de um atalho gravado agora, que ainda está apertada: quem chama segura os atalhos
+    /// até ela ser solta.
+    pub recorded: &'a mut Option<Key>,
 }
 
 pub struct UserSettings {
@@ -807,6 +810,9 @@ impl UserSettings {
                 }
                 match shortcuts::read_key(key, held) {
                     Ok(keys) => {
+                        // A tecla ainda está no fundo: os atalhos só voltam quando ela for solta
+                        // (senão o atalho novo dispararia pela repetição do teclado).
+                        *device.recorded = Some(key);
                         if let Some(other) = device.prefs.set_shortcut(action, Some(keys)) {
                             *event = Some(Event::Notice(format!(
                                 "{} ficou sem atalho: a combinação agora é de {}.",
