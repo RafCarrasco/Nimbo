@@ -514,13 +514,14 @@ Peças novas:
 | N5 | Player: receber, decodificar e tocar a live | **Feito** (`nimbo_media::viewer`). Contra o servidor de teste do motor, na mesma máquina: 48 q/s recebidos, decodificados e desenhados, sem perda; 0,17 ms por quadro sem cópia e 1,55 ms com a cópia para a memória; 3,3% e 7,3% de um núcleo; 71 e 92 MB. Não testado com perda de rede, fora da rede local, nem em placa Intel/AMD |
 | N6 | Sinalização das lives no miolo (`native.ts` e o resto de `room.ts`) | **Feito para lives nativas** (as do motor), nos dois sentidos, no formato do site: anúncio da live (com `startedAt` na hora do servidor e `game`), oferta com código, resposta com o mesmo código, cada mensagem entregue uma vez e apagada, live reanunciada depois de uma queda; plateia (`watching/`) e prévias (`previews/`). Conferido no `selftest`, entre apps nativos e (a live) contra o site e o app atual em 15/11. Plateia e prévias **não foram conferidas com o site lendo** (o formato é o mesmo, conferido byte a byte no `selftest`). Falta atender as lives de navegador (N10) |
 | N7 | Assistir dentro do app nativo (palco, várias lives, tela cheia) | **Feito**: as lives nativas abrem no palco (sozinhas ao entrar, pelo nome na barra ou pela etiqueta do topo), uma ou várias em grade, com som; "conectando", "não conectou" e "Tentar de novo". Desde 17/11/2026: tempo no ar, jogo, plateia (olho com número e nomes), "1032p · 60 fps", cartões "Ao vivo agora" com a prévia, prévia ao parar o mouse em quem está ao vivo na barra, aviso "Fulano começou uma live" com Assistir, tela cheia por duplo clique ou botão (Esc sai). A tela cheia de verdade (sem borda, cobrindo o monitor) **não foi testada**: os testes usam `--fullscreen-in-window` para não cobrir a tela de quem usa. Falta: volume por live e silenciar, destaque de uma live, diagnóstico, servidor de retransmissão (TURN) |
-| N8 | Transmitir tela pelo motor, com o seletor | **Feito o essencial**: botão "Tela" abre a lista de telas e janelas (sem miniaturas), o motor captura e responde a cada pessoa que pede para assistir, "Encerrar" e sair do canal acabam com a live, e ela acaba sozinha se a janela fecha. O clique no seletor não foi testado (os testes começam a live por argumento). Desde 17/11/2026: prévia da própria live gravada no canal (3 s depois de começar e a cada 45 s; 16 a 20 ms por foto) e mostrada no próprio ladrilho; som padrão do seletor igual ao do site (só o do programa escolhido; na tela inteira, o do computador menos o do Nimbo), **sem teste com som de jogo de verdade**. Falta: qualidade e som à escolha, trocar de fonte sem encerrar, pausa quando o jogo sai da frente |
+| N8 | Transmitir tela pelo motor, com o seletor | **Feito o essencial**: botão "Tela" abre a lista de telas e janelas (sem miniaturas), o motor captura e responde a cada pessoa que pede para assistir, "Encerrar" e sair do canal acabam com a live, e ela acaba sozinha se a janela fecha. O clique no seletor não foi testado (os testes começam a live por argumento). Desde 17/11/2026: prévia da própria live gravada no canal (3 s depois de começar e a cada 45 s; 16 a 20 ms por foto) e mostrada no próprio ladrilho; som padrão do seletor igual ao do site (só o do programa escolhido; na tela inteira, o do computador menos o do Nimbo), **sem teste com som de jogo de verdade**. Desde 04/12/2026 a qualidade (720p ou 1080p, 30 ou 60 quadros) e o som vêm da aba Transmissão das configurações. Falta: trocar de fonte sem encerrar, pausa quando o jogo sai da frente |
 | N9 | Login de verdade do Google e sessão guardada entre aberturas | **Feito no emulador**: o app abre a página `/desktop-login` no navegador (mesmo módulo do app atual), recebe a credencial, e ao reabrir entra sozinho com a sessão guardada (cifrada pelo Windows, DPAPI). Falta um login real do Google (`--production`), que só o dono pode fazer |
 | N10 | Webcam (enviar) e lives vindas de navegador (receber) | Falta |
-| N11 | Apelido, perfil e foto; administração (no app ou só pelo site) | **Administração feita** (17/11/2026), igual ao site: menu do botão direito na pessoa (cargos, nível, revogar, remover sessão), no canal e na categoria; janela de configurações (Visão geral, Permissões, Excluir, barra de alterações não salvas); "Gerenciar comunidade" com Solicitações, Membros, Cargos (editor no estilo do Discord) e Canais. Fotos de perfil aparecem (data URL e Google). Clicado de verdade (roteiro `--clicks`) e conferido no banco: dar cargo pelo menu, salvar cargos e nível do canal, aprovar já num cargo, criar e renomear cargo, pôr pessoa no cargo, criar e excluir canal, remover sessão. Falta: apelido e foto (editar), aba Rede e quem pode configurar a rede |
+| N11 | Apelido, perfil e foto; administração (no app ou só pelo site) | **Administração feita** (17/11/2026), igual ao site: menu do botão direito na pessoa (cargos, nível, revogar, remover sessão), no canal e na categoria; janela de configurações (Visão geral, Permissões, Excluir, barra de alterações não salvas); "Gerenciar comunidade" com Solicitações, Membros, Cargos (editor no estilo do Discord) e Canais. Fotos de perfil aparecem (data URL e Google). Clicado de verdade (roteiro `--clicks`) e conferido no banco: dar cargo pelo menu, salvar cargos e nível do canal, aprovar já num cargo, criar e renomear cargo, pôr pessoa no cargo, criar e excluir canal, remover sessão. Desde 04/12/2026: nome, cor do cartão, "sobre mim" e status personalizado na janela de configurações, e o cartão da pessoa. Falta: trocar a foto, aba Rede e quem pode configurar a rede |
 | N12 | Atualização automática, instalador, instância única | Falta |
 | N13 | Troca: o nativo vira o Nimbo | Falta (só com o OK do dono) |
 | N14 | Pessoas e grupos (o que o site ganhou em 03/12/2026) | **Feito no emulador** (04/12/2026): presença, barra de pessoas, menu da pessoa (apelido, expulsar, banir; tirar do grupo e bloquear no grupo), painel "Meu grupo", entrada por convite, tela de acesso bloqueado e o status da pessoa (PR 39: online, ausente, não perturbe, invisível). Detalhes e o que ficou de fora logo abaixo |
+| N15 | Paridade com o site, PRs 42 a 46 (app oficial 0.6.0) | **Feito no emulador** (04/12/2026): mover e desconectar, emoji e ordem de canais e categorias, ausente automático, perfil e cartão da pessoa, configurações num lugar só (aparência, avisos, transmissão), tela do primeiro nome, boas-vindas e atalhos globais. Sem o atalho da webcam (N10). Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -656,6 +657,69 @@ entrada em `categoryRoles/{id}` (as regras não deixam apagar; igual ao site). A
 não mudaram. Não testado: o banco de verdade, login real do Google, e o site e o nativo mexendo nos mesmos
 índices ao mesmo tempo.
 
+### Paridade com o site: PRs 42 a 46 (04/12/2026)
+
+O que o site ganhou nos PRs 42 a 46 (app oficial 0.6.0), feito também no nativo. Nenhuma regra do banco
+mudou aqui: as da `main` já aceitam todos os campos.
+
+| Parte | O que faz |
+| --- | --- |
+| Mover e desconectar (PR 44) | A equipe grava `rooms/{canal}/orders/{uid}` e o app da própria pessoa obedece. O nativo apaga uma ordem velha ao entrar, escuta a dele, apaga assim que chega e cumpre uma vez só (`room.rs`, `take_order`): sai do canal ou entra no destino, e só entra num destino que a própria conta enxerga (as regras não conferem isso). No menu da pessoa, para a equipe: "Mover para" e "Desconectar do canal" (`admin.rs`: grava a ordem, espera 3 s, tira a sessão se o app não saiu, limpa a ordem). Nunca para o proprietário |
+| Emoji e ordem (PR 44) | `channels/{id}/icon`, `categories/{id}/icon`, `community/systemIcons/{id}` (lugares que vêm com o Nimbo, só o proprietário) e `order` em canais e categorias, com a mesma ordenação do site (canais do sistema e a categoria padrão sempre em cima). Emoji ao lado do nome na barra e uma grade de emoji nas configurações do canal e da categoria; a equipe arrasta canais (dentro da categoria ou para outra) e categorias, com a linha de destino e a etiqueta que segue o ponteiro. Só o que foi arrastado é gravado. Emoji em cores: recurso `color_fonts` do epaint (Segoe UI Emoji) |
+| Ausente automático (PR 43) | Quem está "online" e fica 10 minutos sem tocar no computador aparece ausente para os outros e volta no primeiro toque. Só a marca pública `presence/{uid}/status` muda; a escolha em `prefs` continua "online". Quem escolheu ausente, não perturbe ou invisível não é mexido, ninguém fica ausente transmitindo, e a marca deixada por outro lugar da mesma conta é desfeita enquanto a pessoa está ativa aqui. `presence::AutoIdle` roda numa linha própria (vale com a janela escondida); o relógio é o `GetLastInputInfo` do Windows (`idle.rs`), o do computador inteiro |
+| Perfil (PR 42) | Cor do cartão, "sobre mim", status personalizado (frase, emoji, quando limpar) e o cartão da pessoa: clicar em alguém na barra de pessoas abre o cartão (faixa na cor escolhida, foto com a bolinha, selo do nível, onde a pessoa está, status, sobre, membro desde, cargos que quem olha pode ver, ações). O botão direito continua abrindo o menu, que ganhou "Ver perfil"; o cartão tem "Mais opções…". A frase aparece sob o nome na barra só enquanto a pessoa está online, e o próprio app apaga o status quando o prazo passa (`profile.rs`, com os mesmos limites das regras) |
+| Configurações num lugar só (PR 45) | A engrenagem do rodapé abre "Configurações" com cinco abas (`user_settings.rs`): Meu perfil; Aparência (tamanho de 80 a 150% pelo zoom do egui e modo compacto, com linhas mais baixas nos canais e nas pessoas); Avisos e status (ausente automático); Transmissão (720p ou 1080p, 30 ou 60 quadros, som do programa, do computador ou nenhum); Atalhos. Tudo menos o perfil fica neste aparelho (`preferencias.json`, ao lado da sessão guardada), vale na hora e na próxima abertura; valor desconhecido volta ao de fábrica. O seletor passa ao motor a escolha de Transmissão: 1080p a 60 é o teto de sempre (8 Mbps) e as outras escolhas descem na proporção do site (720p pede 3,5/6; 30 quadros, 70%) |
+| Nome e boas-vindas (PR 45) | Conta sem perfil cai na tela "Seu nome no Nimbo" (3 a 24 caracteres; o nativo não tinha). Logo depois de salvar o primeiro nome aparece, uma vez só, a caixa de boas-vindas (`welcome.rs`), com o link "Abrir meu perfil" |
+| Atalhos globais (PR 46) | Transmitir a tela (começa ou encerra), sair do canal e mostrar o Nimbo, com o Nimbo atrás de outro programa (`shortcuts.rs`). Nenhuma ação vem com atalho. A aba Atalhos grava: Ctrl ou Alt (com Shift, se quiser) e uma tecla, ou tecla de função sozinha; nunca a tecla Windows, nunca tecla sozinha, nunca as combinações que quase todo programa usa (copiar, colar, Alt+F4…). Uma combinação vale para uma ação só: dada a outra, a primeira fica sem atalho e um aviso diz qual. Esc ou clique fora desiste sem fechar a janela. O Windows registra (`RegisterHotKey`, sem repetição) numa linha própria, só enquanto há conta dentro e nunca durante a gravação; combinação que outro programa segura mostra o motivo embaixo da ação. Começar a transmitir, "mostrar o Nimbo" e atalho usado fora de canal trazem a janela para a frente; sair e encerrar, não |
+| Janela minimizada | Com a janela minimizada o eframe não desenha nada e só chama `App::logic`. As respostas do miolo, a presença, os atalhos e `--exit-after` passaram para lá: antes, um atalho apertado com o Nimbo minimizado esperava a janela voltar |
+
+Como foi testado, só nos emuladores (9000 e 9099) com as regras da `main`:
+
+- `nimbo-core selftest`: 34 passos (4 novos: ordens, emoji e ordem, ausente automático, perfil), "tudo
+  certo". Testes unitários: 28 no miolo e 45 na janela; fmt e clippy `-D warnings` limpos nos dois.
+- Apps de teste fora da tela, cliques pelo roteiro `--clicks`, 49 fotos (55 a 103) e o banco lido depois de
+  cada passo.
+- Mover e desconectar: o proprietário moveu e desconectou uma pessoa pelo menu, e o app dela obedeceu. Movida
+  para um canal de outro grupo, ela ficou onde estava e a ordem foi apagada.
+- Emoji e ordem: emoji salvo pelas configurações, canal arrastado dentro da categoria e para outra, categoria
+  arrastada; membro não arrasta, e o clique simples continua entrando no canal.
+- Ausente automático: com `--idle-after 4` e `--idle-window`, a marca apareceu em `presence/{uid}/status`
+  depois do prazo, o proprietário viu a lua amarela em outro app, e ela sumiu no primeiro toque do roteiro;
+  o interruptor desligado ficou guardado.
+- Perfil: nome, cor e "sobre" salvos pela janela e conferidos em `profiles/{uid}`; status personalizado
+  gravado com prazo e apagado pelo próprio app quando venceu; cartões de quem está online, offline e o
+  próprio, vistos pelo proprietário, por quem cuida de um grupo e por um membro.
+- Configurações: cada aba fotografada; modo compacto e tamanho 125% ligados por clique e mantidos na abertura
+  seguinte; 720p, 30 quadros e "Sem áudio" escolhidos por clique ficaram no arquivo e chegaram ao motor
+  (codificador da placa em 1108x720, alvo de 3,3 Mbps, quem assistia recebeu 1108x720).
+- Nome e boas-vindas: nome curto recusado com "Use de 3 a 24 caracteres."; nome salvo abriu as boas-vindas;
+  "Abrir meu perfil" abriu as configurações em Meu perfil; na abertura seguinte, nada de boas-vindas.
+- Atalhos: tecla sozinha recusada, combinação gravada e guardada, Esc desiste, a mesma combinação em outra
+  ação tira a primeira (com o aviso), o X tira o atalho. Dois apps de teste com a mesma combinação: o segundo
+  mostrou "Esse atalho já está em uso por outro programa ou pelo Windows.", ou seja, o registro no Windows é
+  de verdade. O aperto foi entregue por `--press` (uma mensagem para a linha dos atalhos, sem tocar no
+  teclado): fora de canal, o aviso "Entre em um canal para usar este atalho."; no canal, "transmitir" abriu
+  o seletor (dois apertos, um seletor só) e, com a live no ar, encerrou; "sair" tirou a conta do canal,
+  inclusive com a janela minimizada.
+
+Ficou de fora, por não existir no nativo: o atalho da webcam (não há webcam, N10), "Avisos sonoros" (o
+nativo não toca sons), "O que compartilhar" (o seletor do nativo lista tudo) e trocar a foto. Teclas do
+teclado numérico não dá para gravar (o egui não as distingue); um arquivo que já as tenha é aceito. O zoom
+do egui pelo teclado (Ctrl + e Ctrl -) foi desligado para o tamanho ser só o das configurações. O texto das
+boas-vindas foi adaptado (sem webcam e sem foto).
+
+Não testado: **uma tecla apertada de verdade e entregue pelo Windows** (os testes nunca simulam teclado nem
+mouse na máquina de quem usa); **a janela vindo mesmo para a frente** (com `--press` o app só imprime que
+viria: o foco do winit simula um toque no Alt e tiraria o foco do que o dono estivesse fazendo); o teto de 30
+quadros com uma fonte em movimento (a janela de teste estava parada e mandou perto de 5); o seletor "Outra
+cor" por clique; os prazos "Hoje" e "Não limpar" do status personalizado; os 10 minutos de verdade do
+ausente automático e a volta por um toque real; login real do Google e o banco de verdade.
+
+Defeito conhecido, anterior a esta parte: o que vive no desenho da tela (cumprir a ordem de mover ou
+desconectar, perceber que a sessão foi removida, apagar o status vencido, usar o convite) só anda quando a
+janela é desenhada, então com o Nimbo minimizado espera a janela voltar. As respostas do miolo, a presença e
+os atalhos já não esperam.
+
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
 Dois `nimbo-native` no mesmo canal do emulador, na mesma máquina (i5-14600KF + RTX 5070), compilados em modo
@@ -743,8 +807,14 @@ nome>[:permissoes]` (ou `categoria:`), `--open-menu <nome da pessoa | sem-perfil
 (para ver os cartões) e `--fullscreen-in-window`. `--clicks "1500:dir:78,173;2500:esq:297,377"` clica e
 digita sozinho (`esq`, `dir`, `duplo`, `mover`, `tecla:Enter`, `texto:...`, `tudo`).
 
-`--dev-user nome` entra na mesma conta que `?devUser=nome` no site. O que ainda não existe no nativo não faz
-nada ao clicar (editar o perfil).
+`--clicks` também arrasta (`arrastar`, `segurar`, `soltar`) e aceita tecla com Ctrl, Alt e Shift
+(`tecla:Ctrl+Alt+Shift+F24`). `--press "5000:screen;7000:leave"` entrega apertos de atalho (`screen`,
+`leave`, `show`) direto à linha dos atalhos, sem tocar no teclado; nesse modo a janela não vem para a
+frente e o app imprime uma linha por aperto com o que fez. `--idle-after <segundos>` encurta o prazo do
+ausente automático e `--idle-window` conta só o que acontece na janela de teste. As escolhas deste
+aparelho ficam em `preferencias.json` (`preferencias-emulador.json` nos emuladores), ao lado da sessão.
+
+`--dev-user nome` entra na mesma conta que `?devUser=nome` no site.
 
 Banco de verdade: `nimbo-core probe` abre a conexão sem conta nenhuma (não lê nem grava nada). Em 15/11/2026
 conectou em 0,5 s e a leitura sem login foi recusada pelas regras, como deve ser; o relógio do servidor estava
