@@ -15,6 +15,7 @@ import {
   type ManagerPerms,
   type RoleRequest,
 } from '../community';
+import { useServer } from '../hooks/useServer';
 import { usePeople, type CommunityData } from '../hooks/useCommunity';
 import { useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
@@ -40,11 +41,12 @@ function useRun(): [string, Run] {
 // Convite do cargo: um link. Quem entra por ele cai na fila deste cargo (e na do proprietário).
 // Gerar um novo faz o anterior parar de valer.
 export function InviteBox({ roleId, uid }: { roleId: string; uid: string }) {
+  const server = useServer();
   const toast = useToast();
   const dialogs = useDialogs();
   const [code, setCode] = useState('');
   const [busy, run] = useRun();
-  useEffect(() => watchRoleInvite(roleId, setCode), [roleId]);
+  useEffect(() => watchRoleInvite(server, roleId, setCode), [roleId]);
   const link = code ? inviteLink(code) : '';
   return (
     <div className="invite-box">
@@ -79,7 +81,7 @@ export function InviteBox({ roleId, uid }: { roleId: string; uid: string }) {
                   message: 'O link atual para de funcionar. Quem já pediu continua na fila.',
                   confirmLabel: 'Gerar novo',
                 });
-                if (ok) await run('renew', () => renewInvite(roleId, uid, code), 'Link novo gerado');
+                if (ok) await run('renew', () => renewInvite(server, roleId, uid, code), 'Link novo gerado');
               }}
             >
               <RefreshCw size={15} /> Gerar novo
@@ -87,7 +89,7 @@ export function InviteBox({ roleId, uid }: { roleId: string; uid: string }) {
             <button
               className="button ghost danger-text"
               disabled={busy !== ''}
-              onClick={() => void run('revoke', () => revokeInvite(roleId, code), 'Convite desligado')}
+              onClick={() => void run('revoke', () => revokeInvite(server, roleId, code), 'Convite desligado')}
             >
               <Trash2 size={15} /> Desligar convite
             </button>
@@ -101,7 +103,7 @@ export function InviteBox({ roleId, uid }: { roleId: string; uid: string }) {
           <button
             className="button primary align-start"
             disabled={busy !== ''}
-            onClick={() => void run('renew', () => renewInvite(roleId, uid), 'Convite criado')}
+            onClick={() => void run('renew', () => renewInvite(server, roleId, uid), 'Convite criado')}
           >
             {busy === 'renew' ? <LoaderCircle size={15} className="spin" /> : <Copy size={15} />} Criar link de convite
           </button>
@@ -113,9 +115,10 @@ export function InviteBox({ roleId, uid }: { roleId: string; uid: string }) {
 
 // Pedidos de entrada feitos para um cargo (pelo convite dele).
 export function RoleRequestList({ roleId, roleName }: { roleId: string; roleName: string }) {
+  const server = useServer();
   const [requests, setRequests] = useState<Record<string, RoleRequest>>({});
   const [busy, run] = useRun();
-  useEffect(() => watchRoleRequests(roleId, setRequests), [roleId]);
+  useEffect(() => watchRoleRequests(server, roleId, setRequests), [roleId]);
   const pending = Object.entries(requests).sort((a, b) => a[1].createdAt - b[1].createdAt);
   return (
     <div className="admin-list compact">
@@ -135,14 +138,14 @@ export function RoleRequestList({ roleId, roleName }: { roleId: string; roleName
           <button
             className="button ghost"
             disabled={busy !== ''}
-            onClick={() => void run('no' + id, () => rejectRoleRequest(id, roleId), 'Pedido recusado')}
+            onClick={() => void run('no' + id, () => rejectRoleRequest(server, id, roleId), 'Pedido recusado')}
           >
             Recusar
           </button>
           <button
             className="button primary"
             disabled={busy !== ''}
-            onClick={() => void run('ok' + id, () => approveIntoRole(id, roleId), `Entrou em ${roleName}`)}
+            onClick={() => void run('ok' + id, () => approveIntoRole(server, id, roleId), `Entrou em ${roleName}`)}
           >
             {busy === 'ok' + id ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />} Aprovar
           </button>
@@ -154,12 +157,13 @@ export function RoleRequestList({ roleId, roleName }: { roleId: string; roleName
 
 // Quem foi bloqueado num cargo (não consegue pedir para entrar nele de novo).
 export function BlockedList({ roleId, data }: { roleId: string; data: CommunityData }) {
+  const server = useServer();
   const [blocked, setBlocked] = useState<Record<string, number>>({});
   const [busy, run] = useRun();
-  useEffect(() => watchRoleBlocks(roleId, setBlocked), [roleId]);
+  useEffect(() => watchRoleBlocks(server, roleId, setBlocked), [roleId]);
   const ids = useMemo(() => Object.keys(blocked), [blocked]);
   // Quem saiu do grupo não está mais na lista de pessoas: o nome é buscado pelo id.
-  const people = usePeople(ids, ids.length > 0);
+  const people = usePeople(server, ids, ids.length > 0);
   if (!ids.length) return null;
   return (
     <div className="admin-list compact">
@@ -173,7 +177,7 @@ export function BlockedList({ roleId, data }: { roleId: string; data: CommunityD
             <button
               className="button ghost push-right"
               disabled={busy !== ''}
-              onClick={() => void run('un' + id, () => unblockFromRole(id, roleId), `${name} pode pedir para entrar de novo`)}
+              onClick={() => void run('un' + id, () => unblockFromRole(server, id, roleId), `${name} pode pedir para entrar de novo`)}
             >
               Desbloquear
             </button>
@@ -197,6 +201,7 @@ export function ManagersEditor({
   members: string[];
   nameOf: (id: string) => string;
 }) {
+  const server = useServer();
   const [query, setQuery] = useState('');
   const [busy, run] = useRun();
   const current = members.filter((m) => data.managers[m]?.[roleId]);
@@ -211,7 +216,7 @@ export function ManagersEditor({
     const next: ManagerPerms = { ...now };
     if (next[perm]) delete next[perm];
     else next[perm] = true;
-    return run('m' + member + perm, () => setManager(member, roleId, next));
+    return run('m' + member + perm, () => setManager(server, member, roleId, next));
   };
   return (
     <div className="admin-list compact">
@@ -250,7 +255,7 @@ export function ManagersEditor({
               title={'Tirar a gerência de ' + nameOf(m)}
               aria-label={'Tirar a gerência de ' + nameOf(m)}
               disabled={busy !== ''}
-              onClick={() => void run('rm' + m, () => setManager(m, roleId, null), `${nameOf(m)} não cuida mais deste grupo`)}
+              onClick={() => void run('rm' + m, () => setManager(server, m, roleId, null), `${nameOf(m)} não cuida mais deste grupo`)}
             >
               <X size={14} />
             </button>
@@ -270,7 +275,7 @@ export function ManagersEditor({
               className="member-row"
               disabled={busy !== ''}
               onClick={() =>
-                void run('add' + m, () => setManager(m, roleId, { accept: true }), `${nameOf(m)} agora aceita pedidos deste grupo`).then(
+                void run('add' + m, () => setManager(server, m, roleId, { accept: true }), `${nameOf(m)} agora aceita pedidos deste grupo`).then(
                   () => setQuery(''),
                 )
               }

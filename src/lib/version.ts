@@ -23,3 +23,22 @@ export async function siteUpdateAvailable() {
   const published = bundleOf(await response.text());
   return Boolean(published) && published !== current;
 }
+
+const RELOADED = 'nimbo.reloadedAt';
+/**
+ * Recarrega a página se houver versão nova publicada, e devolve se recarregou. Para quando o banco passa a
+ * recusar esta página por ela ter ficado velha. No máximo uma vez por minuto: se recarregar não resolver,
+ * a página não fica em laço.
+ */
+export async function reloadIfOutdated() {
+  if (!(await siteUpdateAvailable().catch(() => false))) return false;
+  try {
+    if (Date.now() - (Number(sessionStorage.getItem(RELOADED)) || 0) < 60_000) return false;
+    sessionStorage.setItem(RELOADED, String(Date.now()));
+  } catch {
+    // Sem armazenamento não dá para saber se já recarregou: melhor mostrar o erro.
+    return false;
+  }
+  location.reload();
+  return true;
+}

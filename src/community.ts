@@ -11,6 +11,7 @@ import {
   update,
 } from 'firebase/database';
 import { db } from './firebase';
+import { accountPath, platformPath, type Server } from './lib/paths';
 export type Category = { name: string; createdAt: number; createdBy: string; order: number; icon?: string };
 export const DEFAULT_CATEGORY_ID = 'lives';
 export const DEFAULT_CATEGORIES: Record<string, Category> = {
@@ -34,20 +35,20 @@ export type Indexes = {
 // Leitura de uma lista inteira, só para o proprietário. Uma recusa não vira "lista vazia": quem conserta
 // os índices (repairIndexes) apagaria tudo se confundisse as duas coisas.
 const watchList =
-  <T>(path: string) =>
-  (cb: (v: Record<string, T>) => void) =>
+  <T>(list: string) =>
+  (server: Server, cb: (v: Record<string, T>) => void) =>
     onValue(
-      ref(db, path),
+      ref(db, `${server.root}/${list}`),
       (s) => cb(s.val() || {}),
       () => {},
     );
-export const watchAllCategories = watchList<Category>('community/categories');
-export const watchIndex = <K extends keyof Indexes>(key: K, cb: (v: Indexes[K]) => void) =>
-  watchList<Indexes[K][string]>('community/' + key)((v) => cb(v as Indexes[K]));
+export const watchAllCategories = watchList<Category>('categories');
+export const watchIndex = <K extends keyof Indexes>(server: Server, key: K, cb: (v: Indexes[K]) => void) =>
+  watchList<Indexes[K][string]>(key)(server, (v) => cb(v as Indexes[K]));
 // Carimbo de "alguma permissão mudou": quem está com o app aberto confere de novo o que pode ver.
-export const watchAccessRev = (cb: (rev: number) => void) =>
+export const watchAccessRev = (server: Server, cb: (rev: number) => void) =>
   onValue(
-    ref(db, 'community/accessRev'),
+    ref(db, `${server.root}/accessRev`),
     (s) => cb(Number(s.val()) || 0),
     () => cb(0),
   );
@@ -57,21 +58,25 @@ type Changes = Record<string, unknown>;
 // Os índices mudam em duas gravações: primeiro o que entra, depois o que sai. Cada pessoa acompanha um
 // canal por um índice; se a saída chegasse antes da entrada, o canal sumiria por um instante e quem
 // estivesse nele seria tirado da live.
-async function enterThenLeave(enter: Changes, leave: Changes) {
-  if (Object.keys(enter).length) await update(ref(db, 'community'), enter);
-  if (Object.keys(leave).length) await update(ref(db, 'community'), leave);
+async function enterThenLeave(server: Server, enter: Changes, leave: Changes) {
+  if (Object.keys(enter).length) await update(ref(db, server.root), enter);
+  if (Object.keys(leave).length) await update(ref(db, server.root), leave);
 }
+// Para gravar de uma vez em nós do servidor e de fora dele (conta, plataforma): os caminhos do servidor
+// viram caminhos inteiros, a partir da raiz do banco.
+const inServer = (server: Server, changes: Changes): Changes =>
+  Object.fromEntries(Object.entries(changes).map(([path, value]) => [`${server.root}/${path}`, value]));
 
 // roleIds: a categoria já nasce só desses cargos. Quem não é o proprietário é obrigado a informar um
 // cargo de que cuida (as regras recusam categoria aberta a todos criada por outra pessoa).
-export async function createCategory(uid: string, name: string, roleIds: string[] = []) {
+export async function createCategory(server: Server, uid: string, name: string, roleIds: string[] = []) {
   const value = name.trim().slice(0, 32);
   if (value.length < 2) throw Error('Informe um nome de categoria');
-  const id = push(ref(db, 'community/categories')).key;
+  const id = push(ref(db, `${server.root}/categories`)).key;
   if (!id) throw Error('Falha ao criar categoria');
   const order = Date.now();
   const roles = roleIds.slice(0, ROLE_SLOTS);
-  await update(ref(db, 'community'), {
+  await update(ref(db, server.root), {
     [`categories/${id}`]: { name: value, createdAt: Date.now(), createdBy: uid, order },
     // Com cargo, a categoria entra só no índice do cargo; sem cargo, na lista aberta a todos.
     ...(roles.length
@@ -83,21 +88,21 @@ export async function createCategory(uid: string, name: string, roleIds: string[
   });
   return id;
 }
-export async function renameCategory(id: string, name: string) {
+export async function renameCategory(server: Server, id: string, name: string) {
   if (id === DEFAULT_CATEGORY_ID) throw Error('Categoria padrão não pode ser renomeada');
-  await update(ref(db, 'community/categories/' + id), { name: name.trim().slice(0, 32) });
+  await update(ref(db, `${server.root}/categories/` + id), { name: name.trim().slice(0, 32) });
 }
 // roleIds: os cargos em cujo índice a categoria está, até onde esta conta sabe (CommunityData.categoryRoles).
-export async function deleteCategory(id: string, roleIds: string[] = []) {
+export async function deleteCategory(server: Server, id: string, roleIds: string[] = []) {
   if (id === DEFAULT_CATEGORY_ID) throw Error('Categoria padrão não pode ser excluída');
-  await update(ref(db, 'community'), {
+  await update(ref(db, server.root), {
     [`categories/${id}`]: null,
     [`categoryIds/${id}`]: null,
     [`categoryChannels/${id}`]: null,
     ...Object.fromEntries(roleIds.map((roleId) => [`roleCategories/${roleId}/${id}`, null])),
   });
-  await remove(ref(db, 'community/categoryAccess/' + id)).catch(() => {});
-  await remove(ref(db, 'community/categoryRoles/' + id)).catch(() => {});
+  await remove(ref(db, `${server.root}/categoryAccess/` + id)).catch(() => {});
+  await remove(ref(db, `${server.root}/categoryRoles/` + id)).catch(() => {});
 }
 export type Channel = {
   categoryId?: string;
@@ -141,7 +146,7 @@ export const SYSTEM_CHANNELS: Record<string, Channel> = {
     enabled: true,
   },
 };
-export const watchAllChannels = watchList<Channel>('community/channels');
+export const watchAllChannels = watchList<Channel>('channels');
 // Listas inteiras (perfis, fotos, níveis, cargos): só o proprietário lê. Os demais usam watchOne,
 // um item por vez; o que o servidor recusa chega como null.
 export const watchOne = <T>(path: string, cb: (value: T | null) => void) =>
@@ -151,7 +156,7 @@ export const watchOne = <T>(path: string, cb: (value: T | null) => void) =>
     () => cb(null),
   );
 export const watchProfiles = (cb: (profiles: Record<string, Profile>) => void) =>
-  onValue(ref(db, 'community/profiles'), (s) => cb(s.val() || {}));
+  onValue(ref(db, accountPath('profiles')), (s) => cb(s.val() || {}));
 // Servidor de retransmissão (TURN): endereços separados por vírgula, usuário, senha e validade.
 export type TurnConfig = {
   urls: string;
@@ -165,50 +170,50 @@ export type TurnConfig = {
 export const usageMonth = () => new Date().toISOString().slice(0, 7);
 export const watchTurnUsage = (cb: (bytes: number) => void) =>
   onValue(
-    ref(db, `community/turnUsage/${usageMonth()}`),
+    ref(db, platformPath(`turnUsage/${usageMonth()}`)),
     (s) => cb(Number(s.val()) || 0),
     () => cb(0),
   );
 export const loadTurnUsage = () =>
-  get(ref(db, `community/turnUsage/${usageMonth()}`)).then(
+  get(ref(db, platformPath(`turnUsage/${usageMonth()}`))).then(
     (s) => Number(s.val()) || 0,
     () => 0,
   );
 // Soma ao contador do mês (transação: vários apps somando ao mesmo tempo não se perdem).
 export const addTurnUsage = (bytes: number) =>
-  runTransaction(ref(db, `community/turnUsage/${usageMonth()}`), (v) => (Number(v) || 0) + Math.min(bytes, 5e9)).then(
+  runTransaction(ref(db, platformPath(`turnUsage/${usageMonth()}`)), (v) => (Number(v) || 0) + Math.min(bytes, 5e9)).then(
     () => undefined,
   );
 export const watchNetAdmins = (cb: (ids: Record<string, true>) => void) =>
   onValue(
-    ref(db, 'community/netAdmins'),
+    ref(db, platformPath('netAdmins')),
     (s) => cb(s.val() || {}),
     () => cb({}),
   );
 export const setNetAdmin = (uid: string, on: boolean) =>
-  on ? set(ref(db, `community/netAdmins/${uid}`), true) : remove(ref(db, `community/netAdmins/${uid}`));
+  on ? set(ref(db, platformPath(`netAdmins/${uid}`)), true) : remove(ref(db, platformPath(`netAdmins/${uid}`)));
 export const watchTurn = (cb: (turn: TurnConfig | null) => void) =>
   onValue(
-    ref(db, 'community/turn'),
+    ref(db, platformPath('turn')),
     (s) => cb(s.val()),
     () => cb(null),
   );
 export const loadTurn = () =>
-  get(ref(db, 'community/turn')).then(
+  get(ref(db, platformPath('turn'))).then(
     (s) => s.val() as TurnConfig | null,
     () => null,
   );
 export const saveTurn = (turn: Omit<TurnConfig, 'updatedAt'>) =>
-  set(ref(db, 'community/turn'), { ...turn, updatedAt: Date.now() });
-export const removeTurn = () => remove(ref(db, 'community/turn'));
+  set(ref(db, platformPath('turn')), { ...turn, updatedAt: Date.now() });
+export const removeTurn = () => remove(ref(db, platformPath('turn')));
 
 // Fotos de perfil (data URL pequena ou foto da conta Google), por uid.
 export const watchAvatars = (cb: (avatars: Record<string, string>) => void) =>
-  onValue(ref(db, 'community/avatars'), (s) => cb(s.val() || {}));
+  onValue(ref(db, accountPath('avatars')), (s) => cb(s.val() || {}));
 export const setAvatar = (uid: string, photo: string | null) =>
-  photo ? set(ref(db, `community/avatars/${uid}`), photo) : remove(ref(db, `community/avatars/${uid}`));
-export const watchRoles = (cb: (roles: Record<string, CommunityRole>) => void) =>
-  onValue(ref(db, 'community/roles'), (s) => cb(s.val() || {}));
+  photo ? set(ref(db, accountPath(`avatars/${uid}`)), photo) : remove(ref(db, accountPath(`avatars/${uid}`)));
+export const watchRoles = (server: Server, cb: (roles: Record<string, CommunityRole>) => void) =>
+  onValue(ref(db, `${server.root}/roles`), (s) => cb(s.val() || {}));
 export const NICKNAME_MIN = 3;
 export const NICKNAME_MAX = 24;
 export function nicknameError(name: string) {
@@ -229,7 +234,7 @@ export async function saveProfile(uid: string, name: string, extra?: { accent?: 
   const displayName = name.trim();
   const invalid = nicknameError(displayName);
   if (invalid) throw Error(invalid);
-  const p = ref(db, 'community/profiles/' + uid);
+  const p = ref(db, accountPath('profiles/') + uid);
   const old = await get(p);
   await update(p, {
     displayName,
@@ -249,7 +254,7 @@ export const activeCustom = (custom?: CustomStatus | null, now = Date.now()): Cu
 /** Define ou limpa (null) o status personalizado da própria conta. */
 export const setCustomStatus = (uid: string, custom: CustomStatus | null) => {
   const text = custom?.text?.trim().slice(0, CUSTOM_MAX);
-  const node = ref(db, `community/profiles/${uid}/custom`);
+  const node = ref(db, accountPath(`profiles/${uid}/custom`));
   if (!custom || (!text && !custom.emoji)) return remove(node);
   return set(node, {
     ...(text ? { text } : {}),
@@ -258,6 +263,7 @@ export const setCustomStatus = (uid: string, custom: CustomStatus | null) => {
   });
 };
 export async function createChannel(
+  server: Server,
   uid: string,
   name: string,
   description: string,
@@ -265,9 +271,9 @@ export async function createChannel(
 ) {
   const normalized = name.trim().slice(0, 32);
   if (normalized.length < 2) throw Error('Nome do canal muito curto');
-  const id = push(ref(db, 'community/channels')).key;
+  const id = push(ref(db, `${server.root}/channels`)).key;
   if (!id) throw Error('Não foi possível gerar o canal');
-  await update(ref(db, 'community'), {
+  await update(ref(db, server.root), {
     [`channels/${id}`]: {
       name: normalized,
       categoryId,
@@ -281,22 +287,26 @@ export async function createChannel(
   });
   return id;
 }
-export async function editChannel(id: string, fields: Partial<Pick<Channel, 'name' | 'description' | 'enabled'>>) {
-  await update(ref(db, 'community/channels/' + id), fields);
+export async function editChannel(
+  server: Server,
+  id: string,
+  fields: Partial<Pick<Channel, 'name' | 'description' | 'enabled'>>,
+) {
+  await update(ref(db, `${server.root}/channels/` + id), fields);
 }
 // Leva o canal para outra categoria. ownRoles: o canal tem cargo próprio (fica no índice do cargo, não
 // no da categoria, e por isso só o campo muda).
-export async function moveChannel(id: string, from: string, to: string, ownRoles = false) {
+export async function moveChannel(server: Server, id: string, from: string, to: string, ownRoles = false) {
   if (from === to) return;
   const field = { [`channels/${id}/categoryId`]: to };
-  if (ownRoles) return update(ref(db, 'community'), field);
+  if (ownRoles) return update(ref(db, server.root), field);
   try {
-    await update(ref(db, 'community'), { ...field, [`categoryChannels/${to}/${id}`]: true });
+    await update(ref(db, server.root), { ...field, [`categoryChannels/${to}/${id}`]: true });
   } catch {
     // Índice fora do lugar (o app do proprietário acerta sozinho): muda só o canal.
-    return update(ref(db, 'community'), field);
+    return update(ref(db, server.root), field);
   }
-  await update(ref(db, 'community'), { [`categoryChannels/${from}/${id}`]: null }).catch(() => {});
+  await update(ref(db, server.root), { [`categoryChannels/${from}/${id}`]: null }).catch(() => {});
 }
 export const isSystemChannel = (id: string) => id in SYSTEM_CHANNELS;
 /** Canais na ordem da barra: os que vêm com o Nimbo primeiro, depois pela posição (ou pela criação). */
@@ -311,14 +321,14 @@ export const sortChannels = <T extends Pick<Channel, 'order' | 'createdAt'>>(ent
  * Emoji de um canal ou de uma categoria (vazio tira). Os que vêm com o Nimbo não têm nó próprio: o emoji
  * deles fica em `systemIcons`, que só o proprietário grava.
  */
-export const setIcon = (kind: 'channel' | 'category', id: string, icon: string) => {
+export const setIcon = (server: Server, kind: 'channel' | 'category', id: string, icon: string) => {
   const fixed = kind === 'channel' ? isSystemChannel(id) : id === DEFAULT_CATEGORY_ID;
-  const node = ref(db, fixed ? `community/systemIcons/${id}` : `community/${kind === 'channel' ? 'channels' : 'categories'}/${id}/icon`);
+  const node = ref(db, fixed ? `${server.root}/systemIcons/${id}` : `${server.root}/${kind === 'channel' ? 'channels' : 'categories'}/${id}/icon`);
   return icon ? set(node, icon) : remove(node);
 };
-export const watchSystemIcons = (cb: (icons: Record<string, string>) => void) =>
+export const watchSystemIcons = (server: Server, cb: (icons: Record<string, string>) => void) =>
   onValue(
-    ref(db, 'community/systemIcons'),
+    ref(db, `${server.root}/systemIcons`),
     (s) => cb(s.val() || {}),
     () => cb({}),
   );
@@ -349,41 +359,42 @@ function placed(others: Slot[], id: string, index: number): Record<string, numbe
 }
 /** Põe o canal na posição `index` da categoria. `from`: veio de outra, e muda de categoria antes. */
 export async function placeChannel(
+  server: Server,
   id: string,
   categoryId: string,
   others: Slot[],
   index: number,
   from?: { categoryId: string; ownRoles: boolean },
 ) {
-  if (from && from.categoryId !== categoryId) await moveChannel(id, from.categoryId, categoryId, from.ownRoles);
+  if (from && from.categoryId !== categoryId) await moveChannel(server, id, from.categoryId, categoryId, from.ownRoles);
   const slots = Object.entries(placed(others, id, index));
-  await update(ref(db, 'community'), Object.fromEntries(slots.map(([channel, slot]) => [`channels/${channel}/order`, slot])));
+  await update(ref(db, server.root), Object.fromEntries(slots.map(([channel, slot]) => [`channels/${channel}/order`, slot])));
 }
 /** Põe a categoria na posição `index` (a padrão fica sempre em cima). As abertas levam a ordem no índice. */
-export async function placeCategory(id: string, others: Slot[], index: number, categoryRoles: RoleLists) {
+export async function placeCategory(server: Server, id: string, others: Slot[], index: number, categoryRoles: RoleLists) {
   const changes: Changes = {};
   for (const [category, slot] of Object.entries(placed(others, id, index))) {
     changes[`categories/${category}/order`] = slot;
     if (!categoryRoles[category]?.length) changes[`categoryIds/${category}`] = slot;
   }
-  await update(ref(db, 'community'), changes);
+  await update(ref(db, server.root), changes);
 }
 // categoryId e roleIds: onde o canal está nos índices (a categoria dele e os cargos próprios, até onde
 // esta conta sabe).
-export async function deleteChannel(id: string, categoryId = DEFAULT_CATEGORY_ID, roleIds: string[] = []) {
+export async function deleteChannel(server: Server, id: string, categoryId = DEFAULT_CATEGORY_ID, roleIds: string[] = []) {
   if (isSystemChannel(id)) throw Error('Canais padrão não podem ser excluídos');
-  await update(ref(db, 'community'), {
+  await update(ref(db, server.root), {
     [`channels/${id}`]: null,
     [`categoryChannels/${categoryId}/${id}`]: null,
     ...Object.fromEntries(roleIds.map((roleId) => [`roleChannels/${roleId}/${id}`, null])),
   });
-  await remove(ref(db, 'community/channelAccess/' + id)).catch(() => {});
-  await remove(ref(db, 'community/channelRoles/' + id)).catch(() => {});
+  await remove(ref(db, `${server.root}/channelAccess/` + id)).catch(() => {});
+  await remove(ref(db, `${server.root}/channelRoles/` + id)).catch(() => {});
   // A sala do canal (presença, lives, sinalização) não tem mais dono: sem isso as sessões ficam presas.
-  await remove(ref(db, 'rooms/' + id)).catch(() => {});
+  await remove(ref(db, `${server.rooms}/` + id)).catch(() => {});
 }
-export async function assignRole(uid: string, role: CommunityRole) {
-  await set(ref(db, 'community/roles/' + uid), role);
+export async function assignRole(server: Server, uid: string, role: CommunityRole) {
+  await set(ref(db, `${server.root}/roles/` + uid), role);
 }
 
 export type AccessLevel = 'member' | 'admin' | 'owner';
@@ -392,13 +403,13 @@ export const accessLabel: Record<AccessLevel, string> = {
   admin: 'Administradores e proprietário',
   owner: 'Somente proprietário',
 };
-export const watchCategoryAccess = watchList<AccessLevel>('community/categoryAccess');
-export const watchChannelAccess = watchList<AccessLevel>('community/channelAccess');
+export const watchCategoryAccess = watchList<AccessLevel>('categoryAccess');
+export const watchChannelAccess = watchList<AccessLevel>('channelAccess');
 // O nível não mexe em índice nenhum: quem perde ou ganha o acesso só fica sabendo pelo carimbo.
-export const setCategoryAccess = (id: string, level: AccessLevel) =>
-  update(ref(db, 'community'), { [`categoryAccess/${id}`]: level, ...REV });
-export const setChannelAccess = (id: string, level: AccessLevel) =>
-  update(ref(db, 'community'), { [`channelAccess/${id}`]: level, ...REV });
+export const setCategoryAccess = (server: Server, id: string, level: AccessLevel) =>
+  update(ref(db, server.root), { [`categoryAccess/${id}`]: level, ...REV });
+export const setChannelAccess = (server: Server, id: string, level: AccessLevel) =>
+  update(ref(db, server.root), { [`channelAccess/${id}`]: level, ...REV });
 export function canAccess(level: AccessLevel, role: CommunityRole) {
   return level === 'member' || role === 'owner' || (level === 'admin' && role === 'admin');
 }
@@ -419,36 +430,37 @@ export const ROLE_COLORS = [
 ];
 export type RoleLists = Record<string, string[]>;
 const asList = (v: unknown) => Object.values((v as Record<string, string>) || {}).filter(Boolean);
-export const watchRoleDefs = (cb: (v: Record<string, RoleDef>) => void) =>
-  onValue(ref(db, 'community/roleDefs'), (s) => cb(s.val() || {}));
-export const watchMemberRoles = (cb: (v: Record<string, Record<string, true>>) => void) =>
-  onValue(ref(db, 'community/memberRoles'), (s) => cb(s.val() || {}));
-const watchRoleLists = (path: string) => (cb: (v: RoleLists) => void) =>
-  watchList<unknown>(path)((lists) =>
+export const watchRoleDefs = (server: Server, cb: (v: Record<string, RoleDef>) => void) =>
+  onValue(ref(db, `${server.root}/roleDefs`), (s) => cb(s.val() || {}));
+export const watchMemberRoles = (server: Server, cb: (v: Record<string, Record<string, true>>) => void) =>
+  onValue(ref(db, `${server.root}/memberRoles`), (s) => cb(s.val() || {}));
+const watchRoleLists = (list: string) => (server: Server, cb: (v: RoleLists) => void) =>
+  watchList<unknown>(list)(server, (lists) =>
     cb(Object.fromEntries(Object.entries(lists).map(([id, v]) => [id, asList(v)]))),
   );
-export const watchCategoryRoles = watchRoleLists('community/categoryRoles');
-export const watchChannelRoles = watchRoleLists('community/channelRoles');
+export const watchCategoryRoles = watchRoleLists('categoryRoles');
+export const watchChannelRoles = watchRoleLists('channelRoles');
 
-export async function createRole(name: string, color: string) {
-  const id = push(ref(db, 'community/roleDefs')).key!;
-  await set(ref(db, 'community/roleDefs/' + id), { name: name.trim(), color, createdAt: Date.now() });
+export async function createRole(server: Server, name: string, color: string) {
+  const id = push(ref(db, `${server.root}/roleDefs`)).key!;
+  await set(ref(db, `${server.root}/roleDefs/` + id), { name: name.trim(), color, createdAt: Date.now() });
   return id;
 }
-export const updateRole = (id: string, fields: Partial<Pick<RoleDef, 'name' | 'color'>>) =>
-  update(ref(db, 'community/roleDefs/' + id), fields);
+export const updateRole = (server: Server, id: string, fields: Partial<Pick<RoleDef, 'name' | 'color'>>) =>
+  update(ref(db, `${server.root}/roleDefs/` + id), fields);
 // O cargo de alguém fica em dois lugares, gravados juntos: memberRoles (o que as regras consultam) e
 // roleMembers (cargo → pessoas, que os colegas do mesmo grupo leem).
-export const setMemberRole = (uid: string, roleId: string, on: boolean) =>
-  update(ref(db, 'community'), {
+export const setMemberRole = (server: Server, uid: string, roleId: string, on: boolean) =>
+  update(ref(db, server.root), {
     [`memberRoles/${uid}/${roleId}`]: on ? true : null,
     [`roleMembers/${roleId}/${uid}`]: on ? true : null,
   });
-export const watchRoleMembers = (cb: (v: Record<string, Record<string, true>>) => void) =>
-  onValue(ref(db, 'community/roleMembers'), (s) => cb(s.val() || {}));
+export const watchRoleMembers = (server: Server, cb: (v: Record<string, Record<string, true>>) => void) =>
+  onValue(ref(db, `${server.root}/roleMembers`), (s) => cb(s.val() || {}));
 // Acerta roleMembers quando ele sai do lugar (cargo dado por uma versão antiga do app ou direto no
 // console do Firebase). Só o proprietário consegue gravar.
 export async function repairRoleMembers(
+  server: Server,
   memberRoles: Record<string, Record<string, true>>,
   roleMembers: Record<string, Record<string, true>>,
 ) {
@@ -459,12 +471,12 @@ export async function repairRoleMembers(
   for (const [roleId, members] of Object.entries(roleMembers))
     for (const uid of Object.keys(members))
       if (!memberRoles[uid]?.[roleId]) changes[`roleMembers/${roleId}/${uid}`] = null;
-  if (Object.keys(changes).length) await update(ref(db, 'community'), changes);
+  if (Object.keys(changes).length) await update(ref(db, server.root), changes);
 }
 // Cargos de uma categoria (só o proprietário grava). previous: os cargos de antes; order: a ordem da
 // categoria, para ela voltar à lista aberta quando ficar sem cargo. O índice acompanha: com cargo, a
 // categoria fica só no índice de cada cargo; sem cargo, na lista aberta a todos.
-export async function setCategoryRoles(id: string, roleIds: string[], previous: string[] = [], order = 0) {
+export async function setCategoryRoles(server: Server, id: string, roleIds: string[], previous: string[] = [], order = 0) {
   const next = roleIds.slice(0, ROLE_SLOTS);
   const enter: Changes = { [`categoryRoles/${id}`]: next.length ? next : null };
   const leave: Changes = {};
@@ -474,10 +486,11 @@ export async function setCategoryRoles(id: string, roleIds: string[], previous: 
   if (id === DEFAULT_CATEGORY_ID) Object.assign(enter, REV);
   else if (next.length) leave[`categoryIds/${id}`] = null;
   else enter[`categoryIds/${id}`] = order;
-  await enterThenLeave(enter, leave);
+  await enterThenLeave(server, enter, leave);
 }
 // Cargos próprios de um canal. categoryId: a categoria dele, de cujo índice ele sai ao ganhar um cargo.
 export async function setChannelRoles(
+  server: Server,
   id: string,
   roleIds: string[],
   previous: string[] = [],
@@ -491,12 +504,13 @@ export async function setChannelRoles(
   if (isSystemChannel(id)) Object.assign(enter, REV);
   else if (next.length) leave[`categoryChannels/${categoryId}/${id}`] = null;
   else enter[`categoryChannels/${categoryId}/${id}`] = true;
-  await enterThenLeave(enter, leave);
+  await enterThenLeave(server, enter, leave);
 }
 // Acerta os índices quando eles saem do lugar (algo gravado por uma versão antiga do app ou direto no
 // console do Firebase). Só o proprietário lê tudo e consegue gravar. Recebe o que está no banco:
 // categorias e canais sem os padrões do app.
 export async function repairIndexes(
+  server: Server,
   categories: Record<string, Category>,
   channels: Record<string, Channel>,
   categoryRoles: RoleLists,
@@ -519,11 +533,12 @@ export async function repairIndexes(
   const leave: Changes = {};
   for (const [path, value] of Object.entries(want)) if (!have.has(path)) enter[path] = value;
   for (const path of have) if (!(path in want)) leave[path] = null;
-  await enterThenLeave(enter, leave);
+  await enterThenLeave(server, enter, leave);
 }
 // Excluir um cargo também o tira das pessoas e das categorias/canais. O que era só dele volta a ficar
 // aberto, e por isso entra nos índices abertos antes de o cargo sair (ver enterThenLeave).
 export async function deleteRole(
+  server: Server,
   id: string,
   memberRoles: Record<string, Record<string, true>>,
   categoryRoles: RoleLists,
@@ -543,7 +558,7 @@ export async function deleteRole(
     [`roleChannels/${id}`]: null,
   };
   // O convite do cargo e as gerências dele saem junto.
-  const invite = await get(ref(db, `community/roleInvites/${id}`)).then(
+  const invite = await get(ref(db, `${server.root}/roleInvites/${id}`)).then(
     (s) => (typeof s.val() === 'string' ? (s.val() as string) : ''),
     () => '',
   );
@@ -566,7 +581,7 @@ export async function deleteRole(
     else if (!rest.length && channels[target])
       enter[`categoryChannels/${channels[target].categoryId || DEFAULT_CATEGORY_ID}/${target}`] = true;
   }
-  await enterThenLeave(enter, changes);
+  await enterThenLeave(server, enter, changes);
 }
 
 export type AccessData = {
@@ -611,17 +626,17 @@ export function visibleChannelNames(memberId: string, data: AccessData) {
 
 // invite/roleId: o pedido veio pelo convite de um cargo. name: o nome da conta Google.
 export type AccessRequest = { email: string; createdAt: number; name?: string; invite?: string; roleId?: string };
-export const watchApproval = (uid: string, cb: (approved: boolean) => void, onError: (e: Error) => void) =>
-  onValue(ref(db, 'community/approved/' + uid), (s) => cb(s.val() === true), onError);
-export const requestAccess = (uid: string, email: string) =>
-  set(ref(db, 'community/requests/' + uid), { email, createdAt: Date.now() });
-export const watchRequests = (cb: (v: Record<string, AccessRequest>) => void, onError: (e: Error) => void) =>
-  onValue(ref(db, 'community/requests'), (s) => cb(s.val() || {}), onError);
-export const watchApprovedMembers = (cb: (v: Record<string, boolean>) => void, onError: (e: Error) => void) =>
-  onValue(ref(db, 'community/approved'), (s) => cb(s.val() || {}), onError);
+export const watchApproval = (server: Server, uid: string, cb: (approved: boolean) => void, onError: (e: Error) => void) =>
+  onValue(ref(db, `${server.root}/approved/` + uid), (s) => cb(s.val() === true), onError);
+export const requestAccess = (server: Server, uid: string, email: string) =>
+  set(ref(db, `${server.root}/requests/` + uid), { email, createdAt: Date.now() });
+export const watchRequests = (server: Server, cb: (v: Record<string, AccessRequest>) => void, onError: (e: Error) => void) =>
+  onValue(ref(db, `${server.root}/requests`), (s) => cb(s.val() || {}), onError);
+export const watchApprovedMembers = (server: Server, cb: (v: Record<string, boolean>) => void, onError: (e: Error) => void) =>
+  onValue(ref(db, `${server.root}/approved`), (s) => cb(s.val() || {}), onError);
 // Aprova já nos grupos escolhidos. Quem entra começa do zero: nível e cargos que tenham sobrado de uma
 // passagem anterior não voltam (o índice roleMembers é acertado pelo repairRoleMembers do proprietário).
-export async function approveMember(uid: string, roleIds: string[] = [], requestedRole = '') {
+export async function approveMember(server: Server, uid: string, roleIds: string[] = [], requestedRole = '') {
   const changes: Record<string, unknown> = {
     [`approved/${uid}`]: true,
     [`roles/${uid}`]: null,
@@ -629,54 +644,56 @@ export async function approveMember(uid: string, roleIds: string[] = [], request
   };
   for (const id of roleIds) changes[`roleMembers/${id}/${uid}`] = true;
   if (requestedRole) changes[`roleRequests/${requestedRole}/${uid}`] = null;
-  await update(ref(db, 'community'), changes);
-  await remove(ref(db, 'community/requests/' + uid)).catch(() => {});
+  await update(ref(db, server.root), changes);
+  await remove(ref(db, `${server.root}/requests/` + uid)).catch(() => {});
 }
-export const rejectRequest = (uid: string, requestedRole = '') =>
-  update(ref(db, 'community'), {
+export const rejectRequest = (server: Server, uid: string, requestedRole = '') =>
+  update(ref(db, server.root), {
     [`requests/${uid}`]: null,
     ...(requestedRole ? { [`roleRequests/${requestedRole}/${uid}`]: null } : {}),
   });
 // Revogar tira tudo o que dava acesso: aprovação, nível, cargos e a permissão de rede. Nome e foto ficam.
-export const revokeMember = (uid: string, roles: Record<string, true> = {}) =>
-  update(ref(db, 'community'), {
-    [`approved/${uid}`]: null,
-    [`roles/${uid}`]: null,
-    [`netAdmins/${uid}`]: null,
-    [`managers/${uid}`]: null,
-    [`memberRoles/${uid}`]: null,
-    ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
+export const revokeMember = (server: Server, uid: string, roles: Record<string, true> = {}) =>
+  update(ref(db), {
+    ...inServer(server, {
+      [`approved/${uid}`]: null,
+      [`roles/${uid}`]: null,
+      [`managers/${uid}`]: null,
+      [`memberRoles/${uid}`]: null,
+      ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
+    }),
+    [platformPath(`netAdmins/${uid}`)]: null,
   });
 // Prévias das lives de uma pessoa num canal (uma leitura só, quando o mouse passa em cima dela).
-export const loadPreviews = (roomId: string, uid: string) =>
-  get(ref(db, `rooms/${roomId}/previews/${uid}`)).then(
+export const loadPreviews = (server: Server, roomId: string, uid: string) =>
+  get(ref(db, `${server.rooms}/${roomId}/previews/${uid}`)).then(
     (s) => (s.val() || {}) as Record<string, unknown>,
     () => ({}) as Record<string, unknown>,
   );
 // Limpa uma sessão abandonada (ex.: navegador fechado antes do onDisconnect ser registrado).
-export async function removeRoomSession(roomId: string, uid: string) {
-  await remove(ref(db, `rooms/${roomId}/streams/${uid}`));
-  await remove(ref(db, `rooms/${roomId}/watching/${uid}`)).catch(() => {});
-  await remove(ref(db, `rooms/${roomId}/previews/${uid}`)).catch(() => {});
-  await remove(ref(db, `rooms/${roomId}/members/${uid}`));
+export async function removeRoomSession(server: Server, roomId: string, uid: string) {
+  await remove(ref(db, `${server.rooms}/${roomId}/streams/${uid}`));
+  await remove(ref(db, `${server.rooms}/${roomId}/watching/${uid}`)).catch(() => {});
+  await remove(ref(db, `${server.rooms}/${roomId}/previews/${uid}`)).catch(() => {});
+  await remove(ref(db, `${server.rooms}/${roomId}/members/${uid}`));
 }
 
 /**
  * Ordem da equipe a quem está num canal: sair dele (sem `to`) ou ir para outro. Quem cumpre é o app da
  * própria pessoa (LiveRoom), que só entra onde ela tem acesso.
  */
-export const orderMember = (roomId: string, uid: string, by: string, to?: string) =>
-  set(ref(db, `rooms/${roomId}/orders/${uid}`), { by, at: serverTimestamp(), ...(to ? { to } : {}) });
+export const orderMember = (server: Server, roomId: string, uid: string, by: string, to?: string) =>
+  set(ref(db, `${server.rooms}/${roomId}/orders/${uid}`), { by, at: serverTimestamp(), ...(to ? { to } : {}) });
 /** Desconecta alguém do canal. Se o app da pessoa não sair em 3 s (sessão travada), a sessão é removida. */
-export async function disconnectMember(roomId: string, uid: string, by: string) {
-  await orderMember(roomId, uid, by);
+export async function disconnectMember(server: Server, roomId: string, uid: string, by: string) {
+  await orderMember(server, roomId, uid, by);
   await new Promise((done) => setTimeout(done, 3000));
-  const still = await get(ref(db, `rooms/${roomId}/members/${uid}`)).then(
+  const still = await get(ref(db, `${server.rooms}/${roomId}/members/${uid}`)).then(
     (s) => s.exists(),
     () => false,
   );
-  if (still) await removeRoomSession(roomId, uid);
-  await remove(ref(db, `rooms/${roomId}/orders/${uid}`)).catch(() => {});
+  if (still) await removeRoomSession(server, roomId, uid);
+  await remove(ref(db, `${server.rooms}/${roomId}/orders/${uid}`)).catch(() => {});
 }
 
 export const roleLabel: Record<CommunityRole, string> = {
@@ -697,16 +714,16 @@ export const roleLabel: Record<CommunityRole, string> = {
 export type ManagerPerms = { accept?: true; members?: true };
 /** Gerências por pessoa: `managers[uid][cargo]`. */
 export type Managers = Record<string, Record<string, ManagerPerms>>;
-export const watchManagers = (cb: (v: Managers) => void) =>
+export const watchManagers = (server: Server, cb: (v: Managers) => void) =>
   onValue(
-    ref(db, 'community/managers'),
+    ref(db, `${server.root}/managers`),
     (s) => cb(s.val() || {}),
     () => cb({}),
   );
-export const setManager = (uid: string, roleId: string, perms: ManagerPerms | null) => {
+export const setManager = (server: Server, uid: string, roleId: string, perms: ManagerPerms | null) => {
   const on = Boolean(perms && (perms.accept || perms.members));
   // Quem cuida de um grupo faz parte dele: sem o cargo, não veria os canais nem as pessoas que administra.
-  return update(ref(db, 'community'), {
+  return update(ref(db, server.root), {
     [`managers/${uid}/${roleId}`]: on ? perms : null,
     ...(on ? { [`memberRoles/${uid}/${roleId}`]: true, [`roleMembers/${roleId}/${uid}`]: true } : {}),
   });
@@ -735,7 +752,7 @@ export const STATUS_LABEL: Record<Status, string> = {
 };
 export const watchStatus = (uid: string, cb: (status: Status) => void) =>
   onValue(
-    ref(db, `community/prefs/${uid}/status`),
+    ref(db, accountPath(`prefs/${uid}/status`)),
     (s) => {
       const v = s.val();
       cb(v === 'idle' || v === 'dnd' || v === 'invisible' ? v : 'online');
@@ -747,35 +764,35 @@ export const watchStatus = (uid: string, cb: (status: Status) => void) =>
  * estava, igual a quando a pessoa fecha o Nimbo (apagá-la junto com a sessão denunciaria a troca).
  */
 export const setStatus = (uid: string, status: Status) =>
-  update(ref(db, 'community'), {
-    [`prefs/${uid}/status`]: status === 'online' ? null : status,
-    ...(status === 'invisible' ? {} : { [`presence/${uid}/status`]: status === 'online' ? null : status }),
+  update(ref(db), {
+    [accountPath(`prefs/${uid}/status`)]: status === 'online' ? null : status,
+    ...(status === 'invisible' ? {} : { [accountPath(`presence/${uid}/status`)]: status === 'online' ? null : status }),
   });
 /**
  * Marca de ausente posta pelo "ausente automático" (hooks/useAutoIdle): só a marca pública muda, a escolha
  * da pessoa em `prefs` continua "online".
  */
 export const setAutoIdle = (uid: string, idle: boolean) => {
-  const mark = ref(db, `community/presence/${uid}/status`);
+  const mark = ref(db, accountPath(`presence/${uid}/status`));
   return idle ? set(mark, 'idle') : remove(mark);
 };
 export const watchIdleMark = (uid: string, cb: (idle: boolean) => void) =>
   onValue(
-    ref(db, `community/presence/${uid}/status`),
+    ref(db, accountPath(`presence/${uid}/status`)),
     (s) => cb(s.val() === 'idle'),
     () => cb(false),
   );
 export const watchPresenceList = (cb: (v: Record<string, Presence>) => void) =>
   onValue(
-    ref(db, 'community/presence'),
+    ref(db, accountPath('presence')),
     (s) => cb(Object.fromEntries(Object.entries((s.val() || {}) as Record<string, PresenceNode>).map(([id, v]) => [id, toPresence(v)]))),
     () => cb({}),
   );
 /** Marca esta sessão como online enquanto a conexão durar. Devolve como parar (sair da conta, ficar invisível). */
 export function startPresence(uid: string) {
   const sid = Math.random().toString(36).slice(2, 12);
-  const session = ref(db, `community/presence/${uid}/sessions/${sid}`);
-  const seen = ref(db, `community/presence/${uid}/seen`);
+  const session = ref(db, accountPath(`presence/${uid}/sessions/${sid}`));
+  const seen = ref(db, accountPath(`presence/${uid}/seen`));
   // Parou antes de a marca de online ser gravada (saiu da conta logo ao entrar): não grava mais.
   let stopped = false;
   const off = onValue(ref(db, '.info/connected'), (snap) => {
@@ -802,47 +819,52 @@ export function startPresence(uid: string) {
 }
 
 /** Apelido dado pelo proprietário: aparece no lugar do nome que a pessoa escolheu. */
-export const watchNicks = (cb: (v: Record<string, string>) => void) =>
+export const watchNicks = (server: Server, cb: (v: Record<string, string>) => void) =>
   onValue(
-    ref(db, 'community/nicks'),
+    ref(db, `${server.root}/nicks`),
     (s) => cb(s.val() || {}),
     () => cb({}),
   );
-export const setNick = (uid: string, name: string | null) =>
-  name && name.trim() ? set(ref(db, `community/nicks/${uid}`), name.trim()) : remove(ref(db, `community/nicks/${uid}`));
+export const setNick = (server: Server, uid: string, name: string | null) =>
+  name && name.trim()
+    ? set(ref(db, `${server.root}/nicks/${uid}`), name.trim())
+    : remove(ref(db, `${server.root}/nicks/${uid}`));
 
 /** Banidos da comunidade (só o proprietário lê e grava). */
 export type Ban = { at: number; name?: string };
-export const watchBanned = (cb: (v: Record<string, Ban>) => void) =>
+export const watchBanned = (server: Server, cb: (v: Record<string, Ban>) => void) =>
   onValue(
-    ref(db, 'community/banned'),
+    ref(db, `${server.root}/banned`),
     (s) => cb(s.val() || {}),
     () => cb({}),
   );
 // Banir tira tudo o que dava acesso, como revogar, e impede a pessoa de pedir a entrada de novo.
-export const banMember = (uid: string, name: string, roles: Record<string, true> = {}) =>
-  update(ref(db, 'community'), {
-    [`banned/${uid}`]: { at: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) },
-    [`approved/${uid}`]: null,
-    [`roles/${uid}`]: null,
-    [`netAdmins/${uid}`]: null,
-    [`managers/${uid}`]: null,
-    [`memberRoles/${uid}`]: null,
-    [`requests/${uid}`]: null,
-    ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
+export const banMember = (server: Server, uid: string, name: string, roles: Record<string, true> = {}) =>
+  update(ref(db), {
+    ...inServer(server, {
+      [`banned/${uid}`]: { at: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) },
+      [`approved/${uid}`]: null,
+      [`roles/${uid}`]: null,
+      [`managers/${uid}`]: null,
+      [`memberRoles/${uid}`]: null,
+      [`requests/${uid}`]: null,
+      ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
+    }),
+    [platformPath(`netAdmins/${uid}`)]: null,
   });
-export const unbanMember = (uid: string) => remove(ref(db, `community/banned/${uid}`));
+export const unbanMember = (server: Server, uid: string) => remove(ref(db, `${server.root}/banned/${uid}`));
 /** Tira a pessoa de um cargo e impede que ela peça para entrar nele de novo (gerente do cargo ou proprietário). */
-export const blockFromRole = (uid: string, roleId: string) =>
-  update(ref(db, 'community'), {
+export const blockFromRole = (server: Server, uid: string, roleId: string) =>
+  update(ref(db, server.root), {
     [`memberRoles/${uid}/${roleId}`]: null,
     [`roleMembers/${roleId}/${uid}`]: null,
     [`roleBans/${roleId}/${uid}`]: Date.now(),
   });
-export const unblockFromRole = (uid: string, roleId: string) => remove(ref(db, `community/roleBans/${roleId}/${uid}`));
-export const watchRoleBlocks = (roleId: string, cb: (v: Record<string, number>) => void) =>
+export const unblockFromRole = (server: Server, uid: string, roleId: string) =>
+  remove(ref(db, `${server.root}/roleBans/${roleId}/${uid}`));
+export const watchRoleBlocks = (server: Server, roleId: string, cb: (v: Record<string, number>) => void) =>
   onValue(
-    ref(db, `community/roleBans/${roleId}`),
+    ref(db, `${server.root}/roleBans/${roleId}`),
     (s) => cb(s.val() || {}),
     () => cb({}),
   );
@@ -854,24 +876,24 @@ const newInviteCode = () => {
   const bytes = crypto.getRandomValues(new Uint8Array(12));
   return Array.from(bytes, (b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
 };
-export const watchRoleInvite = (roleId: string, cb: (code: string) => void) =>
+export const watchRoleInvite = (server: Server, roleId: string, cb: (code: string) => void) =>
   onValue(
-    ref(db, `community/roleInvites/${roleId}`),
+    ref(db, `${server.root}/roleInvites/${roleId}`),
     (s) => cb(typeof s.val() === 'string' ? s.val() : ''),
     () => cb(''),
   );
 // Gera um convite novo para o cargo; o anterior (se houver) deixa de valer na mesma gravação.
-export async function renewInvite(roleId: string, uid: string, previous = '') {
+export async function renewInvite(server: Server, roleId: string, uid: string, previous = '') {
   const code = newInviteCode();
-  await update(ref(db, 'community'), {
+  await update(ref(db, server.root), {
     [`invites/${code}`]: { roleId, createdBy: uid, createdAt: Date.now() },
     [`roleInvites/${roleId}`]: code,
     ...(previous ? { [`invites/${previous}`]: null } : {}),
   });
   return code;
 }
-export const revokeInvite = (roleId: string, code: string) =>
-  update(ref(db, 'community'), { [`invites/${code}`]: null, [`roleInvites/${roleId}`]: null });
+export const revokeInvite = (server: Server, roleId: string, code: string) =>
+  update(ref(db, server.root), { [`invites/${code}`]: null, [`roleInvites/${roleId}`]: null });
 // O convite que a pessoa abriu fica guardado até o pedido ser enviado (o login passa por outra página).
 export function rememberInvite() {
   try {
@@ -891,15 +913,15 @@ export function forgetInvite() {
 }
 
 /** Para qual cargo é um convite ('' se o código não vale mais). */
-export const inviteRole = (code: string) =>
-  get(ref(db, `community/invites/${code}/roleId`)).then(
+export const inviteRole = (server: Server, code: string) =>
+  get(ref(db, `${server.root}/invites/${code}/roleId`)).then(
     (s) => (typeof s.val() === 'string' ? (s.val() as string) : ''),
     () => '',
   );
 
 /** Esta conta já tem o cargo? Lido direto do banco: é o que decide se um convite ainda vale um pedido. */
-export const hasRoleNow = (uid: string, roleId: string) =>
-  get(ref(db, `community/memberRoles/${uid}/${roleId}`)).then(
+export const hasRoleNow = (server: Server, uid: string, roleId: string) =>
+  get(ref(db, `${server.root}/memberRoles/${uid}/${roleId}`)).then(
     (s) => s.val() === true,
     () => false,
   );
@@ -908,13 +930,20 @@ export const hasRoleNow = (uid: string, roleId: string) =>
 export type RoleRequest = { email: string; createdAt: number; name?: string };
 // plain: sem convite válido, o pedido vai só para o proprietário. Quem já é membro passa false: um
 // convite recusado (grupo que bloqueou a pessoa, código velho) não vira pedido solto na fila do dono.
-export async function requestAccessWith(uid: string, email: string, name: string, invite: string, plain = true) {
+export async function requestAccessWith(
+  server: Server,
+  uid: string,
+  email: string,
+  name: string,
+  invite: string,
+  plain = true,
+) {
   const base = { email, createdAt: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) };
   if (invite) {
-    const roleId = await inviteRole(invite);
+    const roleId = await inviteRole(server, invite);
     if (roleId) {
       // Convite válido: o pedido vai para o proprietário e para a fila do cargo, de uma vez.
-      const sent = await update(ref(db, 'community'), {
+      const sent = await update(ref(db, server.root), {
         [`requests/${uid}`]: { ...base, invite, roleId },
         [`roleRequests/${roleId}/${uid}`]: base,
       }).then(
@@ -928,35 +957,36 @@ export async function requestAccessWith(uid: string, email: string, name: string
   // Sem convite nesta sessão: um pedido que já existe fica como está. O convite pode ter sido aberto
   // em outro lugar (no navegador, e agora a pessoa entrou pelo app): regravar apagaria o cargo pedido,
   // e quem cuida do grupo não conseguiria mais aprovar.
-  const current = await get(ref(db, 'community/requests/' + uid)).then(
+  const current = await get(ref(db, `${server.root}/requests/` + uid)).then(
     (s) => s.val() as { roleId?: unknown } | null,
     () => null,
   );
   if (current) return typeof current.roleId === 'string' ? current.roleId : '';
-  await set(ref(db, 'community/requests/' + uid), base);
+  await set(ref(db, `${server.root}/requests/` + uid), base);
   return '';
 }
-export const watchRoleRequests = (roleId: string, cb: (v: Record<string, RoleRequest>) => void) =>
+export const watchRoleRequests = (server: Server, roleId: string, cb: (v: Record<string, RoleRequest>) => void) =>
   onValue(
-    ref(db, `community/roleRequests/${roleId}`),
+    ref(db, `${server.root}/roleRequests/${roleId}`),
     (s) => cb(s.val() || {}),
     () => cb({}),
   );
 // Aprovação por quem aceita pedidos de um cargo: a pessoa entra só naquele cargo.
-export const approveIntoRole = (uid: string, roleId: string) =>
-  update(ref(db, 'community'), {
+export const approveIntoRole = (server: Server, uid: string, roleId: string) =>
+  update(ref(db, server.root), {
     [`approved/${uid}`]: true,
     [`memberRoles/${uid}/${roleId}`]: true,
     [`roleMembers/${roleId}/${uid}`]: true,
     [`roleRequests/${roleId}/${uid}`]: null,
     [`requests/${uid}`]: null,
   });
-export const rejectRoleRequest = (uid: string, roleId: string) =>
-  update(ref(db, 'community'), { [`roleRequests/${roleId}/${uid}`]: null, [`requests/${uid}`]: null });
+export const rejectRoleRequest = (server: Server, uid: string, roleId: string) =>
+  update(ref(db, server.root), { [`roleRequests/${roleId}/${uid}`]: null, [`requests/${uid}`]: null });
 
 // Fecha a comunidade num cargo: quem já é membro entra nele, e toda categoria que estava aberta a
 // todos passa a ser só dele. É o passo que deixa o que existe hoje invisível para quem chegar depois.
 export async function lockIntoRole(
+  server: Server,
   roleId: string,
   memberIds: string[],
   categoryIds: string[],
@@ -975,5 +1005,5 @@ export async function lockIntoRole(
     if (id === DEFAULT_CATEGORY_ID) Object.assign(enter, REV);
     else leave[`categoryIds/${id}`] = null;
   }
-  await enterThenLeave(enter, leave);
+  await enterThenLeave(server, enter, leave);
 }

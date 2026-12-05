@@ -331,6 +331,8 @@ export class LiveRoom {
   constructor(
     private db: Database,
     private uid: string,
+    // Onde ficam as salas do servidor deste canal (Server.rooms).
+    private rooms: string,
     readonly room: string,
     private onChange: (snapshot: LiveSnapshot) => void,
     // fatal = o acesso ao canal foi perdido (permissão revogada ou canal removido).
@@ -340,7 +342,7 @@ export class LiveRoom {
   ) {}
 
   private path(suffix: string) {
-    return ref(this.db, `rooms/${this.room}/${suffix}`);
+    return ref(this.db, `${this.rooms}/${this.room}/${suffix}`);
   }
   private get memberRef() {
     return this.path(`members/${this.uid}`);
@@ -410,7 +412,7 @@ export class LiveRoom {
     const removals: Record<string, null> = {};
     for (const [sender, msgs] of Object.entries(inbox || {}))
       for (const id of Object.keys(msgs || {})) removals[`signals/${this.uid}/${sender}/${id}`] = null;
-    if (Object.keys(removals).length) await update(ref(this.db, `rooms/${this.room}`), removals);
+    if (Object.keys(removals).length) await update(ref(this.db, `${this.rooms}/${this.room}`), removals);
   }
 
   // O onDisconnect é registrado antes da escrita para que uma queda logo após entrar não deixe sessão órfã.

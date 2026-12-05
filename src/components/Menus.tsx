@@ -28,6 +28,7 @@ import {
 } from '../community';
 import type { CommunityData } from '../hooks/useCommunity';
 import { BELL_LABEL } from '../lib/liveAlerts';
+import type { Server } from '../lib/paths';
 import type { MenuItem } from '../ui/ContextMenu';
 import type { SettingsTarget } from './ChannelSettings';
 
@@ -62,10 +63,16 @@ export type MenuActions = {
 
 // Itens do menu, montados a cada desenho com os dados atuais (marcar um cargo atualiza a caixa sem
 // fechar o menu). Cargos só existem para o proprietário: para os demais, nada sobre eles aparece.
-export function menuItems(target: MenuTarget, uid: string, data: CommunityData, act: MenuActions): MenuItem[] {
+export function menuItems(
+  server: Server,
+  target: MenuTarget,
+  uid: string,
+  data: CommunityData,
+  act: MenuActions,
+): MenuItem[] {
   const owner = data.roles[uid] === 'owner';
   const staff = isStaff(data.roles[uid] || 'member');
-  if (target.kind === 'member') return memberItems(target, uid, data, act, owner, staff);
+  if (target.kind === 'member') return memberItems(server, target, uid, data, act, owner, staff);
   if (!staff) return [];
   if (target.kind === 'channel') {
     const channel = data.channels[target.id];
@@ -120,6 +127,7 @@ export function menuItems(target: MenuTarget, uid: string, data: CommunityData, 
 }
 
 function memberItems(
+  server: Server,
   target: Extract<MenuTarget, { kind: 'member' }>,
   uid: string,
   data: CommunityData,
@@ -201,7 +209,7 @@ function memberItems(
         color: def.color,
         checked: on,
         onSelect: () =>
-          void setMemberRole(memberId, roleId, !on).then(
+          void setMemberRole(server, memberId, roleId, !on).then(
             () => act.toast.success(on ? `${def.name} removido de ${name}` : `${name} agora é ${def.name}`),
             act.toast.error,
           ),
@@ -219,7 +227,7 @@ function memberItems(
         checked: (level || 'member') === value,
         onSelect: () =>
           (level || 'member') !== value &&
-          void assignRole(memberId, value).then(() => act.toast.success(`${name} agora é ${label.toLowerCase()}`), act.toast.error),
+          void assignRole(server, memberId, value).then(() => act.toast.success(`${name} agora é ${label.toLowerCase()}`), act.toast.error),
       });
     items.push(
       { kind: 'separator' },

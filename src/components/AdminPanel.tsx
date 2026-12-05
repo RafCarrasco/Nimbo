@@ -42,7 +42,8 @@ import {
   sortCategories,
   sortChannels,
 } from '../community';
-import type { CommunityData } from '../hooks/useCommunity';
+import { useServer } from '../hooks/useServer';
+import { usePeople, type CommunityData } from '../hooks/useCommunity';
 import type { SettingsTarget } from './ChannelSettings';
 import { RoleEditor } from './RoleEditor';
 import { GroupAdmin } from './GroupAdmin';
@@ -72,6 +73,7 @@ export function AdminPanel({
   onCreateChannel: (categoryId: string) => void;
   initialTab?: Tab;
 }) {
+  const server = useServer();
   const owner = data.roles[uid] === 'owner';
   const staff = isStaff(data.roles[uid] || 'member');
   const network = owner || Boolean(data.netAdmins[uid]);
@@ -93,12 +95,14 @@ export function AdminPanel({
   useEffect(() => {
     if (!owner) return;
     const offs = [
-      watchRequests(setRequests, toast.error),
-      watchApprovedMembers(setApproved, toast.error),
-      watchBanned(setBanned),
+      watchRequests(server, setRequests, toast.error),
+      watchApprovedMembers(server, setApproved, toast.error),
+      watchBanned(server, setBanned),
     ];
     return () => offs.forEach((off) => off());
-  }, [owner, toast]);
+  }, [server, owner, toast]);
+  // Nome e foto de quem foi banido: a tela só acompanha as pessoas aprovadas e as que estão nos canais.
+  const outsiders = usePeople(server, Object.keys(banned), owner);
 
   const run = async (key: string, action: () => Promise<unknown>, success: string) => {
     setBusy(key);
@@ -215,7 +219,7 @@ export function AdminPanel({
               <button
                 className="button ghost"
                 disabled={busy !== ''}
-                onClick={() => void run('reject:' + id, () => rejectRequest(id, request.roleId), 'Solicitação recusada')}
+                onClick={() => void run('reject:' + id, () => rejectRequest(server, id, request.roleId), 'Solicitação recusada')}
               >
                 Recusar
               </button>
@@ -227,6 +231,7 @@ export function AdminPanel({
                     'approve:' + id,
                     () =>
                       approveMember(
+                        server,
                         id,
                         chosen.map(([roleId]) => roleId),
                         request.roleId,
@@ -293,7 +298,7 @@ export function AdminPanel({
                               onClick={() =>
                                 void run(
                                   'mrole:' + id,
-                                  () => setMemberRole(id, roleId, !on),
+                                  () => setMemberRole(server, id, roleId, !on),
                                   on ? `${def.name} removido de ${name}` : `${name} agora é ${def.name}`,
                                 )
                               }
@@ -316,7 +321,7 @@ export function AdminPanel({
                       onChange={(e) =>
                         void run(
                           'role:' + id,
-                          () => assignRole(id, e.target.value as CommunityRole),
+                          () => assignRole(server, id, e.target.value as CommunityRole),
                           'Nível atualizado',
                         )
                       }
@@ -339,7 +344,7 @@ export function AdminPanel({
                         if (ok)
                           await run(
                             'revoke:' + id,
-                            () => revokeMember(id, data.memberRoles[id]),
+                            () => revokeMember(server, id, data.memberRoles[id]),
                             'Acesso revogado',
                           );
                       }}
@@ -370,10 +375,10 @@ export function AdminPanel({
           <span className="option-label">BANIDOS ({Object.keys(banned).length})</span>
           <p className="muted admin-note">Quem está aqui não consegue pedir para entrar. Desbanir só devolve o direito de pedir.</p>
           {Object.entries(banned).map(([id, ban]) => {
-            const name = data.profiles[id]?.displayName || ban.name || 'Pessoa';
+            const name = (data.profiles[id] || outsiders.profiles[id])?.displayName || ban.name || 'Pessoa';
             return (
               <div className="admin-row" key={id}>
-                <Avatar photo={data.avatars[id]} name={name} />
+                <Avatar photo={data.avatars[id] || outsiders.avatars[id]} name={name} />
                 <div className="admin-row-text">
                   <strong>{name}</strong>
                   <small className="muted">Banido em {new Date(ban.at).toLocaleString('pt-BR')}</small>
@@ -381,7 +386,7 @@ export function AdminPanel({
                 <button
                   className="button ghost"
                   disabled={busy !== ''}
-                  onClick={() => void run('unban:' + id, () => unbanMember(id), `${name} pode pedir para entrar de novo`)}
+                  onClick={() => void run('unban:' + id, () => unbanMember(server, id), `${name} pode pedir para entrar de novo`)}
                 >
                   Desbanir
                 </button>
@@ -414,7 +419,7 @@ export function AdminPanel({
                 confirmLabel: 'Criar',
               });
               // Quem não é o proprietário cria a categoria já dentro de um grupo de que cuida.
-              if (name) await run('cat', () => createCategory(uid, name, owner ? [] : managed.slice(0, 1)), 'Categoria criada');
+              if (name) await run('cat', () => createCategory(server, uid, name, owner ? [] : managed.slice(0, 1)), 'Categoria criada');
             }}
             disabled={!owner && !manager}
             title={!owner && !manager ? 'Só quem cuida de um grupo cria categorias' : undefined}
@@ -480,7 +485,7 @@ export function AdminPanel({
                               if (name)
                                 await run(
                                   'rcat',
-                                  () => renameCategory(categoryId, name),
+                                  () => renameCategory(server, categoryId, name),
                                   'Categoria atualizada',
                                 );
                             }}
@@ -502,7 +507,7 @@ export function AdminPanel({
                               if (ok)
                                 await run(
                                   'dcat',
-                                  () => deleteCategory(categoryId, data.categoryRoles[categoryId]),
+                                  () => deleteCategory(server, categoryId, data.categoryRoles[categoryId]),
                                   'Categoria excluída',
                                 );
                             }}
@@ -529,6 +534,7 @@ export function AdminPanel({
                               'move',
                               () =>
                                 moveChannel(
+                                  server,
                                   id,
                                   channel.categoryId || DEFAULT_CATEGORY_ID,
                                   e.target.value,
@@ -566,7 +572,7 @@ export function AdminPanel({
                                 initial: channel.name,
                                 validate: nameRule,
                               });
-                              if (name) await run('rch', () => editChannel(id, { name }), 'Canal atualizado');
+                              if (name) await run('rch', () => editChannel(server, id, { name }), 'Canal atualizado');
                             }}
                           >
                             <Pencil size={14} />
@@ -585,7 +591,7 @@ export function AdminPanel({
                               if (ok)
                                 await run(
                                   'dch',
-                                  () => deleteChannel(id, channel.categoryId || DEFAULT_CATEGORY_ID, data.channelRoles[id]),
+                                  () => deleteChannel(server, id, channel.categoryId || DEFAULT_CATEGORY_ID, data.channelRoles[id]),
                                   'Canal excluído',
                                 );
                             }}

@@ -24,6 +24,7 @@ import {
   type AccessLevel,
   type Slot,
 } from '../community';
+import { useServer } from '../hooks/useServer';
 import { px, uiZoom } from '../lib/appearance';
 import { validPreview } from '../live/preview';
 import type { CommunityData, RoomPresence } from '../hooks/useCommunity';
@@ -42,10 +43,11 @@ type Drop = { categoryId: string; others: Slot[]; index: number; top: number; le
 // Prévia da live ao lado da barra, enquanto o mouse está em cima de quem transmite (como no Discord).
 // A foto é lida do banco só nessa hora.
 function LivePeek({ channelId, memberId, name, anchor }: { channelId: string; memberId: string; name: string; anchor: DOMRect }) {
+  const server = useServer();
   const [images, setImages] = useState<string[] | null>(null);
   useEffect(() => {
     let alive = true;
-    void loadPreviews(channelId, memberId).then((kinds) => {
+    void loadPreviews(server, channelId, memberId).then((kinds) => {
       if (alive) setImages(['screen', 'camera'].map((kind) => kinds[kind]).filter(validPreview));
     });
     return () => {
