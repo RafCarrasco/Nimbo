@@ -51,7 +51,7 @@ import {
   setBell,
   startedLives,
 } from './lib/liveAlerts';
-import { startShortcuts, type ShortcutAction } from './lib/shortcuts';
+import { startShortcuts, whyPicker, type ShortcutAction } from './lib/shortcuts';
 import { playSound } from './lib/sounds';
 import { LoadingScreen, LoginScreen, NicknameScreen, PendingScreen } from './components/AuthScreens';
 import { Sidebar } from './components/Sidebar';
@@ -551,9 +551,16 @@ function Community({ uid, email }: { uid: string; email: string }) {
     if (shortcutBusy.current) return;
     shortcutBusy.current = true;
     const starting = action === 'screen' && !snapshot.local.screen;
+    // Lido já: se a escolha abrir, o Nimbo vem para a frente e o foco deixa de dizer onde a pessoa estava.
+    const focused = document.hasFocus();
     void (async () => {
       const front = starting ? await frontSource() : null;
-      if (starting && !front) show();
+      if (starting && !front) {
+        show();
+        // Quem aperta o atalho espera a live, não uma lista: o motivo vai junto.
+        const why = whyPicker(focused);
+        if (why) toast.info(why);
+      }
       await toggleBroadcast(action, front ?? undefined);
     })().finally(() => (shortcutBusy.current = false));
   };

@@ -185,6 +185,14 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
     devolve o item do seletor para ela (jogo em tela cheia continua indo pelo monitor, com o som só dele). Sem
     janela para transmitir (o próprio Nimbo ou a área de trabalho na frente), abre a escolha como antes: tela
     inteira nunca vai ao ar sem a pessoa escolher. Se a live não começa, o Nimbo vem para a frente com o motivo.
+    - **O jogo aberto** (app 0.6.3, reclamação do dono em 05/12/2026: "ele abre o menu e pede tela, aí fica
+      difícil"): sem janela para transmitir na frente, o `media.front()` devolve o jogo aberto, se houver um só
+      (`open_game` em `sources.rs`). É o caso de quem voltou do jogo para entrar no canal e aperta o atalho com
+      o Nimbo em foco, ou tem o Nimbo em foco no segundo monitor. Jogo aqui é executável da tabela de jogos
+      (`games.rs`), com janela ou só pelo processo, ou janela da Unreal; janela que só "parece jogo" por cobrir
+      o monitor não entra (um navegador maximizado no segundo monitor cobre a tela e não vai ao ar sozinho).
+      Jogo minimizado volta para a tela ao começar, como na escolha. O jogo que só entra na lista pelo processo
+      (anticheat) também passa a valer como "a janela da frente" quando a janela em foco é do processo dele.
 - **Tamanho da interface e modo compacto** (`lib/appearance.ts`): o tamanho é o `zoom` do CSS na raiz (80% a
   150%). Ele multiplica também `vh`/`vw` e as posições em px: a folha de estilos divide essas medidas por
   `--zoom`, e quem posiciona algo pela posição do mouse (menu do botão direito, cartão de pessoa, prévia da live,
