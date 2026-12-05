@@ -37,7 +37,7 @@ import { useAutoIdle } from './hooks/useAutoIdle';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
 import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './live/capture';
-import { frontSource } from './live/native';
+import { frontSource, nativeSource, switchesTo } from './live/native';
 import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
@@ -524,13 +524,17 @@ function Community({ uid, email }: { uid: string; email: string }) {
     }
   };
 
-  // Escolhe outra tela ou janela sem encerrar a live (como o "Trocar" do Discord).
-  const swapScreen = async () => {
+  // Escolhe outra tela ou janela sem encerrar a live (como o "Trocar" do Discord). `front`: no app, a
+  // janela para a qual o atalho global mandou a live passar (sem abrir a escolha).
+  const swapScreen = async (front?: NativeSource) => {
     try {
-      await live.start('screen', capture, true);
-      toast.success('Transmissão trocada');
+      await live.start('screen', capture, true, front);
+      toast.success(front ? `Transmitindo ${front.title.slice(0, 60)}` : 'Transmissão trocada');
     } catch (e) {
-      if (!(e instanceof CaptureCancelled)) toast.error(e);
+      if (e instanceof CaptureCancelled) return;
+      toast.error(e);
+      // A troca pelo atalho não deu e a pessoa está em outro programa: o Nimbo vem mostrar o motivo.
+      if (front) void desktop?.shortcuts?.show();
     }
   };
 
@@ -550,10 +554,17 @@ function Community({ uid, email }: { uid: string; email: string }) {
     // Apertado de novo enquanto a live começa, o seletor está aberto ou a câmera liga: uma vez só.
     if (shortcutBusy.current) return;
     shortcutBusy.current = true;
-    const starting = action === 'screen' && !snapshot.local.screen;
+    const onAir = Boolean(snapshot.local.screen);
+    const starting = action === 'screen' && !onAir;
     // Lido já: se a escolha abrir, o Nimbo vem para a frente e o foco deixa de dizer onde a pessoa estava.
     const focused = document.hasFocus();
     void (async () => {
+      // Live no ar e a pessoa em outra janela: a live passa para ela, sem encerrar. Na janela que já está
+      // sendo transmitida, ou no próprio Nimbo, o atalho encerra como sempre.
+      if (action === 'screen' && onAir && !focused) {
+        const next = await frontSource();
+        if (next && switchesTo(nativeSource(), next)) return swapScreen(next);
+      }
       const front = starting ? await frontSource() : null;
       if (starting && !front) {
         show();

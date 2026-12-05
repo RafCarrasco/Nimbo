@@ -4,6 +4,15 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.4',
+    date: '05/12/2026',
+    items: [
+      'Qualquer tecla do teclado serve de atalho: uma tecla sozinha (o Num Lock, uma letra, uma do teclado numérico), com Shift, ou as combinações que antes eram recusadas. As teclas sozinhas o Nimbo só escuta, então elas continuam valendo nos outros programas. Só a tecla Windows fica de fora.',
+      'Com a live no ar, apertar o atalho de transmitir em outra janela passa a live para ela, sem encerrar. Na janela que já está sendo transmitida, ou no próprio Nimbo, o atalho encerra como antes.',
+      'A live ficou mais firme para começar: o app espera o jogo minimizado voltar para a tela, transmite pelo monitor quando ele volta em tela cheia e tenta de novo quando o Windows recusa a captura na primeira vez. Se uma troca de janela falhar, a live continua na janela de antes, e o aviso de erro passa a dizer o que o Windows recusou.',
+    ],
+  },
+  {
     version: '0.6.3',
     date: '05/12/2026',
     items: [

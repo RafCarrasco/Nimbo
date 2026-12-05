@@ -4,10 +4,14 @@
 //! atrapalham digitar. Também mora aqui o tempo sem tocar no computador (`idle_seconds`), que a
 //! página usa para o "ausente automático".
 //!
-//! Dois caminhos para a mesma tecla. O normal é o registro no Windows: a combinação fica só com o
-//! Nimbo e vale até com um programa aberto como administrador na frente. Quando o Windows não
-//! deixa registrar (o F12, ou uma combinação que outro programa já pegou), o app só escuta a tecla
-//! (`listen.rs`) e ela vale nos dois programas. Nenhuma combinação é recusada por já ter dono.
+//! Qualquer tecla do teclado serve de atalho, sozinha ou com Ctrl, Alt e Shift; só a tecla Windows
+//! fica de fora. Há dois caminhos para a mesma tecla. No registro do Windows a combinação fica só
+//! com o Nimbo e vale até com um programa aberto como administrador na frente: é o caminho das
+//! combinações com Ctrl ou Alt e das teclas de função. Na escuta (`listen.rs`) a tecla continua
+//! chegando ao programa da frente e vale nos dois: é o caminho das teclas sozinhas (uma letra que
+//! o Nimbo tomasse para si não seria mais digitada em lugar nenhum), das combinações que quase
+//! todo programa usa e das que o Windows não deixa registrar (o F12, ou uma que outro programa já
+//! pegou). Nenhuma combinação é recusada por já ter dono.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -24,15 +28,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINF
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::bridge::{FromApp, Reply};
-use crate::listen::{self, Heard};
+use crate::listen::{self, Heard, Key};
 
 /// A página tem poucas ações; mais que isto é pedido estranho.
 const MAX_BINDINGS: usize = 12;
 
 const INVALID: &str = "Atalho inválido.";
 const NO_WINDOWS_KEY: &str = "A tecla Windows não pode fazer parte do atalho.";
-const NEEDS_MODIFIER: &str =
-    "Use Ctrl ou Alt junto com a tecla, ou uma tecla de função (F1 a F24).";
+const RESERVED: &str = "O Windows fica com Ctrl + Alt + Delete só para ele. Escolha outro.";
 const REPEATED: &str = "Essa combinação já é de outra ação.";
 const NOT_HEARD: &str = "O Windows não deixou o Nimbo usar esse atalho. Escolha outro.";
 
@@ -67,24 +70,57 @@ pub fn plugin() -> TauriPlugin<Wry> {
     tauri_plugin_global_shortcut::Builder::new().build()
 }
 
-/// Lê "Ctrl+Shift+F9" (nomes de tecla do `KeyboardEvent.code`) e recusa o que atrapalharia o uso
-/// do computador: tecla comum sem Ctrl nem Alt viraria atalho no meio de uma frase.
-fn parse(accelerator: &str) -> Result<Shortcut, &'static str> {
+/// Um atalho pedido pela página: "Ctrl+Shift+F9", com a tecla pelo nome do `KeyboardEvent.code`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wanted {
+    mods: Modifiers,
+    /// A tecla pela posição no teclado: é por ela que a escuta reconhece o atalho.
+    key: Key,
+    /// A mesma tecla para o registro do Windows, quando ele a conhece.
+    code: Option<Code>,
+}
+
+/// Lê o atalho que a página mandou. Qualquer tecla serve; só a tecla Windows fica de fora, e Ctrl,
+/// Alt e Shift só entram acompanhando outra tecla.
+fn parse(accelerator: &str) -> Result<Wanted, &'static str> {
     if accelerator.len() > 48 {
         return Err(INVALID);
     }
-    let shortcut = Shortcut::from_str(accelerator).map_err(|_| INVALID)?;
-    if shortcut.mods.contains(Modifiers::SUPER) {
+    let mut parts: Vec<&str> = accelerator.split('+').collect();
+    let name = parts.pop().unwrap_or_default();
+    let mut mods = Modifiers::empty();
+    for part in parts {
+        let modifier = match part {
+            "Ctrl" => Modifiers::CONTROL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
+            "Super" | "Meta" | "Win" | "Cmd" => return Err(NO_WINDOWS_KEY),
+            _ => return Err(INVALID),
+        };
+        if mods.contains(modifier) {
+            return Err(INVALID);
+        }
+        mods |= modifier;
+    }
+    if matches!(name, "MetaLeft" | "MetaRight" | "Super" | "Meta") {
         return Err(NO_WINDOWS_KEY);
     }
-    if !function_key(shortcut.key)
-        && !shortcut
-            .mods
-            .intersects(Modifiers::CONTROL | Modifiers::ALT)
-    {
-        return Err(NEEDS_MODIFIER);
+    let key = Key::named(name).ok_or(INVALID)?;
+    let code = Code::from_str(name).ok();
+    if code == Some(Code::Delete) && mods == Modifiers::CONTROL | Modifiers::ALT {
+        return Err(RESERVED);
     }
-    Ok(shortcut)
+    Ok(Wanted { mods, key, code })
+}
+
+impl Wanted {
+    /// O atalho para registrar no Windows, quando o Nimbo fica com a combinação só para si. `None`
+    /// para o que ele só escuta: a tecla que o registro não conhece e a que faz falta nos outros
+    /// programas.
+    fn own(&self) -> Option<Shortcut> {
+        let code = self.code?;
+        (!shared(self.mods, code)).then(|| Shortcut::new(Some(self.mods), code))
+    }
 }
 
 fn function_key(key: Code) -> bool {
@@ -117,10 +153,33 @@ fn function_key(key: Code) -> bool {
     )
 }
 
-/// Teclas de função que quase todo programa usa sozinhas (ajuda, atualizar, tela cheia) e o F12,
-/// que o Windows reserva ao depurador: o app nunca fica com elas só para si, só escuta.
-fn always_shared(shortcut: &Shortcut) -> bool {
-    shortcut.mods.is_empty() && matches!(shortcut.key, Code::F1 | Code::F5 | Code::F11 | Code::F12)
+/// A combinação faz falta nos outros programas? Aí o app nunca fica com ela só para si, só escuta.
+fn shared(mods: Modifiers, key: Code) -> bool {
+    use Code::*;
+    let (ctrl, alt, shift) = (Modifiers::CONTROL, Modifiers::ALT, Modifiers::SHIFT);
+    if function_key(key) {
+        // Ajuda, atualizar e tela cheia, que quase todo programa usa sozinhas, o F12, que o Windows
+        // reserva ao depurador, e fechar a janela.
+        return (mods.is_empty() && matches!(key, F1 | F5 | F11 | F12))
+            || (mods == alt && key == F4);
+    }
+    if !mods.intersects(ctrl | alt) {
+        // Tecla sozinha ou só com Shift: é com ela que se escreve e se joga.
+        return true;
+    }
+    match key {
+        // Trocar de janela ou de aba, confirmar, desistir, apagar a palavra, o menu da janela.
+        Tab | Enter | NumpadEnter | Escape | Backspace | Space => true,
+        // Copiar, colar, desfazer, salvar, abrir, fechar a aba...
+        KeyA | KeyC | KeyF | KeyN | KeyO | KeyP | KeyR | KeyS | KeyT | KeyV | KeyW | KeyX
+        | KeyY | KeyZ => {
+            mods == ctrl || (mods == ctrl | shift && matches!(key, KeyZ | KeyT | KeyN))
+        }
+        // Andar pelo texto e pelo histórico do navegador.
+        ArrowLeft | ArrowRight => mods == ctrl || mods == alt,
+        ArrowUp | ArrowDown | Home | End | Delete | Insert => mods == ctrl,
+        _ => false,
+    }
 }
 
 /// Nome de ação que a página manda: letras minúsculas, curto.
@@ -150,34 +209,29 @@ pub async fn shortcuts_set(
         .unwrap_or_else(PoisonError::into_inner) = Some(events);
     let mut problems = BTreeMap::new();
     let mut heard: Vec<Heard> = Vec::new();
-    let mut seen: Vec<Shortcut> = Vec::new();
+    let mut seen: Vec<(Modifiers, Key)> = Vec::new();
     for (action, accelerator) in bindings {
         let problem = match parse(&accelerator) {
             Err(reason) => Some(reason),
-            Ok(shortcut) if seen.contains(&shortcut) => Some(REPEATED),
-            Ok(shortcut) => {
-                seen.push(shortcut);
+            Ok(wanted) if seen.contains(&(wanted.mods, wanted.key)) => Some(REPEATED),
+            Ok(wanted) => {
+                seen.push((wanted.mods, wanted.key));
                 let name = action.clone();
-                let registered = !always_shared(&shortcut)
-                    && registry
+                let registered = wanted.own().is_some_and(|shortcut| {
+                    registry
                         .on_shortcut(shortcut, move |app, _shortcut, event| {
                             if event.state == ShortcutState::Pressed {
                                 pressed(app, &name, front_now());
                             }
                         })
-                        .is_ok();
-                if registered {
-                    None
-                } else {
-                    // O Windows não deixou registrar: o app escuta a tecla, sem tirá-la de ninguém.
-                    match Heard::new(&shortcut, &action) {
-                        Some(key) => {
-                            heard.push(key);
-                            None
-                        }
-                        None => Some(NOT_HEARD),
-                    }
+                        .is_ok()
+                });
+                if !registered {
+                    // Tecla que o app não toma para si, ou que o Windows não deixou registrar: o
+                    // app escuta, sem tirá-la de ninguém.
+                    heard.push(Heard::new(wanted.key, wanted.mods, &action));
                 }
+                None
             }
         };
         problems.insert(action, problem.map(str::to_owned));
@@ -281,7 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_combinations_that_do_not_get_in_the_way_of_typing() {
+    fn any_key_of_the_keyboard_can_be_a_shortcut() {
         for good in [
             "Ctrl+Shift+KeyL",
             "Alt+F9",
@@ -290,24 +344,49 @@ mod tests {
             "Shift+F10",
             "Ctrl+Numpad5",
             "Alt+PageUp",
+            // Sozinhas, e as que antes ficavam de fora.
+            "KeyA",
+            "Shift+KeyA",
+            "Space",
+            "NumLock",
+            "CapsLock",
+            "ScrollLock",
+            "PrintScreen",
+            "Tab",
+            "Enter",
+            "NumpadEnter",
+            "NumpadDecimal",
+            "Semicolon",
+            "IntlRo",
+            "Ctrl+KeyC",
+            "Alt+F4",
+            "Shift+Alt+Ctrl+Backquote",
+            "AudioVolumeUp",
         ] {
             assert!(parse(good).is_ok(), "{good}");
         }
+        // A ordem dos modificadores não muda o atalho.
+        assert_eq!(parse("Shift+Ctrl+KeyL"), parse("Ctrl+Shift+KeyL"));
     }
 
     #[test]
-    fn refuses_plain_keys_the_windows_key_and_nonsense() {
-        assert_eq!(parse("KeyA").err(), Some(NEEDS_MODIFIER));
-        assert_eq!(parse("Shift+KeyA").err(), Some(NEEDS_MODIFIER));
-        assert_eq!(parse("Space").err(), Some(NEEDS_MODIFIER));
-        assert_eq!(parse("Super+F9").err(), Some(NO_WINDOWS_KEY));
-        assert_eq!(parse("Ctrl+Super+KeyL").err(), Some(NO_WINDOWS_KEY));
+    fn refuses_the_windows_key_modifiers_alone_and_nonsense() {
+        for windows in ["Super+F9", "Ctrl+Super+KeyL", "MetaLeft", "Ctrl+MetaRight"] {
+            assert_eq!(parse(windows).err(), Some(NO_WINDOWS_KEY), "{windows}");
+        }
+        assert_eq!(parse("Ctrl+Alt+Delete").err(), Some(RESERVED));
+        assert!(parse("Ctrl+Shift+Delete").is_ok());
         for bad in [
             "",
             "Ctrl",
             "Ctrl+",
+            "Ctrl+Shift",
+            "ControlLeft",
+            "ShiftRight",
+            "Ctrl+Ctrl+KeyA",
             "Ctrl+KeyA+KeyB",
             "Ctrl+Nada",
+            "ctrl+KeyA",
             &"F1+".repeat(20),
         ] {
             assert_eq!(parse(bad).err(), Some(INVALID), "{bad}");
@@ -315,11 +394,38 @@ mod tests {
     }
 
     #[test]
-    fn keys_every_program_uses_are_only_listened_to() {
-        for shared in ["F1", "F5", "F11", "F12"] {
-            assert!(always_shared(&parse(shared).unwrap()), "{shared}");
+    fn keys_other_programs_need_are_only_listened_to() {
+        for listened in [
+            // Teclas de função que quase todo programa usa sozinhas.
+            "F1",
+            "F5",
+            "F11",
+            "F12",
+            // Teclas sozinhas ou só com Shift.
+            "KeyA",
+            "Shift+KeyA",
+            "Digit1",
+            "Space",
+            "NumLock",
+            "CapsLock",
+            "Numpad5",
+            "Insert",
+            "Semicolon",
+            // Combinações que quase todo programa usa.
+            "Ctrl+KeyC",
+            "Ctrl+KeyV",
+            "Ctrl+Shift+KeyT",
+            "Alt+F4",
+            "Alt+Tab",
+            "Ctrl+Tab",
+            "Alt+Enter",
+            "Alt+ArrowLeft",
+            "Ctrl+Home",
+            "IntlRo",
+        ] {
+            assert_eq!(parse(listened).unwrap().own(), None, "{listened}");
         }
-        // Com modificador, ou outra tecla de função: o Nimbo tenta ficar com a combinação.
+        // Com Ctrl ou Alt, ou outra tecla de função: o Nimbo tenta ficar com a combinação.
         for own in [
             "Ctrl+F12",
             "Shift+F5",
@@ -327,8 +433,15 @@ mod tests {
             "F2",
             "Alt+F1",
             "Ctrl+Shift+KeyL",
+            "Ctrl+Alt+F9",
+            "Ctrl+KeyK",
+            "Ctrl+Shift+KeyC",
+            "Alt+PageUp",
+            "Ctrl+Numpad5",
+            "Ctrl+NumLock",
+            "Alt+Semicolon",
         ] {
-            assert!(!always_shared(&parse(own).unwrap()), "{own}");
+            assert!(parse(own).unwrap().own().is_some(), "{own}");
         }
     }
 
