@@ -907,39 +907,76 @@ export const watchRoleBlocks = (server: Server, roleId: string, cb: (v: Record<s
     () => cb({}),
   );
 
-/** Convite de um cargo: o código vai no link; o pedido de quem entra por ele cai na fila do cargo. */
+/**
+ * Convite: o código vai no link, com o servidor (`s`) quando não é a comunidade do Nimbo. O convite do
+ * servidor leva o pedido ao proprietário; o de um cargo, também à fila daquele cargo.
+ */
 const INVITE_KEY = 'nimbo.invite';
-export const inviteLink = (code: string) => `${location.origin}/?convite=${encodeURIComponent(code)}`;
+const INVITE_CODE = /^[a-z0-9-]{12,40}$/i;
+const INVITE_SERVER = /^(nimbo|-[A-Za-z0-9_-]{19})$/;
+export type Invite = { server: string; code: string };
+const NO_INVITE: Invite = { server: MAIN_SERVER, code: '' };
+export const inviteLink = (server: Server, code: string) =>
+  `${location.origin}/?convite=${encodeURIComponent(code)}` + (server.id === MAIN_SERVER ? '' : `&s=${server.id}`);
+/** Lê um convite de um link colado (ou do código sozinho, que vale para a comunidade do Nimbo). */
+export function parseInvite(text: string): Invite | null {
+  const typed = text.trim();
+  let params = new URLSearchParams();
+  try {
+    params = new URL(typed).searchParams;
+  } catch {
+    // Não é um link: pode ser só o código.
+  }
+  const code = params.get('convite') || typed;
+  const server = params.get('s') || MAIN_SERVER;
+  return INVITE_CODE.test(code) && INVITE_SERVER.test(server) ? { server, code } : null;
+}
 const newInviteCode = () => {
   const bytes = crypto.getRandomValues(new Uint8Array(12));
   return Array.from(bytes, (b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
 };
+// Onde fica o código em vigor: o de um cargo, ou (sem cargo) o do servidor.
+const invitePath = (roleId: string) => (roleId ? `roleInvites/${roleId}` : 'serverInvite');
 export const watchRoleInvite = (server: Server, roleId: string, cb: (code: string) => void) =>
   onValue(
-    ref(db, `${server.root}/roleInvites/${roleId}`),
+    ref(db, `${server.root}/${invitePath(roleId)}`),
     (s) => cb(typeof s.val() === 'string' ? s.val() : ''),
     () => cb(''),
   );
-// Gera um convite novo para o cargo; o anterior (se houver) deixa de valer na mesma gravação.
+// Gera um convite novo para o cargo (ou, sem cargo, para o servidor); o anterior (se houver) deixa de
+// valer na mesma gravação.
 export async function renewInvite(server: Server, roleId: string, uid: string, previous = '') {
   const code = newInviteCode();
   await update(ref(db, server.root), {
-    [`invites/${code}`]: { roleId, createdBy: uid, createdAt: Date.now() },
-    [`roleInvites/${roleId}`]: code,
+    [`invites/${code}`]: { ...(roleId ? { roleId } : {}), createdBy: uid, createdAt: Date.now() },
+    [invitePath(roleId)]: code,
     ...(previous ? { [`invites/${previous}`]: null } : {}),
   });
   return code;
 }
 export const revokeInvite = (server: Server, roleId: string, code: string) =>
-  update(ref(db, server.root), { [`invites/${code}`]: null, [`roleInvites/${roleId}`]: null });
+  update(ref(db, server.root), { [`invites/${code}`]: null, [invitePath(roleId)]: null });
 // O convite que a pessoa abriu fica guardado até o pedido ser enviado (o login passa por outra página).
-export function rememberInvite() {
+export function rememberInvite(): Invite {
   try {
-    const code = new URLSearchParams(location.search).get('convite');
-    if (code && /^[a-z0-9-]{12,40}$/i.test(code)) localStorage.setItem(INVITE_KEY, code);
-    return localStorage.getItem(INVITE_KEY) || '';
+    const fromLink = parseInvite(location.href);
+    if (fromLink && new URLSearchParams(location.search).has('convite')) saveInvite(fromLink);
+    const saved = localStorage.getItem(INVITE_KEY) || '';
+    // Guardado antes de haver servidores: só o código, da comunidade do Nimbo.
+    if (INVITE_CODE.test(saved)) return { server: MAIN_SERVER, code: saved };
+    const invite = JSON.parse(saved || 'null') as Partial<Invite> | null;
+    return invite && INVITE_CODE.test(invite.code || '') && INVITE_SERVER.test(invite.server || '')
+      ? { server: invite.server!, code: invite.code! }
+      : NO_INVITE;
   } catch {
-    return '';
+    return NO_INVITE;
+  }
+}
+export function saveInvite(invite: Invite) {
+  try {
+    localStorage.setItem(INVITE_KEY, JSON.stringify(invite));
+  } catch {
+    // Sem armazenamento: o convite vale só nesta página.
   }
 }
 export function forgetInvite() {
@@ -964,44 +1001,28 @@ export const hasRoleNow = (server: Server, uid: string, roleId: string) =>
     () => false,
   );
 
-/** Pedido de entrada: sem convite só o proprietário vê; com convite, também a fila do cargo. */
 export type RoleRequest = { email: string; createdAt: number; name?: string };
-// plain: sem convite válido, o pedido vai só para o proprietário. Quem já é membro passa false: um
-// convite recusado (grupo que bloqueou a pessoa, código velho) não vira pedido solto na fila do dono.
-export async function requestAccessWith(
-  server: Server,
-  uid: string,
-  email: string,
-  name: string,
-  invite: string,
-  plain = true,
-) {
-  const base = { email, createdAt: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) };
-  if (invite) {
-    const roleId = await inviteRole(server, invite);
-    if (roleId) {
-      // Convite válido: o pedido vai para o proprietário e para a fila do cargo, de uma vez.
-      const sent = await update(ref(db, server.root), {
-        [`requests/${uid}`]: { ...base, invite, roleId },
-        [`roleRequests/${roleId}/${uid}`]: base,
-      }).then(
-        () => true,
-        () => false,
-      );
-      if (sent) return roleId;
-    }
-  }
-  if (!plain) return '';
-  // Sem convite nesta sessão: um pedido que já existe fica como está. O convite pode ter sido aberto
-  // em outro lugar (no navegador, e agora a pessoa entrou pelo app): regravar apagaria o cargo pedido,
-  // e quem cuida do grupo não conseguiria mais aprovar.
-  const current = await get(ref(db, `${server.root}/requests/` + uid)).then(
+/**
+ * Pedido de entrada por um convite. Devolve para onde ele foi: 'server' (convite do servidor: só o
+ * proprietário vê), 'role' (convite de um cargo: também a fila do cargo) ou '' quando o convite não vale
+ * mais ou o banco recusou (conta banida do servidor ou bloqueada no cargo).
+ */
+export async function requestByInvite(server: Server, uid: string, email: string, name: string, code: string) {
+  const invite = await get(ref(db, `${server.root}/invites/${code}`)).then(
     (s) => s.val() as { roleId?: unknown } | null,
     () => null,
   );
-  if (current) return typeof current.roleId === 'string' ? current.roleId : '';
-  await set(ref(db, `${server.root}/requests/` + uid), base);
-  return '';
+  if (!invite) return '';
+  const base = { email, createdAt: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) };
+  const roleId = typeof invite.roleId === 'string' ? invite.roleId : '';
+  // Com cargo, o pedido vai para o proprietário e para a fila do cargo, de uma vez.
+  return update(ref(db, server.root), {
+    [`requests/${uid}`]: { ...base, invite: code, ...(roleId ? { roleId } : {}) },
+    ...(roleId ? { [`roleRequests/${roleId}/${uid}`]: base } : {}),
+  }).then(
+    () => (roleId ? ('role' as const) : ('server' as const)),
+    () => '' as const,
+  );
 }
 export const watchRoleRequests = (server: Server, roleId: string, cb: (v: Record<string, RoleRequest>) => void) =>
   onValue(

@@ -34,6 +34,7 @@ const nimbo = (changes) =>
     Object.entries(changes).map(([key, value]) => [key[0] === '/' ? key.slice(1) : 'servers/nimbo/' + key, value]),
   );
 // Aprovar ou tirar alguém do `nimbo`: a lista de servidores da pessoa muda na mesma gravação.
+const VIZINHO_ROOT = 'servers/' + VIZINHO;
 const letIn = (uid, extra = {}) => nimbo({ ['approved/' + uid]: true, ['/userServers/' + uid + '/nimbo']: 1, ...extra });
 const putOut = (uid, extra = {}) =>
   nimbo({ ['approved/' + uid]: null, ['/userServers/' + uid + '/nimbo']: null, ...extra });
@@ -57,7 +58,11 @@ beforeEach(async () => {
           approved: { owner: true, admin: true, member: true, outro: true, anon: true, gerente: true, porteiro: true },
           // gerente: aceita pedidos e cuida das pessoas do cargo "trampo". porteiro: só aceita pedidos.
           managers: { gerente: { trampo: { accept: true, members: true } }, porteiro: { trampo: { accept: true } } },
-          invites: { 'convite-trampo-0001': { roleId: 'trampo', createdBy: 'owner', createdAt: 1 } },
+          invites: {
+            'convite-trampo-0001': { roleId: 'trampo', createdBy: 'owner', createdAt: 1 },
+            'convite-nimbo-00001': { createdBy: 'owner', createdAt: 1 },
+          },
+          serverInvite: 'convite-nimbo-00001',
           roleInvites: { trampo: 'convite-trampo-0001' },
           roles: { owner: 'owner', admin: 'admin', member: 'member' },
           requests: { pending: { email: 'pending@example.com', createdAt: 1 } },
@@ -162,7 +167,11 @@ beforeEach(async () => {
               enabled: true,
             },
           },
-          invites: { 'convite-vizinho-0001': { roleId: 'faculdade', createdBy: 'dona', createdAt: 1 } },
+          invites: {
+            'convite-vizinho-0001': { roleId: 'faculdade', createdBy: 'dona', createdAt: 1 },
+            'convite-viz-serv-001': { createdBy: 'dona', createdAt: 1 },
+          },
+          serverInvite: 'convite-viz-serv-001',
           roleInvites: { faculdade: 'convite-vizinho-0001' },
           rooms: { geral: { members: { dona: { joinedAt: 1 } } } },
         },
@@ -221,7 +230,7 @@ describe('autenticação e aprovação', () => {
   test('aprovar exige o pedido da pessoa: ninguém é posto num servidor sem pedir', async () => {
     await assertFails(update(ref(owner()), letIn('novo')));
     await assertSucceeds(
-      set(ref(as('novo'), 'servers/nimbo/requests/novo'), { email: 'novo@example.com', createdAt: 2 }),
+      set(ref(as('novo'), 'servers/nimbo/requests/novo'), { email: 'novo@example.com', createdAt: 2, invite: 'convite-nimbo-00001' }),
     );
     await assertSucceeds(update(ref(owner()), letIn('novo', { 'requests/novo': null })));
   });
@@ -255,23 +264,51 @@ describe('autenticação e aprovação', () => {
 });
 
 describe('solicitações', () => {
-  test('usuário cria a própria solicitação com o próprio e-mail', async () => {
-    await assertSucceeds(
-      set(ref(pending(), 'servers/nimbo/requests/pending'), { email: 'pending@example.com', createdAt: 2 }),
-    );
+  test('usuário cria a própria solicitação com o próprio e-mail e um convite do servidor', async () => {
+    const mine = { email: 'pending@example.com', createdAt: 2, invite: 'convite-nimbo-00001' };
+    await assertSucceeds(set(ref(pending(), 'servers/nimbo/requests/pending'), mine));
+    await assertFails(set(ref(pending(), 'servers/nimbo/requests/pending'), { ...mine, email: 'outro@example.com' }));
+    await assertFails(set(ref(pending(), 'servers/nimbo/requests/member'), mine));
+    await assertFails(set(ref(pending(), 'servers/nimbo/requests/pending'), { ...mine, role: 'owner' }));
+  });
+  test('sem convite não há pedido; o convite tem de existir neste servidor', async () => {
+    const base = { email: 'pending@example.com', createdAt: 2 };
+    const at = 'servers/nimbo/requests/pending';
+    await assertFails(set(ref(pending(), at), base));
+    await assertFails(set(ref(pending(), at), { ...base, invite: 'nao-existe-00000' }));
+    // Convite do servidor vizinho não vale aqui, e o daqui não vale lá.
+    await assertFails(set(ref(pending(), at), { ...base, invite: 'convite-viz-serv-001' }));
+    await assertFails(set(ref(pending(), VIZINHO_ROOT + '/requests/pending'), { ...base, invite: 'convite-nimbo-00001' }));
+    await assertSucceeds(set(ref(pending(), VIZINHO_ROOT + '/requests/pending'), { ...base, invite: 'convite-viz-serv-001' }));
+    // Convite de cargo usado como se fosse do servidor (sem o cargo), ou convite do servidor com cargo.
+    await assertFails(set(ref(pending(), at), { ...base, invite: 'convite-trampo-0001' }));
+    await assertFails(set(ref(pending(), at), { ...base, invite: 'convite-nimbo-00001', roleId: 'trampo' }));
+    // Código com barra apontaria para dentro de outro convite.
+    await assertFails(set(ref(pending(), at), { ...base, invite: 'convite-trampo-0001/createdBy' }));
+  });
+  test('convite do servidor: só o proprietário cria, troca e lê o que está em vigor', async () => {
+    const fresh = (by) => ({ createdBy: by, createdAt: 2 });
+    const renew = (by) => ({
+      'invites/convite-nimbo-00002': fresh(by),
+      'invites/convite-nimbo-00001': null,
+      serverInvite: 'convite-nimbo-00002',
+    });
+    await assertFails(get(ref(admin(), 'servers/nimbo/serverInvite')));
+    await assertFails(get(ref(as('porteiro'), 'servers/nimbo/serverInvite')));
+    await assertSucceeds(get(ref(owner(), 'servers/nimbo/serverInvite')));
+    // Quem cuida de um cargo cria convite do cargo dele, não do servidor.
+    await assertFails(set(ref(as('porteiro'), 'servers/nimbo/invites/convite-nimbo-00003'), fresh('porteiro')));
+    await assertFails(update(ref(admin(), 'servers/nimbo'), renew('admin')));
+    // O código em vigor tem de ser de um convite sem cargo que existe.
+    await assertFails(set(ref(owner(), 'servers/nimbo/serverInvite'), 'convite-trampo-0001'));
+    await assertFails(set(ref(owner(), 'servers/nimbo/serverInvite'), 'nao-existe-00000'));
+    await assertSucceeds(update(ref(owner(), 'servers/nimbo'), renew('owner')));
+    // O convite antigo deixou de valer.
     await assertFails(
-      set(ref(pending(), 'servers/nimbo/requests/pending'), { email: 'outro@example.com', createdAt: 2 }),
+      set(ref(pending(), 'servers/nimbo/requests/pending'), { email: 'pending@example.com', createdAt: 2, invite: 'convite-nimbo-00001' }),
     );
-    await assertFails(
-      set(ref(pending(), 'servers/nimbo/requests/member'), { email: 'pending@example.com', createdAt: 2 }),
-    );
-    await assertFails(
-      set(ref(pending(), 'servers/nimbo/requests/pending'), {
-        email: 'pending@example.com',
-        createdAt: 2,
-        role: 'owner',
-      }),
-    );
+    // O dono do Nimbo não cria convite em servidor alheio.
+    await assertFails(set(ref(owner(), VIZINHO_ROOT + '/invites/convite-viz-serv-002'), fresh('owner')));
   });
   test('somente o proprietário lê e remove solicitações', async () => {
     await assertFails(get(ref(admin(), 'servers/nimbo/requests')));
@@ -1144,8 +1181,9 @@ describe('convites e pedidos por cargo', () => {
     await assertFails(set(ref(as('nova2'), 'servers/nimbo/roleRequests/trampo/nova2'), request('nova2')));
     // Nem em nome de outra pessoa.
     await assertFails(set(ref(as('nova2'), 'servers/nimbo/roleRequests/trampo/novo'), request('novo')));
-    // Pedido sem convite continua valendo (só o proprietário vê).
-    await assertSucceeds(set(ref(as('nova2'), 'servers/nimbo/requests/nova2'), request('nova2')));
+    // Pedido pelo convite do servidor: só o proprietário vê.
+    await assertFails(set(ref(as('nova2'), 'servers/nimbo/requests/nova2'), request('nova2')));
+    await assertSucceeds(set(ref(as('nova2'), 'servers/nimbo/requests/nova2'), request('nova2', { invite: 'convite-nimbo-00001' })));
   });
   test('a fila de um cargo é lida só por quem aceita pedidos dele', async () => {
     await ask('novo');
@@ -1238,7 +1276,7 @@ describe('banimento', () => {
         'requests/pending': null,
       }),
     );
-    await assertFails(set(ref(pending(), 'servers/nimbo/requests/pending'), { email: 'pending@example.com', createdAt: 2 }));
+    await assertFails(set(ref(pending(), 'servers/nimbo/requests/pending'), { email: 'pending@example.com', createdAt: 2, invite: 'convite-nimbo-00001' }));
     await assertFails(update(ref(owner()), letIn('pending')));
     // O banido sabe que está banido; os outros não leem a lista.
     await assertSucceeds(get(ref(pending(), 'servers/nimbo/banned/pending')));
@@ -1247,7 +1285,7 @@ describe('banimento', () => {
     await assertSucceeds(get(ref(owner(), 'servers/nimbo/banned')));
     // Tirar o banimento devolve o direito de pedir.
     await assertSucceeds(remove(ref(owner(), 'servers/nimbo/banned/pending')));
-    await assertSucceeds(set(ref(pending(), 'servers/nimbo/requests/pending'), { email: 'pending@example.com', createdAt: 2 }));
+    await assertSucceeds(set(ref(pending(), 'servers/nimbo/requests/pending'), { email: 'pending@example.com', createdAt: 2, invite: 'convite-nimbo-00001' }));
   });
   test('bloqueio num cargo: quem cuida das pessoas dele bloqueia; o bloqueado não pede aquele cargo de novo', async () => {
     await assertFails(set(ref(as('porteiro'), 'servers/nimbo/roleBans/trampo/outro'), 1));
@@ -1553,14 +1591,15 @@ describe('servidores', () => {
     await assertFails(set(ref(dona(), 'servers/nimbo/rooms/geral/signals/owner/dona/m9'), ice));
     await assertFails(get(ref(dona(), 'servers/nimbo/rooms/geral/streams')));
   });
-  test('pedido de entrada: só em servidor que existe; fora do nimbo, só com convite daquele servidor', async () => {
+  test('pedido de entrada: só em servidor que existe, e só com convite daquele servidor', async () => {
     const fantasma = 'servers/-Nfantasma0000000000';
     await assertFails(set(ref(as('novo'), fantasma + '/requests/novo'), request('novo')));
     await assertFails(set(ref(as('novo'), fantasma + '/approved/novo'), true));
     await assertFails(set(ref(as('novo'), fantasma + '/roles/novo'), 'owner'));
     await assertFails(set(ref(as('novo'), fantasma + '/meta'), { name: 'Meu', createdBy: 'novo', createdAt: 1 }));
-    // Sem convite: vale no `nimbo` (por enquanto), não no vizinho.
-    await assertSucceeds(set(ref(as('novo'), 'servers/nimbo/requests/novo'), request('novo')));
+    // Sem convite: em servidor nenhum.
+    await assertFails(set(ref(as('novo'), 'servers/nimbo/requests/novo'), request('novo')));
+    await assertSucceeds(set(ref(as('novo'), 'servers/nimbo/requests/novo'), request('novo', { invite: 'convite-nimbo-00001' })));
     await assertFails(set(ref(as('novo'), V + '/requests/novo'), request('novo')));
     // Convite de um servidor não serve no outro.
     const daqui = { invite: 'convite-vizinho-0001', roleId: 'faculdade' };

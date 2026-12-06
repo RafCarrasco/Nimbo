@@ -38,7 +38,7 @@
           "$uid": {
             ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
             ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && root.child('servers/'+$s+'/meta').exists() && auth.token.email === newData.child('email').val() && !root.child('servers/'+$s+'/banned').child(auth.uid).exists()) || (auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && !newData.exists()) || (((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner') && !newData.exists()) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && !newData.exists() && data.child('roleId').exists() && root.child('servers/'+$s+'/managers').child(auth.uid).child(data.child('roleId').val()).child('accept').val() === true))",
-            ".validate": "(newData.hasChildren(['email','createdAt']) && newData.child('email').isString() && newData.child('createdAt').isNumber() && (($s === 'nimbo' && !newData.child('invite').exists() && !newData.child('roleId').exists()) || (newData.child('invite').isString() && newData.child('roleId').isString() && root.child('servers/'+$s+'/invites').child(newData.child('invite').val()).child('roleId').val() === newData.child('roleId').val() && !root.child('servers/'+$s+'/roleBans').child(newData.child('roleId').val()).child($uid).exists())))",
+            ".validate": "(newData.hasChildren(['email','createdAt']) && newData.child('email').isString() && newData.child('createdAt').isNumber() && newData.child('invite').isString() && root.child('servers/'+$s+'/invites').child(newData.child('invite').val()).exists() && root.child('servers/'+$s+'/invites').child(newData.child('invite').val()).child('roleId').val() === newData.child('roleId').val() && (!newData.child('roleId').exists() || !root.child('servers/'+$s+'/roleBans').child(newData.child('roleId').val()).child($uid).exists()))",
             "email": {
               ".validate": "newData.isString() && newData.val().length <= 200"
             },
@@ -49,7 +49,7 @@
               ".validate": "newData.isString() && newData.val().length <= 60"
             },
             "invite": {
-              ".validate": "newData.isString() && newData.val().length <= 40"
+              ".validate": "newData.isString() && newData.val().matches(/^[A-Za-z0-9-]{12,40}$/)"
             },
             "roleId": {
               ".validate": "newData.isString() && newData.val().length <= 40"
@@ -87,7 +87,7 @@
           "$code": {
             ".read": "auth != null && auth.token.firebase.sign_in_provider === 'google.com'",
             ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && (root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner' || (newData.exists() && root.child('servers/'+$s+'/managers').child(auth.uid).child(newData.child('roleId').val()).child('accept').val() === true) || (!newData.exists() && root.child('servers/'+$s+'/managers').child(auth.uid).child(data.child('roleId').val()).child('accept').val() === true)))",
-            ".validate": "(newData.hasChildren(['roleId','createdBy','createdAt']) && newData.child('roleId').isString() && root.child('servers/'+$s+'/roleDefs').child(newData.child('roleId').val()).exists() && newData.child('createdBy').val() === auth.uid && newData.child('createdAt').isNumber() && $code.length >= 12 && $code.length <= 40)",
+            ".validate": "(newData.hasChildren(['createdBy','createdAt']) && (!newData.child('roleId').exists() || (newData.child('roleId').isString() && root.child('servers/'+$s+'/roleDefs').child(newData.child('roleId').val()).exists())) && newData.child('createdBy').val() === auth.uid && newData.child('createdAt').isNumber() && $code.length >= 12 && $code.length <= 40)",
             "roleId": {
               ".validate": "newData.isString()"
             },
@@ -101,6 +101,11 @@
               ".validate": false
             }
           }
+        },
+        "serverInvite": {
+          ".read": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner')",
+          ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner')",
+          ".validate": "(newData.isString() && newData.parent().child('invites').child(newData.val()).exists() && !newData.parent().child('invites').child(newData.val()).child('roleId').exists())"
         },
         "roleInvites": {
           ".read": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner')",

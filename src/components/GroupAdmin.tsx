@@ -38,19 +38,19 @@ function useRun(): [string, Run] {
   return [busy, run];
 }
 
-// Convite do cargo: um link. Quem entra por ele cai na fila deste cargo (e na do proprietário).
-// Gerar um novo faz o anterior parar de valer.
-export function InviteBox({ roleId, uid }: { roleId: string; uid: string }) {
+// Convite: um link. Quem entra pelo de um cargo cai na fila deste cargo (e na do proprietário); pelo do
+// servidor (sem `roleId`), só na do proprietário. Gerar um novo faz o anterior parar de valer.
+export function InviteBox({ roleId = '', uid }: { roleId?: string; uid: string }) {
   const server = useServer();
   const toast = useToast();
   const dialogs = useDialogs();
   const [code, setCode] = useState('');
   const [busy, run] = useRun();
-  useEffect(() => watchRoleInvite(server, roleId, setCode), [roleId]);
-  const link = code ? inviteLink(code) : '';
+  useEffect(() => watchRoleInvite(server, roleId, setCode), [server, roleId]);
+  const link = code ? inviteLink(server, code) : '';
   return (
     <div className="invite-box">
-      <span className="option-label">CONVITE DESTE GRUPO</span>
+      <span className="option-label">{roleId ? 'CONVITE DESTE GRUPO' : 'CONVITE DO SERVIDOR'}</span>
       {code ? (
         <>
           <div className="invite-row">
@@ -68,8 +68,9 @@ export function InviteBox({ roleId, uid }: { roleId: string; uid: string }) {
             </button>
           </div>
           <small className="muted">
-            Quem abrir este link e entrar com o Google pede para participar deste grupo. A pessoa só entra depois de
-            aprovada, e só vê o que é deste grupo.
+            {roleId
+              ? 'Quem abrir este link e entrar com o Google pede para participar deste grupo. A pessoa só entra depois de aprovada, e só vê o que é deste grupo.'
+              : 'Quem abrir este link e entrar com o Google pede para entrar no servidor. O pedido aparece aqui, e a pessoa só entra depois que você aprovar.'}
           </small>
           <div className="invite-actions">
             <button
@@ -98,7 +99,9 @@ export function InviteBox({ roleId, uid }: { roleId: string; uid: string }) {
       ) : (
         <>
           <small className="muted">
-            Sem convite ligado. Com o link, as pessoas pedem para entrar direto neste grupo.
+            {roleId
+              ? 'Sem convite ligado. Com o link, as pessoas pedem para entrar direto neste grupo.'
+              : 'Sem convite ligado. Só entra no servidor quem pede por um link de convite.'}
           </small>
           <button
             className="button primary align-start"
