@@ -13,8 +13,13 @@ fn main() {
         "media_sources",
         "media_thumbnail",
         "media_icon",
+        "media_front",
         "watch_update",
         "install_update",
+        "check_update",
+        "shortcuts_set",
+        "focus_window",
+        "idle_seconds",
     ]);
     let attributes = tauri_build::Attributes::new().app_manifest(commands);
     if let Err(e) = tauri_build::try_build(attributes) {

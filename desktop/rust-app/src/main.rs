@@ -15,11 +15,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod listen;
 mod login;
 mod media;
 mod network;
 mod offline;
+mod permission;
 mod selftest;
+mod shortcuts;
 mod sources;
 mod update;
 
@@ -73,17 +76,25 @@ fn main() -> ExitCode {
     };
 
     let run = tauri::Builder::default()
+        // O tao pede ao Windows o teclado e o mouse "crus" para a janela, coisa que o app não usa.
+        // Com esse pedido de pé, o Windows deixa de chamar a escuta de teclado do próprio app
+        // (`listen.rs`) enquanto a janela do Nimbo está em foco: atalho só escutado (o F12, tecla
+        // que outro programa já pegou) não fazia nada com o Nimbo na frente. `Always` é "sempre
+        // filtrar esses eventos": o pedido é desfeito.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         // Segunda abertura do app: traz a janela que já existe para a frente e sai.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_main(app);
         }))
         .plugin(update::updater())
         .plugin(update::plugin())
+        .plugin(shortcuts::plugin())
         // Tela do app para quando o site não abre (offline.rs).
         .register_uri_scheme_protocol(offline::SCHEME, offline::serve)
         .manage(shell)
         .manage(media::Media::default())
         .manage(sources::Sources::default())
+        .manage(shortcuts::Shortcuts::default())
         .invoke_handler(tauri::generate_handler![
             bridge::sign_in,
             bridge::cancel_sign_in,
@@ -96,8 +107,13 @@ fn main() -> ExitCode {
             sources::media_sources,
             sources::media_thumbnail,
             sources::media_icon,
+            sources::media_front,
             update::watch_update,
-            update::install_update
+            update::install_update,
+            update::check_update,
+            shortcuts::shortcuts_set,
+            shortcuts::focus_window,
+            shortcuts::idle_seconds
         ])
         .setup(|app| {
             open_main_window(app.handle())?;
@@ -117,9 +133,9 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let shell = app.state::<Shell>();
     let origin = shell.origin.clone();
 
-    // A única permissão do app: a página do Nimbo, na janela principal, pode chamar os dois
-    // comandos de login. Nenhum comando do próprio Tauri (janela, eventos, arquivos...) é
-    // liberado, e nada vale para outra origem. Feita aqui, e não em arquivo, porque a origem
+    // A única permissão do app: a página do Nimbo, na janela principal, pode chamar os comandos
+    // da ponte. Nenhum comando do próprio Tauri nem dos plugins (janela, eventos, arquivos,
+    // atalhos...) é liberado, e nada vale para outra origem. Feita aqui, e não em arquivo, porque a origem
     // muda com NIMBO_URL.
     app.add_capability(
         CapabilityBuilder::new("nimbo-bridge")
@@ -137,8 +153,13 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
             .permission("allow-media-sources")
             .permission("allow-media-thumbnail")
             .permission("allow-media-icon")
+            .permission("allow-media-front")
             .permission("allow-watch-update")
-            .permission("allow-install-update"),
+            .permission("allow-install-update")
+            .permission("allow-check-update")
+            .permission("allow-shortcuts-set")
+            .permission("allow-focus-window")
+            .permission("allow-idle-seconds"),
     )?;
 
     let selftest = selftest::requested();
@@ -194,6 +215,8 @@ fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
     let window = window.build()?;
     // Lives pelo navegador embutido com os mesmos caminhos de rede do app antigo (ver network.rs).
     network::open_paths(&window, origin.ascii_serialization());
+    // O aviso de live como notificação do Windows (ver permission.rs).
+    permission::notifications(&window, origin.ascii_serialization());
     // Site fora do ar ou sem internet: a tela do Nimbo no lugar da página de erro do navegador.
     offline::watch(&window);
     Ok(())

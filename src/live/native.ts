@@ -12,6 +12,9 @@ import { CaptureCancelled } from '../lib/errors';
 import { newer } from '../lib/changelog';
 import type { Broadcasts } from './room';
 import type { AudioMode, StreamKind } from './capture';
+import type { NativeSource } from '../desktop';
+import { V6_AFTER_MS, v4First } from './iceFamily';
+import { healthLine } from './health';
 
 export type NativeQuality = { fps: number; bitrate: number; maxHeight: number };
 // nonce: liga a resposta à oferta que a pediu. Sem isso, com duas ofertas pendentes (nova tentativa),
@@ -35,8 +38,34 @@ export function nativeOutdated(app: string | undefined) {
 // Só existe no app em Rust; no navegador e no app antigo fica indefinido.
 export const nativeMedia = desktop?.media;
 
+/** A janela em que a pessoa está agora, para o atalho global transmitir sem abrir a escolha. */
+export async function frontSource(): Promise<NativeSource | null> {
+  const result = await nativeMedia?.front?.().catch(() => null);
+  return result?.ok ? result.value : null;
+}
+
+// O que o motor está capturando agora (um motor por app: uma fonte só). Null sem live, ou quando a live
+// começou sem escolha (app antigo: tela principal).
+let capturing: NativeSource | null = null;
+export const nativeSource = () => capturing;
+
+/**
+ * O atalho de transmitir foi apertado com a live no ar: ela passa para `front`, a janela em que a pessoa
+ * está? Só quando é outra janela que não a transmitida. Com uma tela inteira no ar o atalho encerra: o que
+ * está na frente já aparece na live.
+ */
+export function switchesTo(current: NativeSource | null, front: NativeSource | null) {
+  if (!current || !front || current.kind === 'screen' || front.id === current.id) return false;
+  const [now, next] = [current.source, front.source];
+  // Jogo em tela cheia é capturado pelo monitor: outro programa em tela cheia no mesmo monitor já aparece.
+  return 'monitor' in now ? !('monitor' in next) || now.monitor !== next.monitor : !('window' in next) || now.window !== next.window;
+}
+
 // Prévia local de cada live nativa: é uma conexão de espectador com o próprio motor.
-const previews = new WeakMap<MediaStream, { pc: RTCPeerConnection; id: number; sound: boolean }>();
+const previews = new WeakMap<MediaStream, { pc: RTCPeerConnection; id: number; sound: boolean; game: string }>();
+// Nome do jogo transmitido (só quando a fonte escolhida é um jogo: título de janela qualquer pode
+// expor o que a pessoa não quis mostrar).
+export const nativeGame = (stream: MediaStream) => previews.get(stream)?.game || '';
 // A live nativa leva som? Vai no anúncio da live: quem assiste só pede áudio se houver.
 export const nativeSound = (stream: MediaStream) => Boolean(previews.get(stream)?.sound);
 // Quantas prévias estão abertas: uma troca de fonte que falha não pode derrubar a live que já está no ar.
@@ -64,14 +93,20 @@ function gathered(pc: RTCPeerConnection, maxMs: number) {
 
 // Começa a captura no motor e devolve a prévia. O MediaStream devolvido representa a live: é o que
 // o resto do app recebe no lugar do stream do getDisplayMedia.
-export async function captureScreenNative(quality: NativeQuality, audio: AudioMode = 'none'): Promise<MediaStream> {
+// `preset`: a fonte já está decidida (o atalho global transmite a janela da frente) e o seletor não abre.
+export async function captureScreenNative(
+  quality: NativeQuality,
+  audio: AudioMode = 'none',
+  preset?: NativeSource,
+): Promise<MediaStream> {
   const media = nativeMedia;
   if (!media) throw new Error('Disponível só no app.');
   // A pessoa escolhe a tela ou janela na própria página. App mais antigo, sem a lista: tela principal.
   // Fica antes de tudo: desistir aqui não pode mexer numa live que já está no ar (troca de fonte).
   let source: Parameters<typeof media.start>[0] = null;
-  let chosen: Awaited<ReturnType<typeof pickNativeSource>> = null;
-  if (media.sources) {
+  let chosen: NativeSource | null = preset ?? null;
+  if (chosen) source = chosen.source;
+  else if (media.sources) {
     chosen = await pickNativeSource(media);
     if (!chosen) throw new CaptureCancelled();
     source = chosen.source;
@@ -84,6 +119,10 @@ export async function captureScreenNative(quality: NativeQuality, audio: AudioMo
   const watched = chosen?.kind === 'window' ? chosen.pid : undefined;
   const started = await media.start(source, quality, { audio: sound, watch: watched });
   if (!started.ok) throw new Error(started.error);
+  capturing = chosen;
+  // O app 0.6.4 em diante diz por onde capturou: a janela pedida pode ter virado o monitor dela (jogo
+  // que estava minimizado e voltou em tela cheia). App anterior: vale o que foi pedido.
+  const wholeMonitor = started.value?.monitor ?? (source !== null && 'monitor' in source);
   const pc = new RTCPeerConnection();
   try {
     pc.addTransceiver('video', { direction: 'recvonly' });
@@ -100,9 +139,10 @@ export async function captureScreenNative(quality: NativeQuality, audio: AudioMo
     if (!answer.ok) throw new Error(answer.error);
     await pc.setRemoteDescription(JSON.parse(answer.value.answer) as RTCSessionDescriptionInit);
     const stream = new MediaStream([await track]);
-    previews.set(stream, { pc, id: answer.value.id, sound: Boolean(sound) });
+    const game = chosen?.game ? (chosen.title || '').trim().slice(0, 48) : '';
+    previews.set(stream, { pc, id: answer.value.id, sound: Boolean(sound), game });
     activePreviews++;
-    followCapture(stream, chosen?.title || 'Tela', Boolean(watched) && source !== null && 'monitor' in source, Boolean(chosen?.game));
+    followCapture(stream, chosen?.title || 'Tela', Boolean(watched) && wholeMonitor, Boolean(chosen?.game));
     return stream;
   } catch (e) {
     pc.close();
@@ -110,6 +150,10 @@ export async function captureScreenNative(quality: NativeQuality, audio: AudioMo
     throw e;
   }
 }
+
+// Como o motor está mandando cada live própria, numa linha (ver LiveRoom.publishHealth).
+const health = new WeakMap<MediaStream, string>();
+export const nativeHealth = (stream: MediaStream) => health.get(stream) || '';
 
 // Acompanha a captura pelo estado do app: pausa quando o jogo em tela cheia sai da frente, e avisa
 // quando o jogo fecha ou a janela capturada deixa de existir.
@@ -125,6 +169,7 @@ function followCapture(stream: MediaStream, label: string, pausable: boolean, ga
     const result = await media.state!().catch(() => null);
     if (!result?.ok || ended) return;
     const { capturing, foreground, ended: exited } = result.value;
+    health.set(stream, healthLine(result.value));
     if (pausable && foreground !== null && foreground !== active) {
       active = foreground;
       changes.forEach((cb) => cb(foreground));
@@ -165,6 +210,7 @@ export function releaseNativePreview(stream: MediaStream) {
 
 export function stopNative(stream: MediaStream) {
   releaseNativePreview(stream);
+  capturing = null;
   quiet(nativeMedia?.stop());
 }
 
@@ -266,6 +312,10 @@ type Incoming = {
   timer: ReturnType<typeof setTimeout>;
   // Espera depois de "desconectado" antes de refazer a conexão.
   lost?: ReturnType<typeof setTimeout>;
+  // Espera antes de oferecer os endereços IPv6 do transmissor (ver iceFamily.ts).
+  v6?: ReturnType<typeof setTimeout>;
+  // Anota um acontecimento desta tentativa, com o tempo desde o começo, para o diagnóstico.
+  note: (text: string) => void;
 };
 
 type Deps = {
@@ -361,6 +411,7 @@ export class NativeReceiver {
       attempt,
       offered: 0,
       ending: false,
+      note,
       timer: setTimeout(() => void retry('sem conexão no prazo'), CONNECT_MS),
     };
     this.conns.set(key, conn);
@@ -408,7 +459,16 @@ export class NativeReceiver {
     if (!conn || conn.nonce !== nonce || conn.pc.signalingState !== 'have-local-offer') return;
     conn.attempt.respostaMs = Math.round(performance.now() - conn.offered);
     conn.attempt.resposta = candidateSummary(sdp.sdp);
-    await conn.pc.setRemoteDescription(sdp);
+    // IPv4 primeiro: os endereços IPv6 do transmissor só entram daqui a pouco (ver iceFamily.ts).
+    const { sdp: first, later } = v4First(sdp.sdp || '');
+    const pc = conn.pc;
+    await pc.setRemoteDescription({ type: 'answer', sdp: first });
+    if (!later.length) return;
+    conn.v6 = setTimeout(() => {
+      if (this.conns.get(`${uid}:${kind}`)?.pc !== pc || pc.connectionState === 'connected') return;
+      conn.note('IPv6 oferecido');
+      for (const candidate of later) void pc.addIceCandidate(candidate).catch(() => {});
+    }, V6_AFTER_MS);
   }
 
   // Resumo dos testes de caminho de uma conexão: quais pares foram tentados e no que deram.
@@ -499,6 +559,7 @@ export class NativeReceiver {
     if (!conn) return;
     clearTimeout(conn.timer);
     clearTimeout(conn.lost);
+    clearTimeout(conn.v6);
     this.conns.delete(key);
     conn.pc.onconnectionstatechange = null;
     conn.pc.close();

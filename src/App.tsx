@@ -1,35 +1,74 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { desktop } from './desktop';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { desktop, type NativeSource } from './desktop';
 import {
+  activeCustom,
+  banMember,
+  disconnectMember,
+  orderMember,
+  blockFromRole,
+  forgetInvite,
+  hasRoleNow,
+  inviteRole,
+  rememberInvite,
+  requestAccessWith,
   channelAllowed,
   createChannel,
   isStaff,
+  nicknameError,
+  placeCategory,
+  placeChannel,
   removeRoomSession,
+  revokeMember,
   roleLabel,
   saveProfile,
-  setCategoryAccess,
-  setCategoryRoles,
-  setChannelAccess,
-  setChannelRoles,
+  setMemberRole,
+  setCustomStatus,
+  setNick,
+  setStatus,
+  startPresence,
+  watchStatus,
+  DEFAULT_CATEGORY_ID,
+  type Status,
 } from './community';
 import { useAuth } from './hooks/useAuth';
-import { useCommunity, useRoomsPresence } from './hooks/useCommunity';
-import { Menu, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
+import { Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
+import { useAutoIdle } from './hooks/useAutoIdle';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
 import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './live/capture';
-import { liveKey } from './live/room';
+import { frontSource, nativeSource, switchesTo } from './live/native';
+import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
+import {
+  BELL_LABEL,
+  bellOn,
+  bellStore,
+  firstInAWhile,
+  liveAlertsEnabled,
+  notifyAway,
+  setBell,
+  startedLives,
+} from './lib/liveAlerts';
+import { startShortcuts, whyPicker, type ShortcutAction } from './lib/shortcuts';
+import { playSound } from './lib/sounds';
 import { LoadingScreen, LoginScreen, NicknameScreen, PendingScreen } from './components/AuthScreens';
 import { Sidebar } from './components/Sidebar';
+import { DownloadApp } from './components/DownloadApp';
+import { MemberList, type Person } from './components/MemberList';
 import { UserPanel } from './components/UserPanel';
-import { AvatarPicker } from './components/Avatar';
+import { PersonCard, type CardAnchor } from './components/ProfileCard';
+import { CustomStatusEditor } from './components/ProfileEditor';
+import { UserSettings, type SettingsTab } from './components/UserSettings';
+import { Welcome } from './components/Welcome';
 import { UpdateBanner } from './components/UpdateBanner';
 import { Stage } from './components/Stage';
-import { AdminPanel } from './components/AdminPanel';
-import { NicknameForm, PermissionModal, StreamSettingsModal } from './components/Modals';
-import { Modal, useDialogs } from './ui/Modal';
+import { AdminPanel, type AdminTab } from './components/AdminPanel';
+import { ChannelSettings, type SettingsTarget } from './components/ChannelSettings';
+import { menuItems, type MenuActions, type MenuTarget } from './components/Menus';
+import { ContextMenu, menuAt, type MenuAt } from './ui/ContextMenu';
+import { useDialogs } from './ui/Modal';
 import { useToast } from './ui/Toast';
 
 const BROWSER_GAME_TIP = 'nimbo.browserGameTip';
@@ -53,25 +92,82 @@ export default function App() {
   if (!auth.ready) return <LoadingScreen />;
   if (!auth.uid) return <LoginScreen error={auth.error} />;
   if (auth.approved === null) return <LoadingScreen />;
-  if (!auth.approved) return <PendingScreen email={auth.email} />;
+  if (!auth.approved) return <PendingScreen email={auth.email} invited={auth.invited} banned={auth.banned} />;
   // key: trocar de conta remonta tudo, sem herdar sala, perfis ou cargos da conta anterior.
-  return <Community key={auth.uid} uid={auth.uid} />;
+  return <Community key={auth.uid} uid={auth.uid} email={auth.email} />;
 }
 
-function Community({ uid }: { uid: string }) {
-  const data = useCommunity(uid);
+function Community({ uid, email }: { uid: string; email: string }) {
+  const community = useCommunity(uid);
   const toast = useToast();
   const dialogs = useDialogs();
-  const role = data.roles[uid] || 'member';
+  const role = community.roles[uid] || 'member';
   const staff = isStaff(role);
-  const nickname = data.profiles[uid]?.displayName || '';
+  const nickname = community.profiles[uid]?.displayName || '';
+  // Status escolhido pela pessoa. Começa sem valor: até ele chegar ninguém é marcado online, para quem
+  // está invisível não aparecer por um instante ao abrir o Nimbo.
+  const [status, setOwnStatus] = useState<Status | null>(null);
+  useEffect(() => watchStatus(uid, setOwnStatus), [uid]);
+  // Online enquanto o Nimbo estiver aberto nesta conta (é o que a barra de pessoas mostra), menos para
+  // quem está invisível: aí nenhuma marca é gravada. Trocar entre online, ausente e não perturbe não
+  // mexe na marca. Ao sair da conta ela é apagada antes do logout: depois dele o banco recusa a gravação.
+  const shown = status !== null && status !== 'invisible';
+  const stopPresence = useRef(() => {});
+  useEffect(() => {
+    if (!shown) return;
+    const stop = startPresence(uid);
+    stopPresence.current = stop;
+    return stop;
+  }, [uid, shown]);
+  const chooseStatus = (next: Status) => void setStatus(uid, next).catch((e) => toast.error(e));
+  // Status personalizado (frase e emoji). Vencido o prazo, o app da própria pessoa apaga; os dos outros
+  // já deixam de mostrar sozinhos.
+  const ownCustom = community.profiles[uid]?.custom;
+  const ownUntil = ownCustom?.until || 0;
+  useEffect(() => {
+    if (!ownUntil) return;
+    const clear = () => void setCustomStatus(uid, null).catch(() => {});
+    const wait = ownUntil - Date.now();
+    if (wait <= 0) return clear();
+    if (wait > 2 ** 31 - 1) return;
+    const timer = setTimeout(clear, wait);
+    return () => clearTimeout(timer);
+  }, [uid, ownUntil]);
+  // Quem já é membro e abre o convite de outro grupo: o pedido vai para a fila daquele grupo.
+  const inviteSent = useRef(false);
+  useEffect(() => {
+    if (!community.loaded || inviteSent.current) return;
+    inviteSent.current = true;
+    const code = rememberInvite();
+    if (!code) return;
+    forgetInvite();
+    void inviteRole(code)
+      .then(async (roleId) => {
+        // Convite que não vale mais, ou de um grupo em que a pessoa já está: nada a pedir. O cargo é
+        // conferido no banco: a lista que a tela monta pode ainda não ter chegado neste instante.
+        if (!roleId || (await hasRoleNow(uid, roleId))) return;
+        const sent = await requestAccessWith(uid, email, nickname, code, false);
+        if (sent) toast.success('Pedido de entrada no grupo enviado. Você entra quando aprovarem.');
+        else toast.info('Este convite não está disponível para a sua conta.');
+      })
+      .catch(() => {});
+  }, [community.loaded, uid, email, nickname, toast]);
 
+  // O que fazer quando a equipe desconecta ou move esta conta (definido mais abaixo, depois de `join`).
+  const obey = useRef<(order: RoomOrder) => void>(() => {});
   const live = useLiveRoom(uid, {
     onIssue: (message) => toast.info(message),
     onKicked: (message) => toast.error(message),
+    onOrder: (order) => obey.current(order),
   });
   const { snapshot } = live;
-  useRoomSounds(snapshot);
+  useRoomSounds(snapshot, status === 'dnd');
+  // Atalhos globais do app (definido mais abaixo, depois de `toggleBroadcast`). Valem enquanto há conta
+  // dentro; ao sair da conta, o app solta as teclas.
+  const shortcut = useRef<(action: ShortcutAction) => void>(() => {});
+  useEffect(() => startShortcuts((action) => shortcut.current(action)), []);
+  // Ausente automático: só para quem está "online"; transmitindo, ninguém fica ausente.
+  useAutoIdle(uid, status === 'online', Object.keys(snapshot.local).length > 0);
   const room = snapshot.room;
 
   // Lives abertas no palco, por chave "uid:screen" / "uid:camera".
@@ -95,6 +191,11 @@ function Community({ uid }: { uid: string }) {
     autoOpen.current.until = 0;
     setVisible((ids) => [...new Set([...ids, ...keys])].slice(0, 4));
   }, [keysOf]);
+  // A plateia de cada live: avisa ao canal o que está aberto no palco (só lives que estão no ar).
+  const { watch } = live;
+  useEffect(() => {
+    watch(snapshot.joined ? visible.filter((key) => keysOf().includes(key)) : []);
+  }, [watch, snapshot.joined, visible, keysOf]);
   const [adminOpen, setAdminOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   // Barra lateral escondida (no computador), para a live ocupar a janela inteira. Fica guardado.
@@ -125,20 +226,179 @@ function Community({ uid }: { uid: string }) {
       {sidebarHidden ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
     </button>
   );
-  const [permission, setPermission] = useState<{ kind: 'category' | 'channel'; id: string } | null>(null);
-  const [showStreamSettings, setShowStreamSettings] = useState(false);
-  const [showProfile, setShowProfile] = useState(false);
+  // Configurações de canal ou categoria abertas, menu do botão direito aberto e a aba inicial do painel.
+  const [settings, setSettings] = useState<SettingsTarget | null>(null);
+  const [menu, setMenu] = useState<{ at: MenuAt; target: MenuTarget } | null>(null);
+  const [adminTab, setAdminTab] = useState<AdminTab | undefined>(undefined);
+  // Configurações da pessoa abertas (e em qual aba), editor do status e as boas-vindas de quem acabou de
+  // escolher o nome.
+  const [userSettings, setUserSettings] = useState<SettingsTab | null>(null);
+  const [showCustom, setShowCustom] = useState(false);
+  const [welcome, setWelcome] = useState(false);
+  // Cartão de uma pessoa aberto (clique na barra de pessoas ou "Ver perfil" no menu) e onde ele abre.
+  const [card, setCard] = useState<{ memberId: string; anchor: CardAnchor } | null>(null);
+  const closeCard = useCallback(() => setCard(null), []);
+  const openCard = (memberId: string, anchor: CardAnchor) =>
+    setCard((open) => (open?.memberId === memberId ? null : { memberId, anchor }));
   const [capture, setCapture] = useState(loadCaptureSettings);
 
   const allowedChannels = useMemo(
-    () => Object.keys(data.channels).filter((id) => channelAllowed(id, uid, data)),
-    [data, uid],
+    () => Object.keys(community.channels).filter((id) => channelAllowed(id, uid, community)),
+    [community, uid],
   );
-  const presence = useRoomsPresence(data.loaded ? allowedChannels : []);
+  const presence = useRoomsPresence(community.loaded ? allowedChannels : []);
+  // Só o proprietário recebe a lista de perfis. Os demais buscam, um a um, quem aparece nos canais
+  // que enxergam: é o que impede um grupo de listar o outro.
+  const seen = useMemo(
+    () => [...new Set(Object.values(presence).flatMap((p) => [...p.members, ...Object.keys(p.streams)]))],
+    [presence],
+  );
+  // Além de quem está nos canais, os colegas dos cargos desta conta (a barra de pessoas).
+  const wanted = useMemo(() => [...new Set([...seen, ...community.directory])], [seen, community.directory]);
+  const people = usePeople(wanted, community.loaded && !community.owner);
+  const data = useMemo(() => {
+    const base = community.owner
+      ? community
+      : {
+          ...community,
+          profiles: { ...people.profiles, ...community.profiles },
+          avatars: { ...people.avatars, ...community.avatars },
+          resolving: people.resolving,
+          nicks: people.nicks,
+          presenceOf: people.presence,
+        };
+    // Apelido dado pelo proprietário: aparece no lugar do nome, em toda a interface.
+    if (!Object.keys(base.nicks).length) return base;
+    const profiles = { ...base.profiles };
+    for (const [id, nick] of Object.entries(base.nicks))
+      if (profiles[id]) profiles[id] = { ...profiles[id], displayName: nick };
+    return { ...base, profiles };
+  }, [community, people]);
+  // Barra de pessoas (direita): aberta ou fechada fica guardado; em tela estreita começa fechada.
+  const [membersHidden, setMembersHidden] = useState(() => {
+    try {
+      const saved = localStorage.getItem('nimbo.membersHidden');
+      return saved === null ? window.innerWidth <= 1040 : saved === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleMembers = () =>
+    setMembersHidden((hidden) => {
+      try {
+        localStorage.setItem('nimbo.membersHidden', hidden ? '' : '1');
+      } catch {
+        // Sem armazenamento: vale só até recarregar.
+      }
+      return !hidden;
+    });
+  const membersToggle = (
+    <button
+      className={'icon-button members-toggle' + (membersHidden ? '' : ' on')}
+      aria-label={membersHidden ? 'Mostrar a lista de pessoas' : 'Ocultar a lista de pessoas'}
+      title={membersHidden ? 'Mostrar pessoas' : 'Ocultar pessoas'}
+      aria-pressed={!membersHidden}
+      onClick={toggleMembers}
+    >
+      <Users size={18} />
+    </button>
+  );
+  // Em que canal cada pessoa está agora, entre os canais que esta conta enxerga.
+  const where = useMemo(() => {
+    const at: Record<string, { channelId: string; channel: string; live: boolean }> = {};
+    for (const [channelId, room] of Object.entries(presence)) {
+      const channel = data.channels[channelId]?.name || channelId;
+      for (const id of room.members) at[id] ??= { channelId, channel, live: false };
+      for (const id of Object.keys(room.streams)) at[id] = { channelId, channel, live: true };
+    }
+    return at;
+  }, [presence, data.channels]);
+  // Uma pessoa como a barra e o cartão a mostram (só com o que esta conta recebe do banco).
+  const personOf = useCallback(
+    (id: string): Person => {
+      const role = Object.keys(data.memberRoles[id] || {}).find((r) => data.roleDefs[r]);
+      const self = id === uid;
+      // A própria conta se vê como os outros a veem: invisível aparece entre os offline.
+      const hidden = self && status === 'invisible';
+      return {
+        id,
+        name: data.profiles[id]?.displayName || 'Participante',
+        photo: data.avatars[id],
+        // Online é quem está com o Nimbo aberto e não está invisível. Estar num canal não conta:
+        // quem está invisível aparece no canal, para quem vê o canal, e continua offline aqui.
+        online: self ? !hidden : Boolean(data.presenceOf[id]?.online),
+        // A marca de ausente / não perturbe só vale com o Nimbo aberto (ela continua gravada depois).
+        status: self
+          ? status === 'idle' || status === 'dnd'
+            ? status
+            : undefined
+          : data.presenceOf[id]?.online
+            ? data.presenceOf[id]?.status
+            : undefined,
+        invisible: hidden,
+        seen: data.presenceOf[id]?.seen || 0,
+        channel: where[id]?.channel,
+        channelId: where[id]?.channelId,
+        live: where[id]?.live,
+        color: role ? data.roleDefs[role].color : undefined,
+        custom: data.profiles[id]?.custom,
+        level: data.roles[id],
+      };
+    },
+    [data, where, uid, status],
+  );
+  const persons = useMemo<Person[]>(
+    () => data.directory.filter((id) => data.profiles[id]).map(personOf),
+    [data.directory, data.profiles, personOf],
+  );
   const nameOf = useCallback(
     (id: string) => data.profiles[id]?.displayName || 'Participante',
     [data.profiles],
   );
+
+  // Aviso de uma live que começou: na tela, com o botão Assistir, e como notificação do sistema quando o
+  // Nimbo está atrás de outro programa. O sino desligado no cartão da pessoa tira os avisos dela. Devolve
+  // se avisou.
+  const quiet = status === 'dnd';
+  const alertLive = useCallback(
+    (key: string, channelId: string, watch: () => void) => {
+      const { uid: id, kind } = parseLiveKey(key);
+      if (!bellOn(uid, id)) return false;
+      const what = kind === 'camera' ? `${nameOf(id)} ligou a webcam` : `${nameOf(id)} começou uma live`;
+      const text = channelId === room ? what : `${what} em ${data.channels[channelId]?.name || 'outro canal'}`;
+      toast.show(text, 'info', { label: 'Assistir', run: watch });
+      // Não perturbe: só o aviso da tela.
+      if (!quiet)
+        notifyAway(text, 'nimbo-live-' + key, () => {
+          void desktop?.shortcuts?.show();
+          watch();
+        });
+      return true;
+    },
+    [uid, nameOf, room, data.channels, toast, quiet],
+  );
+
+  // Live que começa com você já no canal não abre sozinha: um aviso com o botão Assistir.
+  const announced = useRef<{ room: string; lives: Set<string>; since: number } | null>(null);
+  useEffect(() => {
+    if (!snapshot.joined) {
+      announced.current = null;
+      return;
+    }
+    const lives = new Set(keysOf());
+    const before = announced.current;
+    if (!before || before.room !== snapshot.room) {
+      announced.current = { room: snapshot.room, lives, since: Date.now() };
+      return;
+    }
+    announced.current = { ...before, lives };
+    // Logo depois de entrar, as lives que já estavam no ar chegam aos poucos (e abrem sozinhas).
+    if (Date.now() - before.since < 4000) return;
+    for (const key of lives) {
+      if (before.lives.has(key)) continue;
+      alertLive(key, snapshot.room, () => setVisible((ids) => [...new Set([...ids, key])]));
+    }
+  }, [snapshot.joined, snapshot.room, keysOf, alertLive]);
 
   const join = useCallback(
     async (channelId: string, watch?: string) => {
@@ -158,6 +418,56 @@ function Community({ uid }: { uid: string }) {
     [live, room, keysOf, toast],
   );
 
+  // Aviso de live dos outros canais da categoria em que esta conta está conectada (pedido do dono: só
+  // conectado nela). Fora de um canal não há aviso, e o que já estava no ar ao entrar não é novidade.
+  // "Assistir" leva a conta para o canal da live.
+  const category = snapshot.joined && room ? data.channels[room]?.categoryId || DEFAULT_CATEGORY_ID : '';
+  const nearby = useMemo(
+    () =>
+      category
+        ? allowedChannels.filter(
+            (id) => id !== room && (data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID) === category,
+          )
+        : [],
+    [category, allowedChannels, room, data.channels],
+  );
+  const heard = useRef<{ room: string; lives: Map<string, Set<string>> } | null>(null);
+  useEffect(() => {
+    if (!category) {
+      heard.current = null;
+      return;
+    }
+    if (heard.current?.room !== room) heard.current = { room, lives: new Map() };
+    const started = startedLives(
+      heard.current.lives,
+      Object.fromEntries(nearby.map((id) => [id, presence[id]?.known ? presence[id].streams : undefined])),
+    );
+    if (!liveAlertsEnabled()) return;
+    let alerted = false;
+    for (const { channelId, uid: id, kind } of started) {
+      const key = liveKey(id, kind);
+      if (id === uid || !firstInAWhile(`${channelId}/${key}`)) continue;
+      if (alertLive(key, channelId, () => void join(channelId, id))) alerted = true;
+    }
+    if (alerted && !quiet) playSound('live');
+  }, [category, room, nearby, presence, uid, alertLive, join, quiet]);
+  // O sino de cada pessoa: a tela acompanha a troca.
+  useSyncExternalStore(bellStore.subscribe, bellStore.get);
+  const toggleBell = (memberId: string) => setBell(uid, memberId, !bellOn(uid, memberId));
+
+  // Desconectado ou movido pela equipe. Só entra em canal a que esta conta tem acesso: uma ordem para
+  // outro lugar é ignorada (o banco também não deixaria entrar).
+  obey.current = (order) => {
+    const who = data.profiles[order.by]?.displayName || 'A equipe';
+    if (!order.to) {
+      void live.leave();
+      toast.info(`${who} desconectou você do canal.`);
+    } else if (allowedChannels.includes(order.to)) {
+      toast.info(`${who} moveu você para ${data.channels[order.to]?.name || 'outro canal'}.`);
+      void join(order.to);
+    }
+  };
+
   // Link de convite (?room=) e reabertura da página.
   const [autoJoined, setAutoJoined] = useState(false);
   useEffect(() => {
@@ -169,14 +479,20 @@ function Community({ uid }: { uid: string }) {
   }, [autoJoined, data.loaded, nickname, allowedChannels, join, toast]);
 
   // Permissão retirada enquanto conectado: sai do canal (o servidor também já bloqueia a leitura).
+  // Só depois de 3 s sem acesso: enquanto cargos e permissões estão sendo gravados, os dados chegam
+  // aos pedaços e o canal pode parecer fechado por um instante.
+  const roomAllowed = !room || !data.loaded || allowedChannels.includes(room);
   useEffect(() => {
-    if (room && data.loaded && !allowedChannels.includes(room)) {
+    if (roomAllowed) return;
+    const timer = setTimeout(() => {
       void live.leave();
       toast.error('Você não tem mais acesso a este canal.');
-    }
-  }, [room, data.loaded, allowedChannels, live, toast]);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [roomAllowed, live, toast]);
 
-  const toggleBroadcast = async (kind: StreamKind) => {
+  // `front`: no app, a janela que o atalho global mandou transmitir (sem abrir a escolha).
+  const toggleBroadcast = async (kind: StreamKind, front?: NativeSource) => {
     try {
       if (snapshot.local[kind]) {
         await live.stop(kind);
@@ -195,24 +511,69 @@ function Community({ uid }: { uid: string }) {
         writeFlag(BROWSER_GAME_TIP);
         if (!ok) return;
       }
-      await live.start(kind, capture);
+      await live.start(kind, capture, false, front);
       const key = liveKey(uid, kind);
       setVisible((ids) => (ids.includes(key) ? ids : [...ids, key]));
-      toast.success(kind === 'camera' ? 'Webcam ao vivo' : 'Transmissão iniciada');
+      toast.success(kind === 'camera' ? 'Webcam ao vivo' : front ? `Transmitindo ${front.title.slice(0, 60)}` : 'Transmissão iniciada');
     } catch (e) {
       // Fechar o seletor do app sem escolher não é erro.
-      if (!(e instanceof CaptureCancelled)) toast.error(e);
+      if (e instanceof CaptureCancelled) return;
+      toast.error(e);
+      // A live pelo atalho não começou e a pessoa está em outro programa: o Nimbo vem mostrar o motivo.
+      if (front) void desktop?.shortcuts?.show();
     }
   };
 
-  // Escolhe outra tela ou janela sem encerrar a live (como o "Trocar" do Discord).
-  const swapScreen = async () => {
+  // Escolhe outra tela ou janela sem encerrar a live (como o "Trocar" do Discord). `front`: no app, a
+  // janela para a qual o atalho global mandou a live passar (sem abrir a escolha).
+  const swapScreen = async (front?: NativeSource) => {
     try {
-      await live.start('screen', capture, true);
-      toast.success('Transmissão trocada');
+      await live.start('screen', capture, true, front);
+      toast.success(front ? `Transmitindo ${front.title.slice(0, 60)}` : 'Transmissão trocada');
     } catch (e) {
-      if (!(e instanceof CaptureCancelled)) toast.error(e);
+      if (e instanceof CaptureCancelled) return;
+      toast.error(e);
+      // A troca pelo atalho não deu e a pessoa está em outro programa: o Nimbo vem mostrar o motivo.
+      if (front) void desktop?.shortcuts?.show();
     }
+  };
+
+  // Um atalho global foi apertado, talvez com o Nimbo atrás de um jogo. Nada tira a pessoa do jogo: a
+  // live começa pela janela em que ela está. O Nimbo só vem para a frente quando precisa de uma escolha
+  // (não há janela para transmitir: o próprio Nimbo ou a área de trabalho na frente) ou de explicação.
+  const shortcutBusy = useRef(false);
+  shortcut.current = (action) => {
+    const show = () => void desktop?.shortcuts?.show();
+    if (action === 'show') return show();
+    if (!room) {
+      show();
+      toast.info('Entre em um canal para usar este atalho.');
+      return;
+    }
+    if (action === 'leave') return void live.leave();
+    // Apertado de novo enquanto a live começa, o seletor está aberto ou a câmera liga: uma vez só.
+    if (shortcutBusy.current) return;
+    shortcutBusy.current = true;
+    const onAir = Boolean(snapshot.local.screen);
+    const starting = action === 'screen' && !onAir;
+    // Lido já: se a escolha abrir, o Nimbo vem para a frente e o foco deixa de dizer onde a pessoa estava.
+    const focused = document.hasFocus();
+    void (async () => {
+      // Live no ar e a pessoa em outra janela: a live passa para ela, sem encerrar. Na janela que já está
+      // sendo transmitida, ou no próprio Nimbo, o atalho encerra como sempre.
+      if (action === 'screen' && onAir && !focused) {
+        const next = await frontSource();
+        if (next && switchesTo(nativeSource(), next)) return swapScreen(next);
+      }
+      const front = starting ? await frontSource() : null;
+      if (starting && !front) {
+        show();
+        // Quem aperta o atalho espera a live, não uma lista: o motivo vai junto.
+        const why = whyPicker(focused);
+        if (why) toast.info(why);
+      }
+      await toggleBroadcast(action, front ?? undefined);
+    })().finally(() => (shortcutBusy.current = false));
   };
 
   const createChannelIn = async (categoryId: string) => {
@@ -237,23 +598,167 @@ function Community({ uid }: { uid: string }) {
       <NicknameScreen
         onSave={async (name) => {
           await saveProfile(uid, name);
-          toast.success('Perfil pronto!');
+          setWelcome(true);
         }}
       />
     );
 
+  const signOut = () => {
+    stopPresence.current();
+    void live.leave().then(() => signOutAccount());
+  };
+  // O que os itens do menu de uma pessoa, canal ou categoria fazem.
+  const actions: MenuActions = {
+    watch: (channelId, memberId) => {
+      setMenu(null);
+      void join(channelId, memberId);
+    },
+    settings: (target) => {
+      setMenu(null);
+      setSettings(target);
+    },
+    createChannel: (categoryId) => {
+      setMenu(null);
+      void createChannelIn(categoryId);
+    },
+    removeSession: (channelId, memberId) => {
+      setMenu(null);
+      void removeRoomSession(channelId, memberId).then(
+        () => toast.success('Sessão removida'),
+        (e) => toast.error(e),
+      );
+    },
+    disconnect: (channelId, memberId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'A pessoa';
+      void disconnectMember(channelId, memberId, uid).then(
+        () => toast.success(`Você desconectou ${name} do canal`),
+        (e) => toast.error(e),
+      );
+    },
+    move: (channelId, memberId, to) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'A pessoa';
+      void orderMember(channelId, memberId, uid, to).then(
+        () => toast.info(`Movendo ${name} para ${data.channels[to]?.name || 'o outro canal'}`),
+        (e) => toast.error(e),
+      );
+    },
+    revoke: async (memberId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+      const ok = await dialogs.confirm({
+        title: 'Revogar acesso?',
+        message: `${name} sai da comunidade imediatamente, perde o nível e os cargos e precisará de uma nova aprovação.`,
+        confirmLabel: 'Revogar',
+        danger: true,
+      });
+      if (ok)
+        await revokeMember(memberId, data.memberRoles[memberId]).then(
+          () => toast.success('Acesso revogado'),
+          (e) => toast.error(e),
+        );
+    },
+    manageRoles: () => {
+      setMenu(null);
+      setAdminTab('roles');
+      setAdminOpen(true);
+    },
+    rename: async (memberId) => {
+      setMenu(null);
+      const chosen = community.profiles[memberId]?.displayName || people.profiles[memberId]?.displayName || '';
+      const current = data.nicks[memberId] || '';
+      const name = await dialogs.prompt({
+        title: 'Apelido',
+        label: chosen ? `Como ${chosen} aparece para todo mundo (vazio volta ao nome que a pessoa escolheu)` : 'Apelido',
+        initial: current,
+        confirmLabel: 'Salvar',
+        validate: (v) => (v.trim() ? nicknameError(v) : ''),
+      });
+      if (name === null) return;
+      await setNick(memberId, name.trim() || null).then(
+        () => toast.success(name.trim() ? 'Apelido salvo' : 'Apelido removido'),
+        (e) => toast.error(e),
+      );
+    },
+    ban: async (memberId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+      const ok = await dialogs.confirm({
+        title: `Banir ${name}?`,
+        message: `${name} sai da comunidade agora, perde o nível e os cargos, e não consegue pedir para entrar de novo. Dá para desfazer em Gerenciar comunidade → Membros → Banidos.`,
+        confirmLabel: 'Banir',
+        danger: true,
+      });
+      if (ok)
+        await banMember(memberId, name, data.memberRoles[memberId]).then(
+          () => toast.success(`${name} foi banido`),
+          (e) => toast.error(e),
+        );
+    },
+    kick: async (memberId, roleId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+      const role = data.roleDefs[roleId]?.name || 'o grupo';
+      const ok = await dialogs.confirm({
+        title: `Tirar ${name} de ${role}?`,
+        message: `${name} deixa de ver os canais e as pessoas de ${role}. Pode pedir para entrar de novo pelo convite.`,
+        confirmLabel: 'Tirar',
+        danger: true,
+      });
+      if (ok)
+        await setMemberRole(memberId, roleId, false).then(
+          () => toast.success(`${name} saiu de ${role}`),
+          (e) => toast.error(e),
+        );
+    },
+    block: async (memberId, roleId) => {
+      setMenu(null);
+      const name = data.profiles[memberId]?.displayName || 'Esta pessoa';
+      const role = data.roleDefs[roleId]?.name || 'o grupo';
+      const ok = await dialogs.confirm({
+        title: `Bloquear ${name} em ${role}?`,
+        message: `${name} sai de ${role} e não consegue pedir para entrar nele de novo.`,
+        confirmLabel: 'Bloquear',
+        danger: true,
+      });
+      if (ok)
+        await blockFromRole(memberId, roleId).then(
+          () => toast.success(`${name} foi bloqueado em ${role}`),
+          (e) => toast.error(e),
+        );
+    },
+    bell: { on: (memberId) => bellOn(uid, memberId), toggle: toggleBell },
+    toast,
+  };
   const channelName = data.channels[room]?.name || room;
-  const permissionLevel = permission
-    ? (permission.kind === 'category' ? data.categoryAccess : data.channelAccess)[permission.id] || 'member'
-    : 'member';
-  const permissionName = permission
-    ? (permission.kind === 'category'
-        ? data.categories[permission.id]?.name
-        : data.channels[permission.id]?.name) || ''
-    : '';
-
+  // A pessoa do cartão aberto e o menu dela ("Mais opções" só aparece se o menu tiver o que fazer além
+  // do que o cartão já oferece).
+  const cardPerson = card ? personOf(card.memberId) : null;
+  const cardTarget: MenuTarget | null =
+    card && cardPerson
+      ? { kind: 'member', memberId: card.memberId, channelId: cardPerson.channelId, live: cardPerson.live }
+      : null;
+  const cardMore =
+    cardTarget !== null &&
+    menuItems(cardTarget, uid, data, actions).some(
+      (item) =>
+        item.kind !== 'separator' &&
+        item.kind !== 'label' &&
+        item.kind !== 'custom' &&
+        item.label !== 'Assistir live' &&
+        item.label !== 'Apelido…' &&
+        item.label !== BELL_LABEL,
+    );
   return (
-    <div className={'app' + (menuOpen ? ' menu-open' : '') + (sidebarHidden ? ' sidebar-hidden' : '')}>
+    <div
+      className={
+        'app' +
+        (menuOpen ? ' menu-open' : '') +
+        (sidebarHidden ? ' sidebar-hidden' : '') +
+        (membersHidden ? '' : ' members-open')
+      }
+    >
       <UpdateBanner live={Object.keys(snapshot.local).length > 0} />
       {/* No celular a barra lateral vira um menu que abre por cima. */}
       <button className="menu-backdrop" aria-label="Fechar menu" onClick={() => setMenuOpen(false)} />
@@ -276,7 +781,8 @@ function Community({ uid }: { uid: string }) {
           setMenuOpen(false);
           setAdminOpen((v) => !v);
         }}
-        onPermission={setPermission}
+        onSettings={setSettings}
+        onMenu={(event, target) => setMenu({ at: menuAt(event), target })}
         onCreateChannel={(id) => void createChannelIn(id)}
         onRemoveSession={(id, member) =>
           void removeRoomSession(id, member).then(
@@ -284,6 +790,17 @@ function Community({ uid }: { uid: string }) {
             (e) => toast.error(e),
           )
         }
+        onPlace={(placement) => {
+          const { id, others, index } = placement;
+          const from = {
+            categoryId: data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID,
+            ownRoles: Boolean(data.channelRoles[id]?.length),
+          };
+          void (placement.kind === 'channel'
+            ? placeChannel(id, placement.categoryId, others, index, from)
+            : placeCategory(id, others, index, data.categoryRoles)
+          ).catch((e) => toast.error(e));
+        }}
         footer={
           <UserPanel
             channelName={channelName}
@@ -294,18 +811,24 @@ function Community({ uid }: { uid: string }) {
             busy={live.busy}
             nickname={nickname}
             photo={data.avatars[uid]}
+            accent={community.profiles[uid]?.accent}
+            custom={activeCustom(ownCustom)}
             roleLabel={roleLabel[role]}
+            status={status}
+            onStatus={chooseStatus}
+            onCustom={() => setShowCustom(true)}
+            onClearCustom={() => void setCustomStatus(uid, null).catch((e) => toast.error(e))}
             onLeave={() => void live.leave()}
             onToggle={(kind) => void toggleBroadcast(kind)}
-            onStreamSettings={() => setShowStreamSettings(true)}
+            onStreamSettings={() => setUserSettings('stream')}
             onInvite={() =>
               void navigator.clipboard.writeText(`${location.origin}/?room=${encodeURIComponent(room)}`).then(
                 () => toast.success('Convite copiado'),
                 (e) => toast.error(e),
               )
             }
-            onProfile={() => setShowProfile(true)}
-            onSignOut={() => void live.leave().then(() => signOutAccount())}
+            onProfile={() => setUserSettings('profile')}
+            onSignOut={signOut}
           />
         }
       />
@@ -318,12 +841,18 @@ function Community({ uid }: { uid: string }) {
           <strong>{room ? channelName : 'Nimbo'}</strong>
           {Object.keys(snapshot.local).length > 0 && <span className="live-pill">AO VIVO</span>}
         </header>
-        {adminOpen && (staff || data.netAdmins[uid]) ? (
+        {adminOpen && (staff || data.netAdmins[uid] || Object.keys(data.managers[uid] || {}).length > 0) ? (
           <AdminPanel
+            key={adminTab || 'admin'}
             uid={uid}
             data={data}
-            onClose={() => setAdminOpen(false)}
-            onPermission={setPermission}
+            initialTab={adminTab}
+            onClose={() => {
+              setAdminOpen(false);
+              setAdminTab(undefined);
+            }}
+            onSettings={setSettings}
+            onMemberMenu={(event, memberId) => setMenu({ at: menuAt(event), target: { kind: 'member', memberId } })}
             onCreateChannel={(id) => void createChannelIn(id)}
           />
         ) : snapshot.joined ? (
@@ -334,76 +863,158 @@ function Community({ uid }: { uid: string }) {
             visible={visible}
             setVisible={setVisible}
             nameOf={nameOf}
+            photoOf={(id) => data.avatars[id]}
+            onPreviews={live.previews}
             onRetry={live.retry}
             lead={sidebarToggle}
+            tail={membersToggle}
           />
         ) : (
           <div className="home">
             {sidebarHidden && <div className="home-lead">{sidebarToggle}</div>}
+            <div className="home-tail">{membersToggle}</div>
             <img src="/nimbo-icon-256.png" alt="" />
             <h1>Olá, {nickname}</h1>
-            <p className="muted">Escolha um canal na barra lateral para assistir às lives ou transmitir.</p>
+            <p className="muted">
+              {allowedChannels.length || staff
+                ? 'Escolha um canal na barra lateral para assistir às lives ou transmitir.'
+                : 'Você ainda não participa de nenhum grupo. Peça o link de convite a quem cuida do grupo.'}
+            </p>
+            <DownloadApp hint />
           </div>
         )}
       </main>
-
-      {permission && (
-        <PermissionModal
-          key={permission.kind + permission.id}
-          title={(permission.kind === 'category' ? 'Categoria ' : 'Canal ') + permissionName}
-          kind={permission.kind}
-          current={permissionLevel}
-          allowOwner={role === 'owner'}
-          roleDefs={data.roleDefs}
-          selectedRoles={
-            (permission.kind === 'category' ? data.categoryRoles : data.channelRoles)[permission.id] || []
+      <button className="members-backdrop" aria-label="Fechar a lista de pessoas" onClick={toggleMembers} />
+      <MemberList
+        uid={uid}
+        people={persons}
+        badges={data.owner}
+        onOpen={(person, anchor) => openCard(person.id, anchor)}
+        onMenu={(event, person) => {
+          setCard(null);
+          setMenu({
+            at: menuAt(event),
+            target: { kind: 'member', memberId: person.id, channelId: person.channelId, live: person.live },
+          });
+        }}
+        onClose={toggleMembers}
+      />
+      {card && data.profiles[card.memberId] && (
+        <PersonCard
+          key={card.memberId}
+          anchor={card.anchor}
+          person={{ ...cardPerson!, custom: cardPerson!.online ? activeCustom(cardPerson!.custom) : undefined }}
+          accent={data.profiles[card.memberId].accent}
+          about={data.profiles[card.memberId].about}
+          createdAt={data.profiles[card.memberId].createdAt}
+          level={cardPerson!.level}
+          // Cargos: o proprietário vê todos os da pessoa; quem cuida de um cargo, só os que cuida. Para
+          // os demais nada sobre cargos aparece, como no resto do Nimbo.
+          roles={Object.keys(data.memberRoles[card.memberId] || {})
+            .filter((r) => data.roleDefs[r] && (data.owner || data.managers[uid]?.[r]))
+            .map((r) => ({ id: r, name: data.roleDefs[r].name, color: data.roleDefs[r].color }))}
+          you={card.memberId === uid}
+          bell={bellOn(uid, card.memberId)}
+          onBell={card.memberId !== uid ? () => toggleBell(card.memberId) : undefined}
+          onWatch={
+            cardPerson!.live && cardPerson!.channelId && card.memberId !== uid
+              ? () => {
+                  setCard(null);
+                  void join(cardPerson!.channelId!, card.memberId);
+                }
+              : undefined
           }
-          canEditRoles={role === 'owner'}
-          onClose={() => setPermission(null)}
-          onSave={async (level) => {
-            try {
-              if (permission.kind === 'category') await setCategoryAccess(permission.id, level);
-              else await setChannelAccess(permission.id, level);
-              toast.success('Permissão atualizada');
-            } catch (e) {
-              toast.error(e);
-            }
-          }}
-          onSaveRoles={async (roleIds) => {
-            try {
-              if (permission.kind === 'category') await setCategoryRoles(permission.id, roleIds);
-              else await setChannelRoles(permission.id, roleIds);
-              toast.success('Cargos atualizados');
-            } catch (e) {
-              toast.error(e);
-            }
-          }}
+          onEdit={
+            card.memberId === uid
+              ? () => {
+                  setCard(null);
+                  setUserSettings('profile');
+                }
+              : undefined
+          }
+          onNick={
+            data.owner && card.memberId !== uid
+              ? () => {
+                  setCard(null);
+                  actions.rename(card.memberId);
+                }
+              : undefined
+          }
+          onMore={
+            cardMore
+              ? (at) => {
+                  setCard(null);
+                  setMenu({ at, target: cardTarget! });
+                }
+              : undefined
+          }
+          onClose={closeCard}
         />
       )}
-      {showStreamSettings && (
-        <StreamSettingsModal
-          settings={capture}
+
+      {settings && (
+        <ChannelSettings
+          key={settings.kind + settings.id + (settings.tab || '')}
+          uid={uid}
+          data={data}
+          target={settings}
+          onClose={() => setSettings(null)}
+        />
+      )}
+      {menu && (
+        <ContextMenu
+          {...menu.at}
+          onClose={() => setMenu(null)}
+          items={menuItems(menu.target, uid, data, {
+            ...actions,
+            // "Ver perfil" abre o cartão onde o menu estava.
+            profile: (memberId) => {
+              const { x, y } = menu.at;
+              setMenu(null);
+              openCard(memberId, { left: x, right: x, top: y, bottom: y });
+            },
+          })}
+        />
+      )}
+      {userSettings && community.profiles[uid] && (
+        <UserSettings
+          uid={uid}
+          profile={community.profiles[uid]}
+          photo={data.avatars[uid]}
+          custom={activeCustom(ownCustom)}
+          initial={userSettings}
+          covered={showCustom}
+          capture={capture}
           live={Object.keys(snapshot.local).length > 0}
-          onChange={(next) => {
+          onCapture={(next) => {
             setCapture(next);
             saveCaptureSettings(next);
           }}
-          onClose={() => setShowStreamSettings(false)}
+          onCustom={() => setShowCustom(true)}
+          onSignOut={signOut}
+          onClose={() => setUserSettings(null)}
         />
       )}
-      {showProfile && (
-        <Modal title="Seu perfil" kicker="CONTA" size="sm" onClose={() => setShowProfile(false)}>
-          <AvatarPicker uid={uid} name={nickname} photo={data.avatars[uid]} />
-          <NicknameForm
-            initial={nickname}
-            submitLabel="Salvar"
-            onSubmit={async (name) => {
-              await saveProfile(uid, name);
-              toast.success('Perfil atualizado');
-              setShowProfile(false);
-            }}
-          />
-        </Modal>
+      {welcome && (
+        <Welcome
+          name={nickname}
+          onProfile={() => {
+            setWelcome(false);
+            setUserSettings('profile');
+          }}
+          onClose={() => setWelcome(false)}
+        />
+      )}
+      {showCustom && (
+        <CustomStatusEditor
+          uid={uid}
+          current={activeCustom(ownCustom)}
+          onSaved={(text) => {
+            toast.success(text);
+            setShowCustom(false);
+          }}
+          onClose={() => setShowCustom(false)}
+        />
       )}
     </div>
   );

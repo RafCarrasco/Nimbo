@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { gameWatchOf } from '../desktop';
+import { gameWatchOf, type NativeSource } from '../desktop';
 import { db, useEmulators } from '../firebase';
-import { LiveRoom, testTurn, type LiveSnapshot } from '../live/room';
+import { LiveRoom, testTurn, type LiveSnapshot, type RoomOrder } from '../live/room';
 import { isNativeLive, stopNative } from '../live/native';
 import {
   captureCamera,
@@ -27,6 +27,8 @@ const EMPTY: LiveSnapshot = {
 type Handlers = {
   onIssue: (message: string) => void;
   onKicked: (message: string) => void;
+  // A equipe desconectou esta conta do canal ou a moveu para outro.
+  onOrder: (order: RoomOrder) => void;
 };
 
 // Liga o LiveRoom ao React e garante uma única sala ativa por vez (e por usuário entre abas).
@@ -53,7 +55,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
       setBusy('joining');
       try {
         await leave();
-        const room = new LiveRoom(
+        const room: LiveRoom = new LiveRoom(
           db,
           uid,
           roomId,
@@ -64,6 +66,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
               handlersRef.current.onKicked(message);
             } else handlersRef.current.onIssue(message);
           },
+          (order) => current.current === room && handlersRef.current.onOrder(order),
         );
         current.current = room;
         try {
@@ -85,7 +88,8 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
   );
 
   // replace = trocar a tela/janela de uma live que já está no ar, sem encerrá-la.
-  const start = useCallback(async (kind: StreamKind, settings: CaptureSettings, replace = false) => {
+  // source = no app, a tela ou janela já decidida (atalho global): o seletor não abre.
+  const start = useCallback(async (kind: StreamKind, settings: CaptureSettings, replace = false, source?: NativeSource) => {
     const room = current.current;
     if (!room) return;
     setBusy('starting');
@@ -99,7 +103,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
             )
           : kind === 'camera'
             ? await captureCamera(settings)
-            : await captureScreen(settings);
+            : await captureScreen(settings, source);
       if (current.current !== room) {
         // Saiu do canal enquanto a captura abria: no app em Rust é preciso parar o motor também.
         if (isNativeLive(stream)) stopNative(stream);
@@ -123,6 +127,10 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
   }, []);
 
   const retry = useCallback((id: string) => current.current?.retry(id), []);
+  // Avisa ao canal quais lives esta sessão está assistindo.
+  const watch = useCallback((keys: string[]) => current.current?.setWatching(keys), []);
+  // Liga e desliga a leitura das prévias das lives (só enquanto elas aparecem na tela).
+  const previews = useCallback((on: boolean) => current.current?.watchPreviews(on), []);
 
   // Suporte no console: nimboDebug() mostra cada conexão P2P; nimboTurnTest() confere o TURN.
   useEffect(() => {
@@ -158,7 +166,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
     };
   }, [uid]);
 
-  return { snapshot, busy, join, leave, start, stop, retry };
+  return { snapshot, busy, join, leave, start, stop, retry, watch, previews };
 }
 
 function keepDevParams(prefix = '?') {

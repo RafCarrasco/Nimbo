@@ -1,19 +1,28 @@
 import { useEffect, useState } from 'react';
-import { Check, FolderPlus, ImageOff, LoaderCircle, Pencil, Plus, Settings, Tag, Trash2, UserX, X } from 'lucide-react';
+import {
+  Check,
+  FolderPlus,
+  ImageOff,
+  LoaderCircle,
+  Pencil,
+  Plus,
+  Settings,
+  Tag,
+  Trash2,
+  UserX,
+  X,
+} from 'lucide-react';
 import { Avatar } from './Avatar';
 import { NetworkSettings } from './NetworkSettings';
 import {
   approveMember,
   assignRole,
-  createRole,
-  deleteRole,
   setMemberRole,
-  updateRole,
-  ROLE_COLORS,
   createCategory,
   deleteCategory,
   deleteChannel,
   editChannel,
+  moveChannel,
   isSystemChannel,
   rejectRequest,
   renameCategory,
@@ -21,17 +30,27 @@ import {
   setAvatar,
   roleLabel,
   isStaff,
+  visibleChannelNames,
+  unbanMember,
   watchApprovedMembers,
+  watchBanned,
   watchRequests,
   DEFAULT_CATEGORY_ID,
   type AccessRequest,
+  type Ban,
   type CommunityRole,
+  sortCategories,
+  sortChannels,
 } from '../community';
 import type { CommunityData } from '../hooks/useCommunity';
+import type { SettingsTarget } from './ChannelSettings';
+import { RoleEditor } from './RoleEditor';
+import { GroupAdmin } from './GroupAdmin';
 import { useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
 
-type Tab = 'members' | 'requests' | 'roles' | 'channels' | 'network';
+export type AdminTab = 'members' | 'requests' | 'roles' | 'channels' | 'network' | 'group';
+type Tab = AdminTab;
 const nameRule = (v: string) =>
   v.trim().length < 2 || v.trim().length > 32 ? 'Use de 2 a 32 caracteres.' : '';
 
@@ -39,28 +58,45 @@ export function AdminPanel({
   uid,
   data,
   onClose,
-  onPermission,
+  onSettings,
+  onMemberMenu,
   onCreateChannel,
+  initialTab,
 }: {
   uid: string;
   data: CommunityData;
   onClose: () => void;
-  onPermission: (target: { kind: 'category' | 'channel'; id: string }) => void;
+  onSettings: (target: SettingsTarget) => void;
+  // Menu da pessoa (o mesmo do botão direito na barra lateral).
+  onMemberMenu: (event: React.MouseEvent, memberId: string) => void;
   onCreateChannel: (categoryId: string) => void;
+  initialTab?: Tab;
 }) {
   const owner = data.roles[uid] === 'owner';
   const staff = isStaff(data.roles[uid] || 'member');
   const network = owner || Boolean(data.netAdmins[uid]);
-  const [tab, setTab] = useState<Tab>(owner ? 'requests' : staff ? 'channels' : 'network');
+  // Quem cuida de algum cargo sem ser o proprietário: vê só o painel dos grupos dele.
+  const managed = owner ? [] : Object.keys(data.managers[uid] || {}).filter((roleId) => data.roleDefs[roleId]);
+  const manager = managed.length > 0;
+  const [tab, setTab] = useState<Tab>(
+    initialTab ?? (owner ? 'requests' : manager ? 'group' : staff ? 'channels' : 'network'),
+  );
   const [requests, setRequests] = useState<Record<string, AccessRequest>>({});
   const [approved, setApproved] = useState<Record<string, boolean>>({});
+  const [banned, setBanned] = useState<Record<string, Ban>>({});
   const [busy, setBusy] = useState('');
+  // Grupos marcados em cada solicitação, para aprovar a pessoa já dentro deles.
+  const [picked, setPicked] = useState<Record<string, Record<string, true>>>({});
   const toast = useToast();
   const dialogs = useDialogs();
 
   useEffect(() => {
     if (!owner) return;
-    const offs = [watchRequests(setRequests, toast.error), watchApprovedMembers(setApproved, toast.error)];
+    const offs = [
+      watchRequests(setRequests, toast.error),
+      watchApprovedMembers(setApproved, toast.error),
+      watchBanned(setBanned),
+    ];
     return () => offs.forEach((off) => off());
   }, [owner, toast]);
 
@@ -76,22 +112,24 @@ export function AdminPanel({
     }
   };
 
-  const pending = Object.entries(requests).filter(([id]) => !approved[id]);
-  const memberIds = [
-    ...new Set([...Object.keys(data.profiles), ...Object.keys(approved).filter((id) => approved[id])]),
-  ];
+  // Quem ainda não entrou, e quem já é membro mas pediu, por convite, um grupo que ainda não tem.
+  const pending = Object.entries(requests).filter(
+    ([id, request]) => !approved[id] || Boolean(request.roleId && !data.memberRoles[id]?.[request.roleId]),
+  );
+  // Só quem está aprovado: quem teve o acesso revogado sai da lista (o nome e a foto ficam guardados).
+  const memberIds = Object.keys(approved).filter((id) => approved[id]);
   const tabs: Array<[Tab, string, number?]> = [
+    ...(manager ? ([['group', managed.length > 1 ? 'Meus grupos' : 'Meu grupo']] as Array<[Tab, string]>) : []),
     ...(owner ? ([['requests', 'Solicitações', pending.length]] as Array<[Tab, string, number]>) : []),
-    ...(staff ? ([['members', 'Membros']] as Array<[Tab, string]>) : []),
+    ...(owner ? ([['members', 'Membros']] as Array<[Tab, string]>) : []),
     ...(owner ? ([['roles', 'Cargos']] as Array<[Tab, string]>) : []),
     ...(staff ? ([['channels', 'Canais']] as Array<[Tab, string]>) : []),
     ...(network ? ([['network', 'Rede']] as Array<[Tab, string]>) : []),
   ];
   const roleEntries = Object.entries(data.roleDefs).sort((a, b) => a[1].createdAt - b[1].createdAt);
-  const nextColor = ROLE_COLORS[roleEntries.length % ROLE_COLORS.length];
-  const roleNameRule = (v: string) =>
-    v.trim().length < 2 || v.trim().length > 24 ? 'Use de 2 a 24 caracteres.' : '';
-
+  const nameOfMember = (id: string) =>
+    data.profiles[id]?.displayName || requests[id]?.email || 'Ainda sem nickname';
+  const sortedMembers = [...memberIds].sort((a, b) => nameOfMember(a).localeCompare(nameOfMember(b)));
   return (
     <section className="admin">
       <header className="admin-head">
@@ -118,46 +156,114 @@ export function AdminPanel({
         ))}
       </div>
 
+      {tab === 'group' && manager && <GroupAdmin uid={uid} data={data} onMemberMenu={onMemberMenu} />}
+
       {tab === 'requests' && (
         <div className="admin-list">
           {pending.length === 0 && <p className="empty muted">Nenhuma solicitação pendente.</p>}
-          {pending.map(([id, request]) => (
+          {pending.length > 0 && roleEntries.length > 0 && (
+            <p className="muted admin-note">
+              Marque os grupos antes de aprovar: a pessoa já entra vendo os canais deles. Sem nenhum marcado,
+              ela vê só os canais abertos a todos.
+            </p>
+          )}
+          {pending.map(([id, request]) => {
+            // Quem veio por convite já chega com o cargo do convite marcado (dá para desmarcar).
+            const marks = picked[id] ?? (request.roleId && data.roleDefs[request.roleId] ? { [request.roleId]: true as const } : {});
+            const chosen = roleEntries.filter(([roleId]) => marks[roleId]);
+            return (
             <div className="admin-row" key={id}>
-              <span className="avatar">{request.email.slice(0, 1).toUpperCase()}</span>
+              <span className="avatar">{(request.name || request.email).slice(0, 1).toUpperCase()}</span>
               <div className="admin-row-text">
-                <strong>{request.email}</strong>
+                <strong>{request.name || request.email}</strong>
                 <small className="muted">
+                  {request.name ? request.email + ' · ' : ''}
                   Pediu acesso em {new Date(request.createdAt).toLocaleString('pt-BR')}
+                  {request.roleId && data.roleDefs[request.roleId]
+                    ? ` · pelo convite de ${data.roleDefs[request.roleId].name}`
+                    : ''}
                 </small>
+                {roleEntries.length > 0 && (
+                  <div className="role-chips">
+                    {roleEntries.map(([roleId, def]) => {
+                      const on = Boolean(marks[roleId]);
+                      return (
+                        <button
+                          key={roleId}
+                          className={'role-chip' + (on ? ' on' : '')}
+                          style={{ '--role': def.color } as React.CSSProperties}
+                          disabled={busy !== ''}
+                          aria-pressed={on}
+                          title={on ? 'Não entrar neste grupo' : 'Entrar já neste grupo'}
+                          onClick={() =>
+                            setPicked((old) => {
+                              const mine = { ...marks };
+                              if (on) delete mine[roleId];
+                              else mine[roleId] = true;
+                              return { ...old, [id]: mine };
+                            })
+                          }
+                        >
+                          <span className="role-dot" />
+                          {def.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
               <button
                 className="button ghost"
                 disabled={busy !== ''}
-                onClick={() => void run('reject:' + id, () => rejectRequest(id), 'Solicitação recusada')}
+                onClick={() => void run('reject:' + id, () => rejectRequest(id, request.roleId), 'Solicitação recusada')}
               >
                 Recusar
               </button>
               <button
                 className="button primary"
                 disabled={busy !== ''}
-                onClick={() => void run('approve:' + id, () => approveMember(id), 'Acesso liberado')}
+                onClick={() =>
+                  void run(
+                    'approve:' + id,
+                    () =>
+                      approveMember(
+                        id,
+                        chosen.map(([roleId]) => roleId),
+                        request.roleId,
+                      ),
+                    chosen.length
+                      ? 'Acesso liberado em ' + chosen.map(([, def]) => def.name).join(', ')
+                      : 'Acesso liberado',
+                  )
+                }
               >
                 {busy === 'approve:' + id ? <LoaderCircle size={16} className="spin" /> : <Check size={16} />}
                 Aprovar
               </button>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
-      {tab === 'members' && (
+      {tab === 'members' && owner && (
         <div className="admin-list">
-          {memberIds.map((id) => {
-            const profile = data.profiles[id];
+          <p className="muted admin-note">
+            Só você vê tudo. <strong>Administrador</strong> cria e organiza os canais que enxerga, mas não entra
+            em grupo do qual não faz parte. Quem vê o quê é decidido pelos <strong>cargos</strong>: clique num
+            cargo abaixo do nome para dar ou tirar.
+          </p>
+          {roleEntries.length === 0 && (
+            <button className="button ghost align-start" onClick={() => setTab('roles')}>
+              <Tag size={16} /> Criar o primeiro cargo (grupo)
+            </button>
+          )}
+          {sortedMembers.map((id) => {
             const role: CommunityRole = data.roles[id] || 'member';
-            const name = profile?.displayName || requests[id]?.email || 'Ainda sem nickname';
+            const name = nameOfMember(id);
+            const sees = visibleChannelNames(id, data);
             return (
-              <div className="admin-row" key={id}>
+              <div className="admin-row" key={id} onContextMenu={(e) => onMemberMenu(e, id)}>
                 <Avatar photo={data.avatars[id]} name={name} />
                 <div className="admin-row-text">
                   <strong>
@@ -165,20 +271,25 @@ export function AdminPanel({
                     {id === uid && <span className="muted"> (você)</span>}
                   </strong>
                   <small className="muted">{roleLabel[role]}</small>
-                  {roleEntries.length > 0 && (owner || data.memberRoles[id]) && (
+                  <small className="muted sees" title={sees.join(', ')}>
+                    {role === 'owner'
+                      ? 'Vê tudo'
+                      : sees.length
+                        ? 'Vê: ' + sees.join(', ')
+                        : 'Não vê nenhum canal'}
+                  </small>
+                  {roleEntries.length > 0 && role !== 'owner' && (
                     <div className="role-chips">
-                      {roleEntries
-                        .filter(([roleId]) => owner || data.memberRoles[id]?.[roleId])
-                        .map(([roleId, def]) => {
+                      {roleEntries.map(([roleId, def]) => {
                           const on = Boolean(data.memberRoles[id]?.[roleId]);
                           return (
                             <button
                               key={roleId}
                               className={'role-chip' + (on ? ' on' : '')}
                               style={{ '--role': def.color } as React.CSSProperties}
-                              disabled={!owner || busy !== ''}
+                              disabled={busy !== ''}
                               aria-pressed={on}
-                              title={owner ? (on ? 'Tirar cargo' : 'Dar cargo') : undefined}
+                              title={on ? 'Tirar cargo' : 'Dar cargo'}
                               onClick={() =>
                                 void run(
                                   'mrole:' + id,
@@ -195,7 +306,7 @@ export function AdminPanel({
                     </div>
                   )}
                 </div>
-                {owner && id !== uid && (
+                {id !== uid && (
                   <>
                     <select
                       aria-label={'Nível de ' + name}
@@ -206,7 +317,7 @@ export function AdminPanel({
                         void run(
                           'role:' + id,
                           () => assignRole(id, e.target.value as CommunityRole),
-                          'Cargo atualizado',
+                          'Nível atualizado',
                         )
                       }
                     >
@@ -221,18 +332,23 @@ export function AdminPanel({
                       onClick={async () => {
                         const ok = await dialogs.confirm({
                           title: 'Revogar acesso?',
-                          message: `${name} sai da comunidade imediatamente e precisará de uma nova aprovação.`,
+                          message: `${name} sai da comunidade imediatamente, perde o nível e os cargos e precisará de uma nova aprovação.`,
                           confirmLabel: 'Revogar',
                           danger: true,
                         });
-                        if (ok) await run('revoke:' + id, () => revokeMember(id), 'Acesso revogado');
+                        if (ok)
+                          await run(
+                            'revoke:' + id,
+                            () => revokeMember(id, data.memberRoles[id]),
+                            'Acesso revogado',
+                          );
                       }}
                     >
                       <UserX size={16} />
                     </button>
                   </>
                 )}
-                {owner && id !== uid && data.avatars[id] && (
+                {id !== uid && data.avatars[id] && (
                   <button
                     className="icon-button"
                     title="Remover foto"
@@ -249,88 +365,25 @@ export function AdminPanel({
         </div>
       )}
 
-      {tab === 'network' && network && <NetworkSettings uid={uid} owner={owner} data={data} />}
-
-      {tab === 'roles' && (
+      {tab === 'members' && owner && Object.keys(banned).length > 0 && (
         <div className="admin-list">
-          <p className="muted">
-            Cargos funcionam como grupos de amigos. Marque-os na engrenagem de uma categoria ou canal: só quem
-            tiver um dos cargos marcados vê aquela parte da comunidade. Administradores veem tudo.
-          </p>
-          <button
-            className="button ghost align-start"
-            onClick={async () => {
-              const name = await dialogs.prompt({
-                title: 'Novo cargo',
-                label: 'Nome (ex.: Faculdade, Trampo)',
-                validate: roleNameRule,
-                confirmLabel: 'Criar',
-              });
-              if (name) await run('newrole', () => createRole(name, nextColor), 'Cargo criado');
-            }}
-          >
-            <Tag size={16} /> Novo cargo
-          </button>
-          {roleEntries.length === 0 && <p className="empty muted">Nenhum cargo criado ainda.</p>}
-          {roleEntries.map(([roleId, def]) => {
-            const count = Object.values(data.memberRoles).filter((r) => r[roleId]).length;
-            const nextIndex = (ROLE_COLORS.indexOf(def.color) + 1) % ROLE_COLORS.length;
+          <span className="option-label">BANIDOS ({Object.keys(banned).length})</span>
+          <p className="muted admin-note">Quem está aqui não consegue pedir para entrar. Desbanir só devolve o direito de pedir.</p>
+          {Object.entries(banned).map(([id, ban]) => {
+            const name = data.profiles[id]?.displayName || ban.name || 'Pessoa';
             return (
-              <div className="admin-row" key={roleId}>
-                <button
-                  className="role-swatch"
-                  style={{ background: def.color }}
-                  title="Trocar cor"
-                  aria-label={'Trocar cor de ' + def.name}
-                  disabled={busy !== ''}
-                  onClick={() =>
-                    void run(
-                      'color',
-                      () => updateRole(roleId, { color: ROLE_COLORS[nextIndex] }),
-                      'Cor atualizada',
-                    )
-                  }
-                />
+              <div className="admin-row" key={id}>
+                <Avatar photo={data.avatars[id]} name={name} />
                 <div className="admin-row-text">
-                  <strong style={{ color: def.color }}>{def.name}</strong>
-                  <small className="muted">{count === 1 ? '1 pessoa' : `${count} pessoas`}</small>
+                  <strong>{name}</strong>
+                  <small className="muted">Banido em {new Date(ban.at).toLocaleString('pt-BR')}</small>
                 </div>
                 <button
-                  className="icon-button tiny"
-                  title="Renomear"
-                  aria-label={'Renomear ' + def.name}
-                  onClick={async () => {
-                    const name = await dialogs.prompt({
-                      title: 'Renomear cargo',
-                      label: 'Nome',
-                      initial: def.name,
-                      validate: roleNameRule,
-                    });
-                    if (name) await run('rrole', () => updateRole(roleId, { name }), 'Cargo atualizado');
-                  }}
+                  className="button ghost"
+                  disabled={busy !== ''}
+                  onClick={() => void run('unban:' + id, () => unbanMember(id), `${name} pode pedir para entrar de novo`)}
                 >
-                  <Pencil size={14} />
-                </button>
-                <button
-                  className="icon-button tiny danger"
-                  title="Excluir"
-                  aria-label={'Excluir ' + def.name}
-                  onClick={async () => {
-                    const ok = await dialogs.confirm({
-                      title: 'Excluir cargo?',
-                      message: `${def.name} sai de todas as pessoas, categorias e canais. Áreas que só esse cargo via passam a ser visíveis para todos.`,
-                      confirmLabel: 'Excluir',
-                      danger: true,
-                    });
-                    if (ok)
-                      await run(
-                        'drole',
-                        () => deleteRole(roleId, data.memberRoles, data.categoryRoles, data.channelRoles),
-                        'Cargo excluído',
-                      );
-                  }}
-                >
-                  <Trash2 size={14} />
+                  Desbanir
                 </button>
               </div>
             );
@@ -338,7 +391,18 @@ export function AdminPanel({
         </div>
       )}
 
-      {tab === 'channels' && (
+      {tab === 'network' && network && <NetworkSettings uid={uid} owner={owner} data={data} />}
+
+      {tab === 'roles' && owner && (
+        <RoleEditor
+          uid={uid}
+          data={data}
+          members={sortedMembers.filter((id) => (data.roles[id] || 'member') !== 'owner')}
+          nameOf={nameOfMember}
+        />
+      )}
+
+      {tab === 'channels' && staff && (
         <div className="admin-list">
           <button
             className="button ghost align-start"
@@ -349,21 +413,40 @@ export function AdminPanel({
                 validate: nameRule,
                 confirmLabel: 'Criar',
               });
-              if (name) await run('cat', () => createCategory(uid, name), 'Categoria criada');
+              // Quem não é o proprietário cria a categoria já dentro de um grupo de que cuida.
+              if (name) await run('cat', () => createCategory(uid, name, owner ? [] : managed.slice(0, 1)), 'Categoria criada');
             }}
+            disabled={!owner && !manager}
+            title={!owner && !manager ? 'Só quem cuida de um grupo cria categorias' : undefined}
           >
-            <FolderPlus size={16} /> Nova categoria
+            <FolderPlus size={16} /> Nova categoria{!owner && manager ? ` em ${data.roleDefs[managed[0]].name}` : ''}
           </button>
-          {Object.entries(data.categories)
-            .sort((a, b) => a[1].order - b[1].order)
-            .map(([categoryId, category]) => {
-              const channels = Object.entries(data.channels).filter(
-                ([, c]) => (c.categoryId || DEFAULT_CATEGORY_ID) === categoryId,
+          {sortCategories(Object.entries(data.categories)).map(([categoryId, category]) => {
+              const channels = sortChannels(
+                Object.entries(data.channels).filter(([, c]) => (c.categoryId || DEFAULT_CATEGORY_ID) === categoryId),
               );
+              // Quem enxerga a categoria: os cargos marcados nela, ou todo mundo que foi aprovado.
+              const seenBy = (data.categoryRoles[categoryId] || []).map((r) => data.roleDefs[r]?.name).filter(Boolean);
+              const hasRoles = Object.keys(data.roleDefs).length > 0;
               return (
                 <div className="admin-group" key={categoryId}>
                   <div className="admin-group-head">
-                    <strong>{category.name}</strong>
+                    <span className="admin-group-title">
+                      <strong>{category.name}</strong>
+                      {seenBy.length > 0 ? (
+                        <small className="scope-tag">só {seenBy.join(', ')}</small>
+                      ) : (
+                        hasRoles &&
+                        !(data.categoryRoles[categoryId] || []).length && (
+                          <small
+                            className="scope-tag warn"
+                            title="Qualquer pessoa aprovada vê esta categoria, de qualquer grupo. Para fechar, abra Cargos → Acesso."
+                          >
+                            aberta a todos
+                          </small>
+                        )
+                      )}
+                    </span>
                     <span className="row-actions visible">
                       <button
                         className="icon-button tiny"
@@ -377,7 +460,7 @@ export function AdminPanel({
                         className="icon-button tiny"
                         title="Permissões"
                         aria-label={'Permissões de ' + category.name}
-                        onClick={() => onPermission({ kind: 'category', id: categoryId })}
+                        onClick={() => onSettings({ kind: 'category', id: categoryId })}
                       >
                         <Settings size={14} />
                       </button>
@@ -417,7 +500,11 @@ export function AdminPanel({
                                 danger: true,
                               });
                               if (ok)
-                                await run('dcat', () => deleteCategory(categoryId), 'Categoria excluída');
+                                await run(
+                                  'dcat',
+                                  () => deleteCategory(categoryId, data.categoryRoles[categoryId]),
+                                  'Categoria excluída',
+                                );
                             }}
                           >
                             <Trash2 size={14} />
@@ -440,7 +527,13 @@ export function AdminPanel({
                           onChange={(e) =>
                             void run(
                               'move',
-                              () => editChannel(id, { categoryId: e.target.value }),
+                              () =>
+                                moveChannel(
+                                  id,
+                                  channel.categoryId || DEFAULT_CATEGORY_ID,
+                                  e.target.value,
+                                  Boolean(data.channelRoles[id]?.length),
+                                ),
                               'Canal movido',
                             )
                           }
@@ -456,7 +549,7 @@ export function AdminPanel({
                         className="icon-button tiny"
                         title="Permissões"
                         aria-label={'Permissões de ' + channel.name}
-                        onClick={() => onPermission({ kind: 'channel', id })}
+                        onClick={() => onSettings({ kind: 'channel', id })}
                       >
                         <Settings size={14} />
                       </button>
@@ -489,7 +582,12 @@ export function AdminPanel({
                                 confirmLabel: 'Excluir',
                                 danger: true,
                               });
-                              if (ok) await run('dch', () => deleteChannel(id), 'Canal excluído');
+                              if (ok)
+                                await run(
+                                  'dch',
+                                  () => deleteChannel(id, channel.categoryId || DEFAULT_CATEGORY_ID, data.channelRoles[id]),
+                                  'Canal excluído',
+                                );
                             }}
                           >
                             <Trash2 size={14} />

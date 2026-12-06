@@ -1,6 +1,6 @@
 [package]
 name = "nimbo-app"
-version = "0.5.4"
+version = "0.6.4"
 edition = "2024"
 publish = false
 description = "Nimbo desktop shell in Rust (Tauri 2): the site inside WebView2 plus the native bridge. Experimental."
@@ -23,7 +23,17 @@ base64 = "0.22"
 # Acesso ao navegador embutido para liberar os caminhos de rede (network.rs). Mesmas versões que o
 # Tauri já usa.
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation"] }
+# Win32_UI_Input_KeyboardAndMouse e Win32_System_SystemInformation: tempo sem tocar no computador,
+# para o "ausente automático" (shortcuts.rs). Os outros três: a janela que está na frente e a
+# escuta de teclas dos atalhos que o Windows não deixa registrar (shortcuts.rs, listen.rs).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # Atualização automática: confere a assinatura do instalador novo antes de instalar (src/update.rs).
 # native-tls: usa os certificados do Windows, como o navegador (antivírus e proxy que inspecionam
 # HTTPS instalam a raiz deles lá). Sem "zip": no Windows a atualização é o próprio instalador.
@@ -35,6 +45,8 @@ url = "2"
 getrandom = "0.3"
 # Abre links no navegador padrão pelo ShellExecute (sem a feature, a crate chama o PowerShell).
 open = { version = "5", features = ["shellexecute-on-windows"] }
+# Atalhos globais: teclas que valem com o Nimbo atrás do jogo (src/shortcuts.rs).
+tauri-plugin-global-shortcut = "2"
 
 [profile.release]
 opt-level = 3

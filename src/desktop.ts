@@ -30,7 +30,10 @@ type DesktopBridge = {
   onAudio(id: string, onData: (chunk: Uint8Array) => void, onEnd: (error: string) => void): () => void;
   // A partir do app 0.3.2: aviso de atualização baixada, mostrado pelo site.
   watchUpdate?(onReady: (info: { version: string }) => void): Promise<Result<{ version: string } | null>>;
-  installUpdate?(): Promise<void>;
+  // App em Rust: `false` quando não havia atualização baixada para instalar. Electron: nada.
+  installUpdate?(): Promise<Result<boolean> | void>;
+  // App em Rust 0.5.7+: confere agora e devolve a versão baixada, se houver.
+  checkUpdate?(): Promise<Result<{ version: string } | null>>;
   // A partir do app 0.3.8: progresso do download da atualização (0 a 100).
   onUpdateProgress?(onProgress: (percent: number) => void): () => void;
   // A partir do app 0.3.4: avisa quando o jogo transmitido sai ou volta para a frente.
@@ -43,6 +46,21 @@ type DesktopBridge = {
   engine?: 'rust';
   // Versão do app em Rust (o user agent dele não informa).
   appVersion?: string;
+  // App em Rust 0.6.0+: atalhos que valem com o Nimbo atrás de outro programa (lib/shortcuts.ts).
+  shortcuts?: {
+    // Troca todos os atalhos de uma vez: ação → "Ctrl+Shift+F9" (teclas pelo `KeyboardEvent.code`).
+    // Devolve, por ação, null (valendo) ou o motivo de não ter dado. `onPressed` recebe cada toque.
+    // `shared` (app 0.6.1+): ações cujo atalho o app só escuta, porque o Windows não deixa registrar
+    // (o F12, ou uma combinação que outro programa já pegou); a tecla vale nos dois programas.
+    set(
+      bindings: Record<string, string>,
+      onPressed: (action: string) => void,
+    ): Promise<Result<Record<string, string | null>> & { shared?: string[] }>;
+    // Traz a janela do Nimbo para a frente.
+    show(): Promise<Result<null>>;
+  };
+  // App em Rust 0.6.0+: segundos sem tocar no teclado ou no mouse, em qualquer programa.
+  idleSeconds?(): Promise<Result<number>>;
   media?: {
     // source nulo = tela principal. Chamar de novo troca a fonte sem derrubar quem assiste.
     start(
@@ -51,12 +69,28 @@ type DesktopBridge = {
       // audio: "system" = tudo menos o próprio Nimbo; { app: pid } = só aquele programa; sem o campo, sem som.
       // watch: processo do jogo, para saber quando ele sai da frente ou fecha (ver state).
       options?: { audio?: 'system' | { app: number }; watch?: number },
-    ): Promise<Result<null>>;
+      // App 0.6.4+: `monitor` diz se a captura acabou sendo de um monitor inteiro (a janela pedida cobre a
+      // tela, como um jogo que estava minimizado e voltou em tela cheia). Antes disso, não vem valor.
+    ): Promise<Result<{ monitor?: boolean } | null>>;
     // Live pausada: quem assiste vê uma tela escura no lugar da captura.
     pause?(paused: boolean): Promise<Result<null>>;
     // capturing: a fonte ainda existe. foreground: o jogo vigiado está na frente (null = não se sabe
     // ou não há jogo vigiado). ended: o processo do jogo terminou.
-    state?(): Promise<Result<{ capturing: boolean; foreground: boolean | null; ended: boolean }>>;
+    // O resto é o motor contando como está mandando: quantos assistem, codificador e resolução,
+    // taxa pedida e produzida (bits por segundo) e, do app 0.5.9 em diante, o que limita a taxa.
+    state?(): Promise<
+      Result<{
+        capturing: boolean;
+        foreground: boolean | null;
+        ended: boolean;
+        viewers?: number;
+        encoder?: string;
+        targetBitrate?: number;
+        producedBitrate?: number;
+        lowestEstimate?: number;
+        lossLimit?: number;
+      }>
+    >;
     // Oferta WebRTC de um espectador (JSON) → identificador da conexão e resposta (JSON).
     accept(offer: string): Promise<Result<{ id: number; answer: string }>>;
     close(id: number): Promise<void>;
@@ -66,6 +100,9 @@ type DesktopBridge = {
     // Imagens em data URL, pedidas uma a uma. Miniatura nula = não deu para capturar (minimizada etc.).
     thumbnail?(id: string): Promise<Result<string | null>>;
     icon?(id: string): Promise<Result<string | null>>;
+    // App 0.6.1+: a janela em que a pessoa está (a da frente no toque de um atalho global). Null
+    // quando é o próprio Nimbo ou a área de trabalho.
+    front?(): Promise<Result<NativeSource | null>>;
   };
 };
 export type NativeMedia = NonNullable<DesktopBridge['media']>;

@@ -203,13 +203,226 @@ verdade e silêncio de 8 s (`NIMBO_QUIET_MS=8000`): o espectador remoto mandou p
 - Nesta máquina, UDP entre dois soquetes em 127.0.0.1 não é entregue (filtro de rede local): testes de rede usam
   o endereço da placa.
 
-Limites: as lives pelo navegador embutido (webcam) e quem assiste pelo site não passam pelo motor e continuam
-dependendo de quem testa primeiro; e é quem transmite que precisa estar na 0.5.2. O relógio da máquina do dono
+### Lives pelo navegador: quem manda o primeiro pacote (site, 15/11/2026)
+
+O silêncio do motor só vale para as lives de tela do app. Webcam e quem transmite pelo site usam a conexão do
+navegador, onde quem responde à oferta acaba testando os caminhos primeiro. Com quem transmite atrás de um
+modem como o da Vivo, o primeiro pacote chegava de fora e a conversa morria.
+
+O navegador não deixa escolher a hora do pacote, mas um lado só consegue mandar para os endereços que já
+recebeu. Medido em 15/11/2026 com o PC do dono ligado direto no modem da Vivo (modo roteador) e um Chrome num
+servidor do GitHub Actions, no app (WebView2) e no Electron:
+
+| Como a oferta sai daqui | Resultado nos dois programas |
+| --- | --- |
+| Com os endereços (o lado de fora testa primeiro) | falhou |
+| Sem os endereços; eles seguem 1,5 s depois de a resposta ser aplicada (este lado testa primeiro) | conectou, IPv4 público dos dois lados |
+
+Também medido: pedir "rota nova" no Chromium abre portas novas (61338/61339 viraram 61340/61341), então uma
+conversa morta numa tentativa não contamina a seguinte.
+
+O que o site faz agora (`src/live/iceOrder.ts`, usado em `src/live/room.ts`):
+
+- **Primeira tentativa**: como sempre foi, a não ser que este aparelho já tenha aprendido que a rede dele
+  precisa mandar primeiro.
+- **Depois de uma falha**, as duas ordens são tentadas em sequência. Quem manda primeiro segura os próprios
+  endereços até já ter mandado testes para os do outro lado (confere pelos números do próprio navegador, com
+  mínimo de 0,7 s e teto de 2,5 s); o outro lado espera 2 s antes de aplicar os endereços recebidos. Cada lado
+  age sozinho e as duas ações dão no mesmo, então funciona com o outro lado em versão antiga do site.
+- **Aprendizado**: se só conectou com este lado mandando primeiro, depois de falhar do outro jeito, o aparelho
+  guarda isso por 30 dias (`nimbo.ice.lead` no armazenamento local) e passa a mandar primeiro já na primeira
+  tentativa. O contrário apaga a anotação.
+- O "Copiar diagnóstico" mostra a ordem da rodada atual (`firstPacket`).
+
+No emulador, com duas contas e uma webcam de teste, as quatro combinações conectaram: um lado segurando, um
+lado esperando, os dois esperando (2 s) e os dois segurando (libera sozinho em 5 s).
+
+Não resolve: os **dois** lados atrás de roteadores assim (nenhuma ordem serve; só o servidor de retransmissão)
+e NAT simétrico. Não medido: a correção rodando no site entre duas casas de verdade (a bancada mediu o
+mecanismo com uma página de teste, não o `room.ts`), Firefox e Safari, e celular.
+
+### Assistir live do app: IPv4 primeiro, IPv6 depois (site, 23/11/2026)
+
+Relato do dono em 23/11/2026: com o roteador dele em modo AP, o modem da operadora voltou a ser o único
+roteador da casa e ele não conseguia assistir a live de nenhum amigo. No diagnóstico da live, todos os
+caminhos com pedidos enviados e nenhuma resposta, em IPv4 e IPv6.
+
+O que foi medido, do PC dele, contra a live de um amigo (motor 0.5.7), com um participante de teste no canal:
+
+| Espectador de teste | Resultado |
+| --- | --- |
+| Só pacotes UDP, IPv4, mandando assim que a resposta chega (7 rodadas) | 162 pedidos, 162 respostas |
+| Chromium, resposta aplicada inteira (como o site fazia), 3 rodadas | 18 pedidos, 0 respostas em todos os caminhos |
+| Chromium, resposta sem os endereços IPv6 do transmissor | conectou em ~0,2 s, com vídeo |
+| Chromium, resposta sem o endereço privado do transmissor (IPv6 mantido) | não conectou |
+| Chromium, função nova do site (IPv6 oferecido 1 s depois), 4 rodadas | conectou em ~0,2 s, mais de 100 quadros |
+
+- **Causa:** o navegador testa os pares IPv6 antes do endereço público IPv4 (que sai ~0,5 s depois, medido).
+  Na rede dele o IPv6 tem endereço e sai, mas a volta não chega. O pacote IPv6 chega ao motor de quem
+  transmite, que encerra o silêncio inicial (`Quiet`) para **todos** os caminhos e passa a mandar pelo
+  IPv4 com vida normal. Esse pacote IPv4 bate no modem de quem assiste antes do primeiro pacote IPv4 de
+  dentro, e o modem mata a conversa.
+- **Correção no site** (`src/live/iceFamily.ts` + `NativeReceiver.onAnswer`): a resposta é aplicada sem os
+  endereços IPv6 do transmissor; eles são oferecidos ao navegador 1 s depois, se ainda não conectou. Vale
+  para quem assiste, com qualquer versão do app de quem transmite. Quem só conecta por IPv6 espera 1 s a mais.
+- **Falta no motor:** o silêncio deveria acabar por caminho (um pacote IPv6 não libera o IPv4). Enquanto
+  isso, quem assiste por um site antigo, ou pelo app nativo, continua com a falha.
+
+Descartado por medição no mesmo dia: NAT do amigo (porta estável nos três servidores STUN), distância curta
+entre as casas (mais de 5 saltos), duas portas anunciadas com uma só em uso, e travamento do motor ao
+aceitar a oferta (17 ms com o motor local). O modem dele não aceita UPnP nem NAT-PMP.
+
+### Qualidade com rede apertada (0.5.5)
+
+Bancada de 15/11/2026: janela de teste com movimento fora da tela (1080p, ~48 quadros por segundo), o servidor
+de teste do motor capturando essa janela (`NIMBO_SERVE_WINDOW=<hwnd>`), e um Chrome num servidor do GitHub
+Actions (EUA, 170 ms de ida e volta) assistindo 45 s e medindo a cada 5 s. O lado remoto piora a própria rede
+com regras de filtro: `loss` descarta 3% do que chega; `bw` deixa passar 300 pacotes grandes por segundo (perto
+de 3 Mbps em 1080p).
+
+| Cenário | Antes | Depois |
+| --- | --- | --- |
+| Rede limpa | 1080p, 48 q/s, 6,5 Mbps, sem perda, buffer de 8 a 10 ms | igual |
+| 3% de perda | 1080p, 48 q/s, reenvios (~180 a cada 5 s), travadas de 0,2 s | igual |
+| Banda limitada | **0 q/s**, 40% de perda, imagem parada | 720p, ~24 q/s, 2,2 a 2,6 Mbps, perda de 0 a 6% |
+
+O que estava errado com banda limitada: o controle de banda pedia 0,8 Mbps, mas o codificador da placa não
+comprime 1080p com movimento abaixo de ~4 Mbps e continuava produzindo isso (`produzido_mbps` no servidor de
+teste mostra o alvo e o produzido lado a lado). Duas mudanças em `adapt` (`desktop/rust-media/src/engine.rs`):
+
+- **Escada de qualidade** (`LADDER`): 1080p, 720p, 720p a 30 q/s, 540p a 30, 360p a 30. Desce direto para o
+  degrau que a taxa pedida comporta depois de 2 s apertado (ou um degrau, se é o codificador que não acompanha);
+  sobe um degrau por vez depois de 6 s com folga, e essa espera dobra quando a subida não se sustenta.
+- **Freio pela perda medida**: a cada segundo a conexão informa a perda e os bytes enviados a cada espectador.
+  Com 10% ou mais de perda, o que chegou é o enviado menos o perdido; a taxa fica presa 15% abaixo disso por
+  30 s (dobra a cada recaída, até 4 min) e também não desce além de 60% desse teto. Sem isso a estimativa de
+  banda ia de 0,8 a 3,7 Mbps a cada ~10 s e a imagem travava de 1 a 5 s em cada volta.
+
+O codificador é um só para todos: um espectador com rede apertada baixa a resolução de todos. Dois níveis de
+qualidade continuam sendo a saída para isso. Não medido nesta rodada: fila de quadros por espectador (em rede
+limpa o buffer de quem assiste fica em 8 a 10 ms, sem sinal de acúmulo) e intervalo entre quadros completos
+(com 3% de perda nenhum pedido de quadro completo apareceu; os reenvios bastaram).
+
+A queda periódica a cada ~18 s vista no mesmo dia não era rede nem motor: eram duas sessões da mesma conta no
+canal (app e uma aba de navegador), corrigido no site com `members/{uid}/sid`.
+
+Limites: as lives pelo navegador embutido (webcam) e quem assiste pelo site não passam pelo motor (para elas,
+ver "Lives pelo navegador: quem manda o primeiro pacote"); e é quem transmite que precisa estar na 0.5.2. O relógio da máquina do dono
 estava 111 s adiantado: testes com horário combinado entre máquinas precisam medir essa diferença antes.
 
 O "Copiar diagnóstico" de uma live nativa agora traz, por tentativa: os caminhos que cada lado ofereceu (só o tipo
 de endereço), se a resposta do app de quem transmite chegou e em quanto tempo, o tipo de NAT de quem assiste, os
 testes de caminho e a versão do app de quem transmite (gravada na presença do canal).
+
+### Teto de quadros por segundo (0.5.6)
+
+O teto de 60 quadros por segundo era aplicado pela captura do Windows (`MinimumUpdateInterval` de 1/60 s), que
+descarta o quadro que chega antes do intervalo. Numa fonte mais rápida que o teto isso dá um divisor da taxa da
+fonte: 75 Hz sai a 37,5 (um sim, um não) e 144 Hz a 48, que é o "48 quadros por segundo" de todas as medições
+anteriores deste documento (não era o limite da cena de teste). O teto de 30 dos degraus baixos da escada tinha
+o mesmo defeito.
+
+Agora a captura entrega até o dobro do teto e o ritmo é feito no motor (`Pacer` em
+`desktop/rust-media/src/engine.rs`): passa o primeiro quadro depois de cada batida de um relógio próprio, então
+a média fica no teto, com intervalos um pouco desiguais (em 75 Hz, quatro quadros em cada cinco).
+
+Medido em 15/11/2026, janela de teste a 75 quadros por segundo em 1920x1032, um navegador assistindo ao
+`nimbo-media serve`, as duas versões do motor na mesma bancada:
+
+| Medida | Antes | Depois |
+| --- | --- | --- |
+| Quadros por segundo codificados | 37,5 | 60,0 |
+| Quadros por segundo recebidos pelo navegador | 37 a 38 | 60 |
+| Pacotes perdidos | 0 | 0 |
+| Taxa produzida | 5,0 Mbps | 8,1 Mbps (o teto de 8) |
+| CPU do motor com um espectador (um núcleo) | 2,7% (0 a 7) | 5,1% (3,1 a 7,8) |
+| CPU do motor sem espectador | 1,9% | 1,5% (0,8 a 3,1) |
+
+Mais quadros custam mais banda e um pouco mais de CPU; por quadro, a taxa ficou igual (133 e 135 kb). Não medido:
+tela de 144 Hz de verdade (o teste de unidade cobre 72 a 240 Hz, e a conta dá 60), jogo de verdade, e o teto de
+30 dos degraus baixos numa live real.
+
+### Tela parada não baixa mais a resolução (0.5.8)
+
+Relato do dono em 29/11/2026: a live de um amigo "sempre fica muito ruim". Medido de fora, com um espectador de
+teste, 6 minutos depois de a live começar: **640x360** (depois 960x540 a ~0,8 Mbps), com 0% de perda e 8 ms de
+ida e volta. A rede estava ótima e o motor estava nos degraus mais baixos. Ele mostrava a área de trabalho.
+
+**Causa.** A biblioteca de WebRTC estima a banda medindo o que ela mesma manda. Quando o vídeo gasta bem menos
+que a banda estimada, ela sonda o caminho de 5 em 5 s, e essa sondagem mede o pouco que conseguiu mandar, não o
+que o caminho aguenta. O resultado vira a estimativa. Com `NIMBO_TRACE=1`, em rede local:
+
+| Momento | Banda estimada pela biblioteca |
+| --- | --- |
+| Ao conectar (sondagens do começo) | 4 → 13 → 22 Mbps |
+| 5 s de tela parada (0,1 Mbps de vídeo) | 2,8 Mbps; depois 2,2 a 3,1 |
+| Mais tempo parada | 0,3 a 1,1 Mbps |
+| Rolando uma página (3,3 Mbps de vídeo) | 5,5 a 8,4 Mbps |
+
+O motor acreditava nesse número no primeiro segundo de movimento e descia a resolução; para subir de volta
+exigia banda estimada alta, que a tela parada nunca gera. A cada ciclo parado → movimento descia mais um degrau.
+
+**Correção** (`Trust` em `desktop/rust-media/src/engine.rs`), por espectador:
+
+- Uma queda da estimativa só vale quando a biblioteca diz que o caminho não aguenta o que **já está saindo**
+  (estimativa abaixo de 1,1 vez o vídeo entregue na última janela de 0,5 s) e está saindo pelo menos 1 Mbps.
+  Rede apertada de verdade tem essa cara: a biblioteca estima abaixo do que é entregue.
+- Medição menor que a anterior, mas acima do que está saindo, só diz que o caminho aguenta pelo menos aquilo.
+- Nos 4 primeiros segundos da conexão toda medição vale: as sondagens do começo medem o caminho de verdade.
+- A biblioteca segura o envio na estimativa dela. Quando o vídeo volta a sair e ela ficou num valor de tela
+  parada, a estimativa recomeça do valor confiável (no máximo uma vez a cada 3 s; nos 4 s seguintes só subida
+  vale, porque ela às vezes passa por valores baixos enquanto remonta as medições).
+
+Bancada de 29/11/2026: janela de teste fora da tela (tabela de texto parada, rolagem, e blocos em movimento como
+um jogo), o servidor de teste do motor capturando essa janela, e um espectador Chromium passando por um
+limitador de banda em UDP (balde de fichas, fila de 150 ms).
+
+| Cenário | Motor 0.5.7 | Motor 0.5.8 |
+| --- | --- | --- |
+| Rede sem limite; parado, rolagem, jogo curto, por 2 min | cai para 720p na 1ª rolagem (alvo 2,9 Mbps) | 1080p o tempo todo, alvo 8 Mbps; 38 medições de tela parada ignoradas |
+| Limite de 3 Mbps, jogo por 45 s | 720p → 540p → 360p → 540p; 6,7% descartado | 540p → 720p a 30 q/s, ~2,4 Mbps; 8,3% descartado |
+| Limite de 3 Mbps; parado, jogo, parado, jogo | não medido | 720p a 30 q/s, ~2,5 Mbps, sem perda depois de assentar; recomeçou de 2,9 Mbps nas duas voltas |
+
+Vale para quem **transmite** estar na 0.5.8. Não medido: a live de verdade do amigo depois de atualizar, vários
+espectadores ao mesmo tempo, e o codificador por software. Limite conhecido: se a rede de um espectador piora
+enquanto a tela está parada, o motor só percebe quando o vídeo volta (1 a 2 s de imagem ruim até descer).
+
+### A 0.5.8 não bastou: três coisas ainda prendiam a live em 360p (0.5.9)
+
+O amigo atualizou para a 0.5.8 e a live seguiu ruim. Medido de fora no mesmo dia: 640x360 a 30 quadros,
+0,2 a 0,5 Mbps de vídeo, perfil High (a placa de vídeo estava codificando; lido do SPS dos quadros recebidos),
+0% de perda e 7 ms. Reproduzido na bancada com o motor 0.5.8, cada causa com a sua medição:
+
+| Causa | Medição | Correção |
+| --- | --- | --- |
+| As sondagens do **começo** da conexão também medem só o que a live oferece | Rede local sem limite: 13 e 22 Mbps com a live em 1080p; 4,4 a 5,8 Mbps com ela em 360p e imagem leve. Na 0.5.8 esse número valia como teto | `Trust` começa otimista (uma vez e meia o teto da taxa) e nenhuma medição da biblioteca serve de teto; só desce com aperto real. A biblioteca também começa no teto |
+| O freio por perda valia com imagem leve e continuava depois de o espectador sair | Espectador limitado a 0,7 Mbps saiu; a live ficou em 360p com alvo de 0,8 Mbps por mais ~30 s (o prazo dobra a cada recaída, até 4 min) | `loss_counts`: a perda só freia com pelo menos 1 Mbps saindo e metade da taxa em vigor. O teto guarda de qual espectador veio e sai junto com ele |
+| A escada descia pelo piso da taxa mesmo com o codificador sobrando, e com a tela parada nem era avaliada | Taxa de 2,6 Mbps e página parada gastando 0,3: descia para 720p a 30 q/s | `pressure`: o piso só manda descer com o codificador usando 85% da taxa ou mais; imagem que gasta um terço da taxa ou menos sobe um degrau, até dois acima do que a taxa comporta |
+
+No caminho, um erro da própria correção: o recomeço da estimativa disparava com o vídeo saindo o tempo todo.
+Com 3 Mbps de limite foram 8 recomeços em 45 s e 19,6% de perda. Agora ele só vale na passagem de parado para
+movimento, e durante os 4 s de assentamento uma queda com 5% ou mais de perda medida continua valendo.
+
+Bancada do motor 0.5.9 (mesma montagem da 0.5.8, mais o modo "página parada com um detalhe animado"):
+
+| Cenário | Resultado |
+| --- | --- |
+| Espectador de 0,7 Mbps derruba para 360p e sai; imagem leve; espectador bom entra | alvo volta a 8 Mbps na hora; 540p, 720p e 1080p em ~20 s (na 0.5.8: ~30 s parado em 360p antes de começar a subir) |
+| Sem limite, área de trabalho, 1 e 4 espectadores | 1080p, alvo 8 Mbps; só desce durante um pico em que o codificador passa do alvo |
+| Limite de 3 Mbps, jogo por 45 s | 720p a 30 q/s, ~2,4 Mbps; 12,0% descartado (quase tudo nos 3 primeiros segundos; 0.5.8: 8,3%) |
+| Limite de 3 Mbps; parado, jogo, parado, jogo | sobe para 1080p na pausa, desce na hora quando o jogo volta; 7,3% descartado (0.5.8: 3,3%) |
+| 3 sem limite + 1 com 3 Mbps, jogo | todos em 720p a 30 q/s; 2,5% descartado no limitado |
+
+O preço do começo otimista: quem tem rede fraca perde mais nos primeiros segundos de uma imagem pesada, até o
+motor descer.
+
+**Saúde do motor.** Para não depender de adivinhar: quem transmite pelo app publica a cada 10 s, em
+`rooms/{canal}/health/{uid}/{tela|câmera}`, uma linha como
+`NVIDIA H.264 Encoder MFT 1920x1080 | alvo 8.0 Mbps | produzido 1.2 | espectadores 3 | menor banda 12.0`
+(e `freio por perda X` quando houver). Ela entra no "Copiar diagnóstico" de quem assiste, em `motores`. O app
+0.5.7 e 0.5.8 já informam codificador, alvo e produzido; "menor banda" e "freio por perda" vêm da 0.5.9.
+
+Não medido: a live de verdade do amigo na 0.5.9; o codificador por software; redes com perda aleatória alta.
 
 ### Defeitos conhecidos e otimizações pendentes
 
@@ -229,6 +442,10 @@ testes de caminho e a versão do app de quem transmite (gravada na presença do 
 - **Quem assiste** (site, celular, app antigo ou novo): ao ver `native: true`, abre uma conexão só de
   recepção direto com o motor. As regras do banco não mudam: oferta e resposta usam o caminho de
   sinalização que já existe, com um campo `native`.
+- **Som, o padrão**: no app, só o som do jogo ou programa escolhido ("Jogo ou janela"); ao transmitir a tela
+  inteira, o som do computador. Era "Computador" até 15/11/2026, quando a voz de quem estava na chamada com quem
+  transmitia entrou na live e a pessoa passou a se ouvir. Quem estava no padrão antigo é trocado uma vez ao abrir
+  (`src/live/audioDefault.ts`).
 - **Som**: o motor captura o som do computador (menos o do próprio Nimbo) ou só o do programa escolhido, codifica
   em Opus uma vez e manda na mesma conexão do vídeo. O anúncio da live leva `sound: true`, e só então quem assiste
   pede áudio.

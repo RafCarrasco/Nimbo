@@ -7,6 +7,9 @@ import { useEmulators } from '../firebase';
 import { Modal } from '../ui/Modal';
 
 const CHECK_EVERY = 5 * 60 * 1000;
+type Started = { ok: true; value: boolean } | { ok: false; error: string } | void | undefined;
+// `installUpdate` responde `false` quando não há nada baixado para instalar.
+const started = (r: Started) => !r || (r.ok && r.value !== false);
 // App antigo, feito em Electron (o app novo, em Rust, não leva "Electron" no user agent).
 const LEGACY_APP = /Electron/i.test(navigator.userAgent);
 const SEEN_KEY = 'nimbo.seenVersion';
@@ -69,6 +72,10 @@ export function UpdateBanner({ live }: { live: boolean }) {
   const failed = false;
   const [progress, setProgress] = useState(0);
   const [updating, setUpdating] = useState('');
+  // A atualização não começou (o app continuou aberto ou a página não recarregou): o que fazer.
+  const [problem, setProblem] = useState('');
+  // A tela "Atualizando" está baixando a versão nova (antes de instalar).
+  const [downloading, setDownloading] = useState(false);
   // App em Rust mais velho que o site e sem atualização chegando: o app só procura atualização ao
   // abrir e de tempos em tempos, então quem está com ele aberto há horas precisa fechar e abrir.
   const [stale, setStale] = useState(false);
@@ -105,6 +112,10 @@ export function UpdateBanner({ live }: { live: boolean }) {
     if (fake === 'outdated') setOutdated('0.2.0');
     if (fake === 'progress') setProgress(45);
     if (fake === 'stale') setStale(true);
+    if (fake === 'problem') {
+      setAppVersion('9.9.9');
+      setProblem('A atualização não começou. Feche e abra o Nimbo: ela instala ao abrir.');
+    }
     const offProgress = desktop?.onUpdateProgress?.(setProgress);
     if (!desktop?.watchUpdate) return offProgress;
     void desktop.watchUpdate((info) => setAppVersion(info.version)).then((r) => {
@@ -115,9 +126,17 @@ export function UpdateBanner({ live }: { live: boolean }) {
 
   useEffect(() => {
     if (desktop?.engine !== 'rust' || !APP_VERSION || !newer(SITE_VERSION, APP_VERSION)) return;
+    let stopped = false;
+    // App 0.5.7+: pede a atualização dele agora, em vez de esperar a rotina de 30 minutos.
+    void desktop.checkUpdate?.().then((r) => {
+      if (!stopped && r.ok && r.value) setAppVersion(r.value.version);
+    });
     // Um tempo para a atualização do próprio app chegar: se chegar, o aviso dela basta.
     const timer = setTimeout(() => setStale(true), 20 * 1000);
-    return () => clearTimeout(timer);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -133,9 +152,18 @@ export function UpdateBanner({ live }: { live: boolean }) {
       void siteUpdateAvailable()
         .then((available) => {
           if (stopped || !available) return;
-          // No app, um site novo quase sempre vem junto com um app novo: espera 2 minutos para
-          // a atualização do app chegar e mostrar um aviso só. Sem ela, mostra o do site.
-          if (desktop?.watchUpdate) waiting ??= setTimeout(() => setSite(true), 2 * 60 * 1000);
+          // No app, um site novo quase sempre vem junto com um app novo. O app 0.5.7+ confere na hora:
+          // se houver versão dele, o aviso é o de reiniciar o app (o site novo dentro do app velho
+          // deixava coisas sem funcionar até fechar e abrir). App mais antigo: espera 2 minutos a
+          // atualização dele chegar sozinha e, sem ela, mostra a do site.
+          const check = desktop?.checkUpdate;
+          if (check)
+            void check().then((r) => {
+              if (stopped) return;
+              if (r.ok && r.value) setAppVersion(r.value.version);
+              else setSite(true);
+            });
+          else if (desktop?.watchUpdate) waiting ??= setTimeout(() => setSite(true), 2 * 60 * 1000);
           else setSite(true);
         })
         .catch(() => {});
@@ -155,16 +183,63 @@ export function UpdateBanner({ live }: { live: boolean }) {
     setNotes([]);
   };
   const isApp = Boolean(appVersion);
+  // A atualização não começou: tira a tela "Atualizando" e diz o que fazer, em vez de ficar parado.
+  const gaveUp = (message: string) => {
+    try {
+      localStorage.removeItem(PENDING_KEY);
+    } catch {
+      // Sem armazenamento.
+    }
+    setUpdating('');
+    setDownloading(false);
+    setBusy(false);
+    setCardClosed(false);
+    setProblem(message);
+  };
+  // App 0.5.7+ consegue procurar e baixar a versão nova na hora (`checkUpdate`).
+  const canFetch = Boolean(desktop?.checkUpdate && desktop.installUpdate);
+  // Um clique faz tudo: se a versão nova já está baixada, instala; se não, baixa agora (com a barra
+  // na tela "Atualizando") e instala em seguida. O app fecha e abre sozinho na versão nova. Antes,
+  // o aviso de app desatualizado pedia para fechar e abrir, e reabrir só baixava: era preciso
+  // reiniciar mais uma vez para instalar (relatado em 17/11/2026).
+  const installApp = async () => {
+    // Um instante para a tela "Atualizando" aparecer antes de o app fechar.
+    await new Promise((done) => setTimeout(done, 700));
+    let result: Started = await desktop?.installUpdate?.();
+    if (!started(result) && desktop?.checkUpdate) {
+      setDownloading(true);
+      const found = await desktop.checkUpdate();
+      setDownloading(false);
+      if (!found.ok) return gaveUp(found.error);
+      if (!found.value)
+        return gaveUp('Não achei a versão nova para baixar agora. Feche e abra o Nimbo para atualizar.');
+      setUpdating(found.value.version);
+      result = await desktop.installUpdate?.();
+    }
+    if (!started(result))
+      return gaveUp(
+        result && !result.ok
+          ? `Não deu para instalar: ${result.error}`
+          : 'A versão nova ainda está baixando. Tente de novo em instantes.',
+      );
+    // O instalador fecha o app em poucos segundos; se depois de 40 s ele continua aberto, não começou.
+    setTimeout(() => gaveUp('A atualização não começou. Feche e abra o Nimbo para atualizar.'), 40000);
+  };
   const update = () => {
     setBusy(true);
-    if (!isApp) {
+    setProblem('');
+    if (!isApp && !stale) {
       location.reload();
+      // Recarregar some com esta página; se ela continua aqui depois de 10 s, não recarregou.
+      setTimeout(() => gaveUp('A página não recarregou. Feche e abra o Nimbo para atualizar.'), 10000);
       return;
     }
-    writePending({ from: APP_VERSION, to: appVersion, at: Date.now() });
-    setUpdating(appVersion);
-    // Um instante para a tela "Atualizando" aparecer antes de o app fechar.
-    setTimeout(() => void desktop?.installUpdate?.(), 700);
+    const target = appVersion || SITE_VERSION;
+    writePending({ from: APP_VERSION, to: target, at: Date.now() });
+    setUpdating(target);
+    installApp().catch((e: unknown) =>
+      gaveUp(`Não deu para instalar: ${e instanceof Error ? e.message : String(e)}`),
+    );
   };
 
   return (
@@ -173,9 +248,13 @@ export function UpdateBanner({ live }: { live: boolean }) {
         <div className="updating-screen" role="status">
           <img src="/nimbo-icon-256.png" alt="" />
           <strong>Atualizando o Nimbo</strong>
-          <span>Versão {updating}. O app fecha e abre sozinho em alguns segundos.</span>
-          <div className="updating-bar">
-            <i />
+          <span>
+            {downloading
+              ? `Baixando a versão nova${progress > 0 && progress < 100 ? ` (${progress}%)` : ''}. Depois o app fecha e abre sozinho.`
+              : `Versão ${updating}. O app fecha e abre sozinho em alguns segundos.`}
+          </span>
+          <div className={downloading && progress > 0 && progress < 100 ? 'updating-bar filled' : 'updating-bar'}>
+            <i style={downloading && progress > 0 && progress < 100 ? { width: `${progress}%` } : undefined} />
           </div>
         </div>
       )}
@@ -215,12 +294,20 @@ export function UpdateBanner({ live }: { live: boolean }) {
           <div className="update-text">
             <strong>Seu Nimbo está desatualizado</strong>
             <span>
-              Você está na {APP_VERSION || 'versão antiga'} e a {SITE_VERSION} já saiu. Feche o Nimbo e abra de novo
-              para atualizar. Sem isso, quem assiste suas lives pode não conseguir conectar.
+              Você está na {APP_VERSION || 'versão antiga'} e a {SITE_VERSION} já saiu.
+              {canFetch ? ' Atualize agora: o app baixa, instala e abre de novo sozinho.' : ' Feche o Nimbo e abra de novo para atualizar.'}
+              {canFetch && live && ' Sua live cai por alguns segundos.'}
             </span>
+            {problem && <span className="update-problem">{problem}</span>}
             <div className="update-actions">
+              {canFetch && (
+                <button className="button primary small" disabled={busy} onClick={update}>
+                  <Download size={15} />
+                  Atualizar agora
+                </button>
+              )}
               <button className="button ghost small" onClick={() => setStale(false)}>
-                Entendi
+                {canFetch ? 'Depois' : 'Entendi'}
               </button>
             </div>
           </div>
@@ -243,13 +330,14 @@ export function UpdateBanner({ live }: { live: boolean }) {
           <div className="update-text">
             <strong>{isApp ? `Nimbo ${appVersion} está pronto` : 'Nova versão do Nimbo'}</strong>
             <span>
-              {isApp ? 'Reinicie o app para usar.' : 'Atualize para ter as novidades.'}
+              {isApp ? 'O app instala e abre de novo sozinho.' : 'Atualize para ter as novidades.'}
               {live && ' Sua live cai por alguns segundos.'}
             </span>
+            {problem && <span className="update-problem">{problem}</span>}
             <div className="update-actions">
               <button className="button primary small" disabled={busy} onClick={update}>
                 {isApp ? <Download size={15} /> : <RotateCw size={15} />}
-                {isApp ? 'Reiniciar agora' : 'Atualizar'}
+                {isApp ? 'Atualizar agora' : 'Atualizar'}
               </button>
               <button className="button ghost small" onClick={() => setCardClosed(true)}>
                 Depois

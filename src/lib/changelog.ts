@@ -4,6 +4,103 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.4',
+    date: '05/12/2026',
+    items: [
+      'Qualquer tecla do teclado serve de atalho: uma tecla sozinha (o Num Lock, uma letra, uma do teclado numérico), com Shift, ou as combinações que antes eram recusadas. As teclas sozinhas o Nimbo só escuta, então elas continuam valendo nos outros programas. Só a tecla Windows fica de fora.',
+      'Com a live no ar, apertar o atalho de transmitir em outra janela passa a live para ela, sem encerrar. Na janela que já está sendo transmitida, ou no próprio Nimbo, o atalho encerra como antes.',
+      'A live ficou mais firme para começar: o app espera o jogo minimizado voltar para a tela, transmite pelo monitor quando ele volta em tela cheia e tenta de novo quando o Windows recusa a captura na primeira vez. Se uma troca de janela falhar, a live continua na janela de antes, e o aviso de erro passa a dizer o que o Windows recusou.',
+    ],
+  },
+  {
+    version: '0.6.3',
+    date: '05/12/2026',
+    items: [
+      'O atalho de transmitir a tela acha o jogo sozinho. Com o próprio Nimbo na frente (você voltou do jogo para entrar no canal, ou o Nimbo está no outro monitor), ele começa a live pelo jogo que estiver aberto, sem abrir a escolha. Sem jogo aberto, ou com dois, a escolha abre como antes.',
+      'Gravar um atalho segurando a tecla não dispara mais o atalho na hora. Quem já tinha atalho gravado não precisa gravar de novo.',
+    ],
+  },
+  {
+    version: '0.6.2',
+    date: '05/12/2026',
+    items: [
+      'A notificação do Windows para o aviso de live agora funciona no app: ligue em Configurações > Avisos e status. Com o Nimbo minimizado ou atrás de outro programa, o aviso aparece no canto da tela, e clicar nele abre a live. Na versão anterior a opção voltava para desligada.',
+      'Atalho com tecla dividida (o F12, ou uma combinação que outro programa já usa) passa a valer também com o próprio Nimbo na frente. Antes só valia com outro programa na frente.',
+    ],
+  },
+  {
+    version: '0.6.1',
+    date: '04/12/2026',
+    items: [
+      'O atalho de transmitir a tela começa a live pela janela em que você está (o jogo), sem trazer o Nimbo para a frente. Com o próprio Nimbo na frente, ele abre a escolha como antes.',
+      'Atalhos: tecla que outro programa já usa também pode, como o F12. Nesse caso ela vale no Nimbo e continua valendo no outro programa.',
+      'Invisível de verdade: quem está invisível aparece offline na lista de pessoas mesmo dentro de um canal. Só quem vê o canal vê a pessoa nele.',
+      'Aviso de live: conectado num canal, você é avisado quando alguém começa uma live em outro canal da mesma categoria. O sino no cartão de cada pessoa tira os avisos dela, e em Configurações > Avisos e status dá para ligar a notificação para quando o Nimbo está minimizado.',
+    ],
+  },
+  {
+    version: '0.6.0',
+    date: '04/12/2026',
+    items: [
+      'Atalhos globais no app: em Configurações > Atalhos, escolha as teclas para começar ou encerrar a live, ligar a webcam, sair do canal e trazer o Nimbo para a frente. Valem com o jogo em tela cheia na frente.',
+      'Configurações num lugar só, na engrenagem ao lado do seu nome: perfil, aparência, avisos, transmissão e atalhos.',
+      'Tamanho da interface (de 80% a 150%) e modo compacto, em Configurações > Aparência.',
+      'Clique em alguém para ver o cartão da pessoa, com a cor e o "sobre mim" que ela escolheu. E dá para pôr um status com frase, emoji e hora para sair.',
+      'Ausente automático: depois de 10 min parado você aparece como ausente. No app conta o computador inteiro, então jogar com o Nimbo atrás do jogo não deixa você ausente.',
+      'Canais e categorias com emoji e na ordem que a equipe quiser (é só arrastar). A equipe também pode mover alguém de canal ou desconectar, pelo botão direito na pessoa.',
+      'Boas-vindas para quem acabou de entrar no grupo.',
+    ],
+  },
+  {
+    version: '0.5.9',
+    date: '29/11/2026',
+    items: [
+      'Agora sim: a live de tela não fica mais presa em 360p com a internet boa. A 0.5.8 corrigiu só uma parte; faltavam três coisas no motor, que seguravam a imagem lá embaixo quando o conteúdo era leve ou quando alguém com a rede ruim tinha passado pela live.',
+      'Quando alguém com a rede fraca sai da live, a qualidade volta para todo mundo em segundos, não em minutos.',
+      'O "Copiar diagnóstico" de uma live passa a mostrar o que o app de quem transmite está fazendo (resolução, taxa e o que está limitando).',
+      'Vale para quem transmite: é o app de quem faz a live que precisa estar nesta versão.',
+    ],
+  },
+  {
+    version: '0.5.8',
+    date: '29/11/2026',
+    items: [
+      'Live de tela com a imagem parada (área de trabalho, navegador, menus) não perde mais a nitidez: antes a resolução ia caindo até 360p mesmo com a internet boa, e o texto ficava borrado.',
+      'Vale para quem transmite: é o app de quem faz a live que precisa estar nesta versão.',
+    ],
+  },
+  {
+    version: '0.5.7',
+    date: '18/11/2026',
+    items: [
+      'Transmitir a tela inteira com o som do computador não leva mais as vozes da chamada: o som do Discord, TeamSpeak, Teams, Zoom e parecidos fica de fora da live, como no Discord.',
+      'Cargos no estilo do Discord: botão direito na pessoa para dar cargo, janela de configurações do canal e da categoria, e um editor de cargos. Só o dono vê os cargos.',
+      'Dar ou tirar um cargo não derruba mais quem está nas lives.',
+      'O aviso de versão nova confere a atualização do app na hora, e o botão de atualizar não fica mais parado sem fazer nada.',
+    ],
+  },
+  {
+    version: '0.5.6',
+    date: '15/11/2026',
+    items: [
+      'Lives de tela pelo app agora saem a 60 quadros por segundo de verdade. Antes, numa tela de 144 Hz a live saía a 48, e numa de 75 Hz a 37: o app descartava quadros a mais.',
+      'Em cima de cada live: há quanto tempo está no ar, quem está assistindo e a resolução e os quadros que estão chegando.',
+      'Janela flutuante: tire a live para uma janelinha que fica por cima dos outros programas (botão ao lado da tela cheia). Duplo clique na live abre a tela cheia.',
+      'Prévia das lives: o palco mostra um cartão com a foto de cada live do canal, e parar o mouse em cima de quem está ao vivo mostra a prévia, mesmo antes de entrar no canal.',
+      'Aviso com o botão Assistir quando alguém começa uma live no canal em que você está.',
+      'Webcam e lives de quem transmite pelo site passam a conectar em redes com modem que barra conexão iniciada de fora: depois de uma falha, o Nimbo tenta de novo invertendo quem começa.',
+    ],
+  },
+  {
+    version: '0.5.5',
+    date: '15/11/2026',
+    items: [
+      'Quem assiste com internet mais fraca agora vê a live em resolução menor, em vez de imagem parada: o app de quem transmite baixa para 720p, 540p ou 360p quando a rede aperta e volta a subir quando melhora.',
+      'A qualidade para de subir e descer toda hora em rede instável: o app mede quanto realmente chega a quem assiste e segura a taxa abaixo disso.',
+      'A mesma conta aberta em dois lugares (app e navegador, ou dois aparelhos) não derruba mais a live: a sessão antiga sai do canal e avisa.',
+    ],
+  },
+  {
     version: '0.5.4',
     date: '15/11/2026',
     items: [

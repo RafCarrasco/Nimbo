@@ -9,6 +9,8 @@ interface ImportMetaEnv {
   readonly VITE_TURN_URLS?: string;
   readonly VITE_TURN_USERNAME?: string;
   readonly VITE_TURN_CREDENTIAL?: string;
+  readonly VITE_EMU_DB_PORT?: string;
+  readonly VITE_EMU_AUTH_PORT?: string;
 }
 
 interface ImportMeta {

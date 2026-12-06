@@ -1,69 +1,85 @@
-import { get, onValue, push, ref, remove, runTransaction, set, update } from 'firebase/database';
+import {
+  get,
+  onDisconnect,
+  onValue,
+  push,
+  ref,
+  remove,
+  runTransaction,
+  serverTimestamp,
+  set,
+  update,
+} from 'firebase/database';
 import { db } from './firebase';
-export type Category = { name: string; createdAt: number; createdBy: string; order: number };
+export type Category = { name: string; createdAt: number; createdBy: string; order: number; icon?: string };
 export const DEFAULT_CATEGORY_ID = 'lives';
 export const DEFAULT_CATEGORIES: Record<string, Category> = {
   lives: { name: 'Lives', createdAt: 0, createdBy: 'system', order: 0 },
 };
-// Categorias e canais são lidos um a um a partir de um índice só com ids: os que a pessoa não pode
-// ver são recusados pelo servidor e simplesmente não aparecem.
-function watchIndexed<T>(
-  index: string,
-  items: string,
-  base: Record<string, T>,
-  cb: (v: Record<string, T>) => void,
-) {
-  const loaded: Record<string, T> = {};
-  const subs = new Map<string, () => void>();
-  const emit = () => cb({ ...base, ...loaded });
-  const offIndex = onValue(
-    ref(db, index),
-    (snap) => {
-      const ids = Object.keys(snap.val() || {});
-      for (const [id, off] of subs)
-        if (!ids.includes(id)) {
-          off();
-          subs.delete(id);
-          delete loaded[id];
-        }
-      for (const id of ids)
-        if (!subs.has(id))
-          subs.set(
-            id,
-            onValue(
-              ref(db, `${items}/${id}`),
-              (item) => {
-                if (item.exists()) loaded[id] = item.val();
-                else delete loaded[id];
-                emit();
-              },
-              () => {
-                delete loaded[id];
-                emit();
-              },
-            ),
-          );
-      emit();
-    },
-    () => emit(),
+// Categorias e canais: só o proprietário lê as listas inteiras. Os demais descobrem o que existe por
+// índices só com ids, e cada índice só é lido por quem enxerga o que ele lista (regras do banco):
+//   categoryIds/{categoria}: ordem        categorias abertas (sem cargo), todo aprovado lê;
+//   roleCategories/{cargo}/{categoria}    categorias de um cargo, só quem tem ou cuida do cargo;
+//   categoryChannels/{categoria}/{canal}  canais sem cargo próprio, só quem enxerga a categoria;
+//   roleChannels/{cargo}/{canal}          canais com cargo próprio, só quem tem ou cuida do cargo.
+// Assim quem não tem um cargo não descobre nem que existem categorias e canais dele. A leitura, item a
+// item, fica em src/hooks/useCommunity.ts.
+type Flags = Record<string, true>;
+export type Indexes = {
+  categoryIds: Record<string, number>;
+  roleCategories: Record<string, Flags>;
+  categoryChannels: Record<string, Flags>;
+  roleChannels: Record<string, Flags>;
+};
+// Leitura de uma lista inteira, só para o proprietário. Uma recusa não vira "lista vazia": quem conserta
+// os índices (repairIndexes) apagaria tudo se confundisse as duas coisas.
+const watchList =
+  <T>(path: string) =>
+  (cb: (v: Record<string, T>) => void) =>
+    onValue(
+      ref(db, path),
+      (s) => cb(s.val() || {}),
+      () => {},
+    );
+export const watchAllCategories = watchList<Category>('community/categories');
+export const watchIndex = <K extends keyof Indexes>(key: K, cb: (v: Indexes[K]) => void) =>
+  watchList<Indexes[K][string]>('community/' + key)((v) => cb(v as Indexes[K]));
+// Carimbo de "alguma permissão mudou": quem está com o app aberto confere de novo o que pode ver.
+export const watchAccessRev = (cb: (rev: number) => void) =>
+  onValue(
+    ref(db, 'community/accessRev'),
+    (s) => cb(Number(s.val()) || 0),
+    () => cb(0),
   );
-  return () => {
-    offIndex();
-    subs.forEach((off) => off());
-  };
+const REV = { accessRev: serverTimestamp() };
+
+type Changes = Record<string, unknown>;
+// Os índices mudam em duas gravações: primeiro o que entra, depois o que sai. Cada pessoa acompanha um
+// canal por um índice; se a saída chegasse antes da entrada, o canal sumiria por um instante e quem
+// estivesse nele seria tirado da live.
+async function enterThenLeave(enter: Changes, leave: Changes) {
+  if (Object.keys(enter).length) await update(ref(db, 'community'), enter);
+  if (Object.keys(leave).length) await update(ref(db, 'community'), leave);
 }
 
-export const watchCategories = (cb: (categories: Record<string, Category>) => void) =>
-  watchIndexed('community/categoryIds', 'community/categories', DEFAULT_CATEGORIES, cb);
-export async function createCategory(uid: string, name: string) {
+// roleIds: a categoria já nasce só desses cargos. Quem não é o proprietário é obrigado a informar um
+// cargo de que cuida (as regras recusam categoria aberta a todos criada por outra pessoa).
+export async function createCategory(uid: string, name: string, roleIds: string[] = []) {
   const value = name.trim().slice(0, 32);
   if (value.length < 2) throw Error('Informe um nome de categoria');
   const id = push(ref(db, 'community/categories')).key;
   if (!id) throw Error('Falha ao criar categoria');
   const order = Date.now();
+  const roles = roleIds.slice(0, ROLE_SLOTS);
   await update(ref(db, 'community'), {
     [`categories/${id}`]: { name: value, createdAt: Date.now(), createdBy: uid, order },
-    [`categoryIds/${id}`]: order,
+    // Com cargo, a categoria entra só no índice do cargo; sem cargo, na lista aberta a todos.
+    ...(roles.length
+      ? {
+          [`categoryRoles/${id}`]: roles,
+          ...Object.fromEntries(roles.map((roleId) => [`roleCategories/${roleId}/${id}`, true])),
+        }
+      : { [`categoryIds/${id}`]: order }),
   });
   return id;
 }
@@ -71,9 +87,15 @@ export async function renameCategory(id: string, name: string) {
   if (id === DEFAULT_CATEGORY_ID) throw Error('Categoria padrão não pode ser renomeada');
   await update(ref(db, 'community/categories/' + id), { name: name.trim().slice(0, 32) });
 }
-export async function deleteCategory(id: string) {
+// roleIds: os cargos em cujo índice a categoria está, até onde esta conta sabe (CommunityData.categoryRoles).
+export async function deleteCategory(id: string, roleIds: string[] = []) {
   if (id === DEFAULT_CATEGORY_ID) throw Error('Categoria padrão não pode ser excluída');
-  await update(ref(db, 'community'), { [`categories/${id}`]: null, [`categoryIds/${id}`]: null });
+  await update(ref(db, 'community'), {
+    [`categories/${id}`]: null,
+    [`categoryIds/${id}`]: null,
+    [`categoryChannels/${id}`]: null,
+    ...Object.fromEntries(roleIds.map((roleId) => [`roleCategories/${roleId}/${id}`, null])),
+  });
   await remove(ref(db, 'community/categoryAccess/' + id)).catch(() => {});
   await remove(ref(db, 'community/categoryRoles/' + id)).catch(() => {});
 }
@@ -85,8 +107,21 @@ export type Channel = {
   createdAt: number;
   visibility: 'public' | 'restricted';
   enabled: boolean;
+  // Emoji ao lado do nome e posição dentro da categoria (sem ela, vale a data de criação).
+  icon?: string;
+  order?: number;
 };
-export type Profile = { displayName: string; createdAt: number; updatedAt: number };
+// Status personalizado: frase curta e/ou emoji, com prazo opcional (instante em que deixa de valer).
+export type CustomStatus = { text?: string; emoji?: string; until?: number };
+export type Profile = {
+  displayName: string;
+  createdAt: number;
+  updatedAt: number;
+  // Escolhidos pela própria pessoa: cor do topo do cartão, "sobre mim" e o status personalizado.
+  accent?: string;
+  about?: string;
+  custom?: CustomStatus;
+};
 export type CommunityRole = 'owner' | 'admin' | 'member';
 export const SYSTEM_CHANNELS: Record<string, Channel> = {
   geral: {
@@ -106,8 +141,15 @@ export const SYSTEM_CHANNELS: Record<string, Channel> = {
     enabled: true,
   },
 };
-export const watchChannels = (cb: (channels: Record<string, Channel>) => void) =>
-  watchIndexed('community/channelIds', 'community/channels', SYSTEM_CHANNELS, cb);
+export const watchAllChannels = watchList<Channel>('community/channels');
+// Listas inteiras (perfis, fotos, níveis, cargos): só o proprietário lê. Os demais usam watchOne,
+// um item por vez; o que o servidor recusa chega como null.
+export const watchOne = <T>(path: string, cb: (value: T | null) => void) =>
+  onValue(
+    ref(db, path),
+    (s) => cb(s.exists() ? (s.val() as T) : null),
+    () => cb(null),
+  );
 export const watchProfiles = (cb: (profiles: Record<string, Profile>) => void) =>
   onValue(ref(db, 'community/profiles'), (s) => cb(s.val() || {}));
 // Servidor de retransmissão (TURN): endereços separados por vírgula, usuário, senha e validade.
@@ -175,14 +217,46 @@ export function nicknameError(name: string) {
     ? `Use de ${NICKNAME_MIN} a ${NICKNAME_MAX} caracteres.`
     : '';
 }
-export async function saveProfile(uid: string, name: string) {
+export const ABOUT_MAX = 190;
+export const CUSTOM_MAX = 60;
+// Cores do topo do cartão de perfil (a primeira é a do Nimbo, usada por quem não escolheu).
+export const ACCENTS = ['#6857f2', '#3aa0ff', '#2bb673', '#e0a21b', '#f0475a', '#e0489c', '#64748b'];
+/**
+ * Grava o nome e, quando `extra` vem, a cor e o "sobre mim" (vazio apaga). Só os campos citados mudam:
+ * o status personalizado e o que mais houver no perfil ficam como estão.
+ */
+export async function saveProfile(uid: string, name: string, extra?: { accent?: string; about?: string }) {
   const displayName = name.trim();
   const invalid = nicknameError(displayName);
   if (invalid) throw Error(invalid);
   const p = ref(db, 'community/profiles/' + uid);
   const old = await get(p);
-  await set(p, { displayName, createdAt: old.val()?.createdAt || Date.now(), updatedAt: Date.now() });
+  await update(p, {
+    displayName,
+    createdAt: old.val()?.createdAt || Date.now(),
+    updatedAt: Date.now(),
+    ...(extra
+      ? {
+          accent: /^#[0-9a-f]{6}$/.test(extra.accent || '') ? extra.accent : null,
+          about: extra.about?.trim().slice(0, ABOUT_MAX) || null,
+        }
+      : {}),
+  });
 }
+/** Status personalizado que ainda vale. O prazo é conferido por quem mostra: ninguém precisa apagar. */
+export const activeCustom = (custom?: CustomStatus | null, now = Date.now()): CustomStatus | undefined =>
+  custom && (custom.text || custom.emoji) && (!custom.until || custom.until > now) ? custom : undefined;
+/** Define ou limpa (null) o status personalizado da própria conta. */
+export const setCustomStatus = (uid: string, custom: CustomStatus | null) => {
+  const text = custom?.text?.trim().slice(0, CUSTOM_MAX);
+  const node = ref(db, `community/profiles/${uid}/custom`);
+  if (!custom || (!text && !custom.emoji)) return remove(node);
+  return set(node, {
+    ...(text ? { text } : {}),
+    ...(custom.emoji ? { emoji: custom.emoji } : {}),
+    ...(custom.until ? { until: custom.until } : {}),
+  });
+};
 export async function createChannel(
   uid: string,
   name: string,
@@ -203,22 +277,110 @@ export async function createChannel(
       visibility: 'public',
       enabled: true,
     },
-    [`channelIds/${id}`]: true,
+    [`categoryChannels/${categoryId}/${id}`]: true,
   });
   return id;
 }
-export async function editChannel(
-  id: string,
-  fields: Partial<Pick<Channel, 'name' | 'description' | 'enabled' | 'categoryId'>>,
-) {
+export async function editChannel(id: string, fields: Partial<Pick<Channel, 'name' | 'description' | 'enabled'>>) {
   await update(ref(db, 'community/channels/' + id), fields);
 }
+// Leva o canal para outra categoria. ownRoles: o canal tem cargo próprio (fica no índice do cargo, não
+// no da categoria, e por isso só o campo muda).
+export async function moveChannel(id: string, from: string, to: string, ownRoles = false) {
+  if (from === to) return;
+  const field = { [`channels/${id}/categoryId`]: to };
+  if (ownRoles) return update(ref(db, 'community'), field);
+  try {
+    await update(ref(db, 'community'), { ...field, [`categoryChannels/${to}/${id}`]: true });
+  } catch {
+    // Índice fora do lugar (o app do proprietário acerta sozinho): muda só o canal.
+    return update(ref(db, 'community'), field);
+  }
+  await update(ref(db, 'community'), { [`categoryChannels/${from}/${id}`]: null }).catch(() => {});
+}
 export const isSystemChannel = (id: string) => id in SYSTEM_CHANNELS;
-export async function deleteChannel(id: string) {
+/** Canais na ordem da barra: os que vêm com o Nimbo primeiro, depois pela posição (ou pela criação). */
+export const sortChannels = <T extends Pick<Channel, 'order' | 'createdAt'>>(entries: Array<[string, T]>) =>
+  [...entries].sort(
+    (a, b) =>
+      Number(isSystemChannel(b[0])) - Number(isSystemChannel(a[0])) ||
+      (a[1].order ?? a[1].createdAt) - (b[1].order ?? b[1].createdAt) ||
+      (a[0] < b[0] ? -1 : 1),
+  );
+/**
+ * Emoji de um canal ou de uma categoria (vazio tira). Os que vêm com o Nimbo não têm nó próprio: o emoji
+ * deles fica em `systemIcons`, que só o proprietário grava.
+ */
+export const setIcon = (kind: 'channel' | 'category', id: string, icon: string) => {
+  const fixed = kind === 'channel' ? isSystemChannel(id) : id === DEFAULT_CATEGORY_ID;
+  const node = ref(db, fixed ? `community/systemIcons/${id}` : `community/${kind === 'channel' ? 'channels' : 'categories'}/${id}/icon`);
+  return icon ? set(node, icon) : remove(node);
+};
+export const watchSystemIcons = (cb: (icons: Record<string, string>) => void) =>
+  onValue(
+    ref(db, 'community/systemIcons'),
+    (s) => cb(s.val() || {}),
+    () => cb({}),
+  );
+/** Categorias na ordem da barra: a padrão em cima, depois pela posição. */
+export const sortCategories = <T extends Pick<Category, 'order'>>(entries: Array<[string, T]>) =>
+  [...entries].sort(
+    (a, b) =>
+      Number(b[0] === DEFAULT_CATEGORY_ID) - Number(a[0] === DEFAULT_CATEGORY_ID) || a[1].order - b[1].order,
+  );
+/** Posição de um canal na categoria: a que foi dada ao arrastar ou, sem ela, a hora em que foi criado. */
+export const channelSlot = (channel: Pick<Channel, 'order' | 'createdAt'>) => channel.order ?? channel.createdAt;
+export type Slot = [id: string, position: number];
+/**
+ * Depois de arrastar: `others` são os vizinhos (sem quem foi arrastado), já na ordem, e `index` é onde o
+ * item caiu entre eles. Só ele muda de posição, para um valor entre os dois vizinhos: assim o que esta
+ * conta não enxerga (canal ou categoria de um cargo que ela não tem) fica onde estava. Sem espaço entre
+ * os vizinhos, todos são renumerados.
+ */
+function placed(others: Slot[], id: string, index: number): Record<string, number> {
+  const before = others[index - 1]?.[1];
+  const after = others[index]?.[1];
+  const slot =
+    before === undefined ? (after === undefined ? 1000 : after - 1000) : after === undefined ? before + 1000 : (before + after) / 2;
+  if ((before === undefined || slot > before) && (after === undefined || slot < after)) return { [id]: slot };
+  const ids = others.map(([other]) => other);
+  ids.splice(index, 0, id);
+  return Object.fromEntries(ids.map((other, i) => [other, (i + 1) * 1000]));
+}
+/** Põe o canal na posição `index` da categoria. `from`: veio de outra, e muda de categoria antes. */
+export async function placeChannel(
+  id: string,
+  categoryId: string,
+  others: Slot[],
+  index: number,
+  from?: { categoryId: string; ownRoles: boolean },
+) {
+  if (from && from.categoryId !== categoryId) await moveChannel(id, from.categoryId, categoryId, from.ownRoles);
+  const slots = Object.entries(placed(others, id, index));
+  await update(ref(db, 'community'), Object.fromEntries(slots.map(([channel, slot]) => [`channels/${channel}/order`, slot])));
+}
+/** Põe a categoria na posição `index` (a padrão fica sempre em cima). As abertas levam a ordem no índice. */
+export async function placeCategory(id: string, others: Slot[], index: number, categoryRoles: RoleLists) {
+  const changes: Changes = {};
+  for (const [category, slot] of Object.entries(placed(others, id, index))) {
+    changes[`categories/${category}/order`] = slot;
+    if (!categoryRoles[category]?.length) changes[`categoryIds/${category}`] = slot;
+  }
+  await update(ref(db, 'community'), changes);
+}
+// categoryId e roleIds: onde o canal está nos índices (a categoria dele e os cargos próprios, até onde
+// esta conta sabe).
+export async function deleteChannel(id: string, categoryId = DEFAULT_CATEGORY_ID, roleIds: string[] = []) {
   if (isSystemChannel(id)) throw Error('Canais padrão não podem ser excluídos');
-  await update(ref(db, 'community'), { [`channels/${id}`]: null, [`channelIds/${id}`]: null });
+  await update(ref(db, 'community'), {
+    [`channels/${id}`]: null,
+    [`categoryChannels/${categoryId}/${id}`]: null,
+    ...Object.fromEntries(roleIds.map((roleId) => [`roleChannels/${roleId}/${id}`, null])),
+  });
   await remove(ref(db, 'community/channelAccess/' + id)).catch(() => {});
   await remove(ref(db, 'community/channelRoles/' + id)).catch(() => {});
+  // A sala do canal (presença, lives, sinalização) não tem mais dono: sem isso as sessões ficam presas.
+  await remove(ref(db, 'rooms/' + id)).catch(() => {});
 }
 export async function assignRole(uid: string, role: CommunityRole) {
   await set(ref(db, 'community/roles/' + uid), role);
@@ -230,14 +392,13 @@ export const accessLabel: Record<AccessLevel, string> = {
   admin: 'Administradores e proprietário',
   owner: 'Somente proprietário',
 };
-export const watchCategoryAccess = (cb: (v: Record<string, AccessLevel>) => void) =>
-  onValue(ref(db, 'community/categoryAccess'), (s) => cb(s.val() || {}));
-export const watchChannelAccess = (cb: (v: Record<string, AccessLevel>) => void) =>
-  onValue(ref(db, 'community/channelAccess'), (s) => cb(s.val() || {}));
+export const watchCategoryAccess = watchList<AccessLevel>('community/categoryAccess');
+export const watchChannelAccess = watchList<AccessLevel>('community/channelAccess');
+// O nível não mexe em índice nenhum: quem perde ou ganha o acesso só fica sabendo pelo carimbo.
 export const setCategoryAccess = (id: string, level: AccessLevel) =>
-  set(ref(db, 'community/categoryAccess/' + id), level);
+  update(ref(db, 'community'), { [`categoryAccess/${id}`]: level, ...REV });
 export const setChannelAccess = (id: string, level: AccessLevel) =>
-  set(ref(db, 'community/channelAccess/' + id), level);
+  update(ref(db, 'community'), { [`channelAccess/${id}`]: level, ...REV });
 export function canAccess(level: AccessLevel, role: CommunityRole) {
   return level === 'member' || role === 'owner' || (level === 'admin' && role === 'admin');
 }
@@ -263,8 +424,8 @@ export const watchRoleDefs = (cb: (v: Record<string, RoleDef>) => void) =>
 export const watchMemberRoles = (cb: (v: Record<string, Record<string, true>>) => void) =>
   onValue(ref(db, 'community/memberRoles'), (s) => cb(s.val() || {}));
 const watchRoleLists = (path: string) => (cb: (v: RoleLists) => void) =>
-  onValue(ref(db, path), (s) =>
-    cb(Object.fromEntries(Object.entries(s.val() || {}).map(([id, v]) => [id, asList(v)]))),
+  watchList<unknown>(path)((lists) =>
+    cb(Object.fromEntries(Object.entries(lists).map(([id, v]) => [id, asList(v)]))),
   );
 export const watchCategoryRoles = watchRoleLists('community/categoryRoles');
 export const watchChannelRoles = watchRoleLists('community/channelRoles');
@@ -276,33 +437,136 @@ export async function createRole(name: string, color: string) {
 }
 export const updateRole = (id: string, fields: Partial<Pick<RoleDef, 'name' | 'color'>>) =>
   update(ref(db, 'community/roleDefs/' + id), fields);
+// O cargo de alguém fica em dois lugares, gravados juntos: memberRoles (o que as regras consultam) e
+// roleMembers (cargo → pessoas, que os colegas do mesmo grupo leem).
 export const setMemberRole = (uid: string, roleId: string, on: boolean) =>
-  set(ref(db, `community/memberRoles/${uid}/${roleId}`), on ? true : null);
-export const setCategoryRoles = (id: string, roleIds: string[]) =>
-  set(ref(db, 'community/categoryRoles/' + id), roleIds.length ? roleIds.slice(0, ROLE_SLOTS) : null);
-export const setChannelRoles = (id: string, roleIds: string[]) =>
-  set(ref(db, 'community/channelRoles/' + id), roleIds.length ? roleIds.slice(0, ROLE_SLOTS) : null);
-// Excluir um cargo também o tira das pessoas e das categorias/canais, numa única escrita.
+  update(ref(db, 'community'), {
+    [`memberRoles/${uid}/${roleId}`]: on ? true : null,
+    [`roleMembers/${roleId}/${uid}`]: on ? true : null,
+  });
+export const watchRoleMembers = (cb: (v: Record<string, Record<string, true>>) => void) =>
+  onValue(ref(db, 'community/roleMembers'), (s) => cb(s.val() || {}));
+// Acerta roleMembers quando ele sai do lugar (cargo dado por uma versão antiga do app ou direto no
+// console do Firebase). Só o proprietário consegue gravar.
+export async function repairRoleMembers(
+  memberRoles: Record<string, Record<string, true>>,
+  roleMembers: Record<string, Record<string, true>>,
+) {
+  const changes: Record<string, true | null> = {};
+  for (const [uid, roles] of Object.entries(memberRoles))
+    for (const roleId of Object.keys(roles))
+      if (!roleMembers[roleId]?.[uid]) changes[`roleMembers/${roleId}/${uid}`] = true;
+  for (const [roleId, members] of Object.entries(roleMembers))
+    for (const uid of Object.keys(members))
+      if (!memberRoles[uid]?.[roleId]) changes[`roleMembers/${roleId}/${uid}`] = null;
+  if (Object.keys(changes).length) await update(ref(db, 'community'), changes);
+}
+// Cargos de uma categoria (só o proprietário grava). previous: os cargos de antes; order: a ordem da
+// categoria, para ela voltar à lista aberta quando ficar sem cargo. O índice acompanha: com cargo, a
+// categoria fica só no índice de cada cargo; sem cargo, na lista aberta a todos.
+export async function setCategoryRoles(id: string, roleIds: string[], previous: string[] = [], order = 0) {
+  const next = roleIds.slice(0, ROLE_SLOTS);
+  const enter: Changes = { [`categoryRoles/${id}`]: next.length ? next : null };
+  const leave: Changes = {};
+  for (const roleId of next) enter[`roleCategories/${roleId}/${id}`] = true;
+  for (const roleId of previous) if (!next.includes(roleId)) leave[`roleCategories/${roleId}/${id}`] = null;
+  // A categoria padrão não fica na lista aberta: o app pergunta por ela direto, então avisa pelo carimbo.
+  if (id === DEFAULT_CATEGORY_ID) Object.assign(enter, REV);
+  else if (next.length) leave[`categoryIds/${id}`] = null;
+  else enter[`categoryIds/${id}`] = order;
+  await enterThenLeave(enter, leave);
+}
+// Cargos próprios de um canal. categoryId: a categoria dele, de cujo índice ele sai ao ganhar um cargo.
+export async function setChannelRoles(
+  id: string,
+  roleIds: string[],
+  previous: string[] = [],
+  categoryId = DEFAULT_CATEGORY_ID,
+) {
+  const next = roleIds.slice(0, ROLE_SLOTS);
+  const enter: Changes = { [`channelRoles/${id}`]: next.length ? next : null };
+  const leave: Changes = {};
+  for (const roleId of next) enter[`roleChannels/${roleId}/${id}`] = true;
+  for (const roleId of previous) if (!next.includes(roleId)) leave[`roleChannels/${roleId}/${id}`] = null;
+  if (isSystemChannel(id)) Object.assign(enter, REV);
+  else if (next.length) leave[`categoryChannels/${categoryId}/${id}`] = null;
+  else enter[`categoryChannels/${categoryId}/${id}`] = true;
+  await enterThenLeave(enter, leave);
+}
+// Acerta os índices quando eles saem do lugar (algo gravado por uma versão antiga do app ou direto no
+// console do Firebase). Só o proprietário lê tudo e consegue gravar. Recebe o que está no banco:
+// categorias e canais sem os padrões do app.
+export async function repairIndexes(
+  categories: Record<string, Category>,
+  channels: Record<string, Channel>,
+  categoryRoles: RoleLists,
+  channelRoles: RoleLists,
+  now: Indexes,
+) {
+  const want: Changes = {};
+  for (const [id, category] of Object.entries(categories))
+    if (!categoryRoles[id]?.length) want[`categoryIds/${id}`] = category.order;
+  for (const [id, list] of Object.entries(categoryRoles))
+    if (id === DEFAULT_CATEGORY_ID || categories[id]) for (const roleId of list) want[`roleCategories/${roleId}/${id}`] = true;
+  for (const [id, channel] of Object.entries(channels))
+    if (!channelRoles[id]?.length) want[`categoryChannels/${channel.categoryId || DEFAULT_CATEGORY_ID}/${id}`] = true;
+  for (const [id, list] of Object.entries(channelRoles))
+    if (isSystemChannel(id) || channels[id]) for (const roleId of list) want[`roleChannels/${roleId}/${id}`] = true;
+  const have = new Set(Object.keys(now.categoryIds).map((id) => `categoryIds/${id}`));
+  for (const key of ['roleCategories', 'categoryChannels', 'roleChannels'] as const)
+    for (const [group, list] of Object.entries(now[key])) for (const id of Object.keys(list)) have.add(`${key}/${group}/${id}`);
+  const enter: Changes = {};
+  const leave: Changes = {};
+  for (const [path, value] of Object.entries(want)) if (!have.has(path)) enter[path] = value;
+  for (const path of have) if (!(path in want)) leave[path] = null;
+  await enterThenLeave(enter, leave);
+}
+// Excluir um cargo também o tira das pessoas e das categorias/canais. O que era só dele volta a ficar
+// aberto, e por isso entra nos índices abertos antes de o cargo sair (ver enterThenLeave).
 export async function deleteRole(
   id: string,
   memberRoles: Record<string, Record<string, true>>,
   categoryRoles: RoleLists,
   channelRoles: RoleLists,
+  managers: Managers = {},
+  categories: Record<string, Category> = {},
+  channels: Record<string, Channel> = {},
 ) {
-  const changes: Record<string, unknown> = { [`roleDefs/${id}`]: null };
+  const enter: Changes = {};
+  const changes: Record<string, unknown> = {
+    [`roleDefs/${id}`]: null,
+    [`roleMembers/${id}`]: null,
+    [`roleRequests/${id}`]: null,
+    [`roleBans/${id}`]: null,
+    [`roleInvites/${id}`]: null,
+    [`roleCategories/${id}`]: null,
+    [`roleChannels/${id}`]: null,
+  };
+  // O convite do cargo e as gerências dele saem junto.
+  const invite = await get(ref(db, `community/roleInvites/${id}`)).then(
+    (s) => (typeof s.val() === 'string' ? (s.val() as string) : ''),
+    () => '',
+  );
+  if (invite) changes[`invites/${invite}`] = null;
+  for (const [uid, roles] of Object.entries(managers)) if (roles[id]) changes[`managers/${uid}/${id}`] = null;
   for (const [uid, roles] of Object.entries(memberRoles))
     if (roles[id]) changes[`memberRoles/${uid}/${id}`] = null;
-  const lists: Array<[string, RoleLists]> = [
-    ['categoryRoles', categoryRoles],
-    ['channelRoles', channelRoles],
-  ];
-  for (const [key, byTarget] of lists)
-    for (const [target, list] of Object.entries(byTarget))
-      if (list.includes(id)) {
-        const rest = list.filter((r) => r !== id);
-        changes[`${key}/${target}`] = rest.length ? rest : null;
-      }
-  await update(ref(db, 'community'), changes);
+  for (const [target, list] of Object.entries(categoryRoles)) {
+    if (!list.includes(id)) continue;
+    const rest = list.filter((r) => r !== id);
+    enter[`categoryRoles/${target}`] = rest.length ? rest : null;
+    if (target === DEFAULT_CATEGORY_ID) Object.assign(enter, REV);
+    else if (!rest.length && categories[target]) enter[`categoryIds/${target}`] = categories[target].order;
+  }
+  for (const [target, list] of Object.entries(channelRoles)) {
+    if (!list.includes(id)) continue;
+    const rest = list.filter((r) => r !== id);
+    enter[`channelRoles/${target}`] = rest.length ? rest : null;
+    if (isSystemChannel(target)) Object.assign(enter, REV);
+    else if (!rest.length && channels[target])
+      enter[`categoryChannels/${channels[target].categoryId || DEFAULT_CATEGORY_ID}/${target}`] = true;
+  }
+  await enterThenLeave(enter, changes);
 }
 
 export type AccessData = {
@@ -314,8 +578,9 @@ export type AccessData = {
   channelRoles: RoleLists;
   categoryRoles: RoleLists;
 };
+// Só o proprietário passa por cima dos cargos; administrador segue os grupos como todo mundo.
 function rolesOk(required: string[] | undefined, uid: string, data: AccessData) {
-  if (!required?.length || isStaff(data.roles[uid])) return true;
+  if (!required?.length || data.roles[uid] === 'owner') return true;
   return required.some((roleId) => data.memberRoles[uid]?.[roleId]);
 }
 
@@ -336,8 +601,16 @@ export function channelAllowed(channelId: string, uid: string, data: AccessData)
     categoryAllowed(channel.categoryId || DEFAULT_CATEGORY_ID, uid, data)
   );
 }
+// Nomes dos canais que uma pessoa enxerga, para o proprietário conferir os grupos de relance.
+export function visibleChannelNames(memberId: string, data: AccessData) {
+  return Object.entries(data.channels)
+    .filter(([id]) => channelAllowed(id, memberId, data))
+    .map(([, channel]) => channel.name)
+    .sort((a, b) => a.localeCompare(b));
+}
 
-export type AccessRequest = { email: string; createdAt: number };
+// invite/roleId: o pedido veio pelo convite de um cargo. name: o nome da conta Google.
+export type AccessRequest = { email: string; createdAt: number; name?: string; invite?: string; roleId?: string };
 export const watchApproval = (uid: string, cb: (approved: boolean) => void, onError: (e: Error) => void) =>
   onValue(ref(db, 'community/approved/' + uid), (s) => cb(s.val() === true), onError);
 export const requestAccess = (uid: string, email: string) =>
@@ -346,16 +619,64 @@ export const watchRequests = (cb: (v: Record<string, AccessRequest>) => void, on
   onValue(ref(db, 'community/requests'), (s) => cb(s.val() || {}), onError);
 export const watchApprovedMembers = (cb: (v: Record<string, boolean>) => void, onError: (e: Error) => void) =>
   onValue(ref(db, 'community/approved'), (s) => cb(s.val() || {}), onError);
-export async function approveMember(uid: string) {
-  await set(ref(db, 'community/approved/' + uid), true);
+// Aprova já nos grupos escolhidos. Quem entra começa do zero: nível e cargos que tenham sobrado de uma
+// passagem anterior não voltam (o índice roleMembers é acertado pelo repairRoleMembers do proprietário).
+export async function approveMember(uid: string, roleIds: string[] = [], requestedRole = '') {
+  const changes: Record<string, unknown> = {
+    [`approved/${uid}`]: true,
+    [`roles/${uid}`]: null,
+    [`memberRoles/${uid}`]: roleIds.length ? Object.fromEntries(roleIds.map((id) => [id, true])) : null,
+  };
+  for (const id of roleIds) changes[`roleMembers/${id}/${uid}`] = true;
+  if (requestedRole) changes[`roleRequests/${requestedRole}/${uid}`] = null;
+  await update(ref(db, 'community'), changes);
   await remove(ref(db, 'community/requests/' + uid)).catch(() => {});
 }
-export const rejectRequest = (uid: string) => remove(ref(db, 'community/requests/' + uid));
-export const revokeMember = (uid: string) => remove(ref(db, 'community/approved/' + uid));
+export const rejectRequest = (uid: string, requestedRole = '') =>
+  update(ref(db, 'community'), {
+    [`requests/${uid}`]: null,
+    ...(requestedRole ? { [`roleRequests/${requestedRole}/${uid}`]: null } : {}),
+  });
+// Revogar tira tudo o que dava acesso: aprovação, nível, cargos e a permissão de rede. Nome e foto ficam.
+export const revokeMember = (uid: string, roles: Record<string, true> = {}) =>
+  update(ref(db, 'community'), {
+    [`approved/${uid}`]: null,
+    [`roles/${uid}`]: null,
+    [`netAdmins/${uid}`]: null,
+    [`managers/${uid}`]: null,
+    [`memberRoles/${uid}`]: null,
+    ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
+  });
+// Prévias das lives de uma pessoa num canal (uma leitura só, quando o mouse passa em cima dela).
+export const loadPreviews = (roomId: string, uid: string) =>
+  get(ref(db, `rooms/${roomId}/previews/${uid}`)).then(
+    (s) => (s.val() || {}) as Record<string, unknown>,
+    () => ({}) as Record<string, unknown>,
+  );
 // Limpa uma sessão abandonada (ex.: navegador fechado antes do onDisconnect ser registrado).
 export async function removeRoomSession(roomId: string, uid: string) {
   await remove(ref(db, `rooms/${roomId}/streams/${uid}`));
+  await remove(ref(db, `rooms/${roomId}/watching/${uid}`)).catch(() => {});
+  await remove(ref(db, `rooms/${roomId}/previews/${uid}`)).catch(() => {});
   await remove(ref(db, `rooms/${roomId}/members/${uid}`));
+}
+
+/**
+ * Ordem da equipe a quem está num canal: sair dele (sem `to`) ou ir para outro. Quem cumpre é o app da
+ * própria pessoa (LiveRoom), que só entra onde ela tem acesso.
+ */
+export const orderMember = (roomId: string, uid: string, by: string, to?: string) =>
+  set(ref(db, `rooms/${roomId}/orders/${uid}`), { by, at: serverTimestamp(), ...(to ? { to } : {}) });
+/** Desconecta alguém do canal. Se o app da pessoa não sair em 3 s (sessão travada), a sessão é removida. */
+export async function disconnectMember(roomId: string, uid: string, by: string) {
+  await orderMember(roomId, uid, by);
+  await new Promise((done) => setTimeout(done, 3000));
+  const still = await get(ref(db, `rooms/${roomId}/members/${uid}`)).then(
+    (s) => s.exists(),
+    () => false,
+  );
+  if (still) await removeRoomSession(roomId, uid);
+  await remove(ref(db, `rooms/${roomId}/orders/${uid}`)).catch(() => {});
 }
 
 export const roleLabel: Record<CommunityRole, string> = {
@@ -363,3 +684,296 @@ export const roleLabel: Record<CommunityRole, string> = {
   admin: 'Administrador',
   member: 'Membro',
 };
+
+// ---------------------------------------------------------------------------------------------
+// Pessoas, gerentes de cargo, convites e banimento.
+//
+// Um cargo funciona como um ambiente: quem está nele vê os canais e as pessoas dele, e nada dos
+// outros. O proprietário escolhe gerentes para cada cargo, que cuidam só daquele grupo.
+// Quem garante tudo isso são as regras do banco (scripts/build-rules.mjs); aqui é só o acesso.
+// ---------------------------------------------------------------------------------------------
+
+/** O que um gerente pode fazer num cargo: aceitar pedidos de entrada e/ou cuidar das pessoas dele. */
+export type ManagerPerms = { accept?: true; members?: true };
+/** Gerências por pessoa: `managers[uid][cargo]`. */
+export type Managers = Record<string, Record<string, ManagerPerms>>;
+export const watchManagers = (cb: (v: Managers) => void) =>
+  onValue(
+    ref(db, 'community/managers'),
+    (s) => cb(s.val() || {}),
+    () => cb({}),
+  );
+export const setManager = (uid: string, roleId: string, perms: ManagerPerms | null) => {
+  const on = Boolean(perms && (perms.accept || perms.members));
+  // Quem cuida de um grupo faz parte dele: sem o cargo, não veria os canais nem as pessoas que administra.
+  return update(ref(db, 'community'), {
+    [`managers/${uid}/${roleId}`]: on ? perms : null,
+    ...(on ? { [`memberRoles/${uid}/${roleId}`]: true, [`roleMembers/${roleId}/${uid}`]: true } : {}),
+  });
+};
+
+/** Presença de uma pessoa: está com o Nimbo aberto agora, e quando esteve por último. */
+export type Presence = { online: boolean; seen: number; status?: 'idle' | 'dnd' };
+type PresenceNode = { sessions?: Record<string, true>; seen?: number; status?: unknown } | null;
+export const toPresence = (node: PresenceNode): Presence => ({
+  online: Boolean(node?.sessions && Object.keys(node.sessions).length),
+  seen: Number(node?.seen) || 0,
+  status: node?.status === 'idle' || node?.status === 'dnd' ? node.status : undefined,
+});
+
+/**
+ * Status que a pessoa escolhe para si. "Ausente" e "não perturbe" são públicos (uma marca na presença).
+ * "Invisível" fica só em `prefs`, que só a própria conta lê: quem escolhe não marca presença nenhuma, e
+ * para os outros é igual a estar com o Nimbo fechado.
+ */
+export type Status = 'online' | 'idle' | 'dnd' | 'invisible';
+export const STATUS_LABEL: Record<Status, string> = {
+  online: 'Online',
+  idle: 'Ausente',
+  dnd: 'Não perturbe',
+  invisible: 'Invisível',
+};
+export const watchStatus = (uid: string, cb: (status: Status) => void) =>
+  onValue(
+    ref(db, `community/prefs/${uid}/status`),
+    (s) => {
+      const v = s.val();
+      cb(v === 'idle' || v === 'dnd' || v === 'invisible' ? v : 'online');
+    },
+    () => cb('online'),
+  );
+/**
+ * Grava a escolha e a marca pública de uma vez. Ficar invisível não mexe na marca pública: ela fica como
+ * estava, igual a quando a pessoa fecha o Nimbo (apagá-la junto com a sessão denunciaria a troca).
+ */
+export const setStatus = (uid: string, status: Status) =>
+  update(ref(db, 'community'), {
+    [`prefs/${uid}/status`]: status === 'online' ? null : status,
+    ...(status === 'invisible' ? {} : { [`presence/${uid}/status`]: status === 'online' ? null : status }),
+  });
+/**
+ * Marca de ausente posta pelo "ausente automático" (hooks/useAutoIdle): só a marca pública muda, a escolha
+ * da pessoa em `prefs` continua "online".
+ */
+export const setAutoIdle = (uid: string, idle: boolean) => {
+  const mark = ref(db, `community/presence/${uid}/status`);
+  return idle ? set(mark, 'idle') : remove(mark);
+};
+export const watchIdleMark = (uid: string, cb: (idle: boolean) => void) =>
+  onValue(
+    ref(db, `community/presence/${uid}/status`),
+    (s) => cb(s.val() === 'idle'),
+    () => cb(false),
+  );
+export const watchPresenceList = (cb: (v: Record<string, Presence>) => void) =>
+  onValue(
+    ref(db, 'community/presence'),
+    (s) => cb(Object.fromEntries(Object.entries((s.val() || {}) as Record<string, PresenceNode>).map(([id, v]) => [id, toPresence(v)]))),
+    () => cb({}),
+  );
+/** Marca esta sessão como online enquanto a conexão durar. Devolve como parar (sair da conta, ficar invisível). */
+export function startPresence(uid: string) {
+  const sid = Math.random().toString(36).slice(2, 12);
+  const session = ref(db, `community/presence/${uid}/sessions/${sid}`);
+  const seen = ref(db, `community/presence/${uid}/seen`);
+  // Parou antes de a marca de online ser gravada (saiu da conta logo ao entrar): não grava mais.
+  let stopped = false;
+  const off = onValue(ref(db, '.info/connected'), (snap) => {
+    if (snap.val() !== true) return;
+    // Primeiro o que acontece ao cair; só depois a marca de online (ordem recomendada pelo Firebase).
+    void onDisconnect(session)
+      .remove()
+      .then(() => (stopped ? undefined : onDisconnect(seen).set(serverTimestamp())))
+      .then(() => (stopped ? undefined : set(session, true)))
+      .then(() => (stopped ? undefined : set(seen, serverTimestamp())))
+      .catch(() => {});
+  });
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    off();
+    // Desfaz o que estava combinado para a queda da conexão: sem isto, quem ficou invisível teria o
+    // "visto há…" regravado na hora em que fechasse o Nimbo, mostrando que esteve por aqui.
+    void onDisconnect(seen).cancel().catch(() => {});
+    void onDisconnect(session).cancel().catch(() => {});
+    void remove(session).catch(() => {});
+    void set(seen, serverTimestamp()).catch(() => {});
+  };
+}
+
+/** Apelido dado pelo proprietário: aparece no lugar do nome que a pessoa escolheu. */
+export const watchNicks = (cb: (v: Record<string, string>) => void) =>
+  onValue(
+    ref(db, 'community/nicks'),
+    (s) => cb(s.val() || {}),
+    () => cb({}),
+  );
+export const setNick = (uid: string, name: string | null) =>
+  name && name.trim() ? set(ref(db, `community/nicks/${uid}`), name.trim()) : remove(ref(db, `community/nicks/${uid}`));
+
+/** Banidos da comunidade (só o proprietário lê e grava). */
+export type Ban = { at: number; name?: string };
+export const watchBanned = (cb: (v: Record<string, Ban>) => void) =>
+  onValue(
+    ref(db, 'community/banned'),
+    (s) => cb(s.val() || {}),
+    () => cb({}),
+  );
+// Banir tira tudo o que dava acesso, como revogar, e impede a pessoa de pedir a entrada de novo.
+export const banMember = (uid: string, name: string, roles: Record<string, true> = {}) =>
+  update(ref(db, 'community'), {
+    [`banned/${uid}`]: { at: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) },
+    [`approved/${uid}`]: null,
+    [`roles/${uid}`]: null,
+    [`netAdmins/${uid}`]: null,
+    [`managers/${uid}`]: null,
+    [`memberRoles/${uid}`]: null,
+    [`requests/${uid}`]: null,
+    ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
+  });
+export const unbanMember = (uid: string) => remove(ref(db, `community/banned/${uid}`));
+/** Tira a pessoa de um cargo e impede que ela peça para entrar nele de novo (gerente do cargo ou proprietário). */
+export const blockFromRole = (uid: string, roleId: string) =>
+  update(ref(db, 'community'), {
+    [`memberRoles/${uid}/${roleId}`]: null,
+    [`roleMembers/${roleId}/${uid}`]: null,
+    [`roleBans/${roleId}/${uid}`]: Date.now(),
+  });
+export const unblockFromRole = (uid: string, roleId: string) => remove(ref(db, `community/roleBans/${roleId}/${uid}`));
+export const watchRoleBlocks = (roleId: string, cb: (v: Record<string, number>) => void) =>
+  onValue(
+    ref(db, `community/roleBans/${roleId}`),
+    (s) => cb(s.val() || {}),
+    () => cb({}),
+  );
+
+/** Convite de um cargo: o código vai no link; o pedido de quem entra por ele cai na fila do cargo. */
+const INVITE_KEY = 'nimbo.invite';
+export const inviteLink = (code: string) => `${location.origin}/?convite=${encodeURIComponent(code)}`;
+const newInviteCode = () => {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return Array.from(bytes, (b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
+};
+export const watchRoleInvite = (roleId: string, cb: (code: string) => void) =>
+  onValue(
+    ref(db, `community/roleInvites/${roleId}`),
+    (s) => cb(typeof s.val() === 'string' ? s.val() : ''),
+    () => cb(''),
+  );
+// Gera um convite novo para o cargo; o anterior (se houver) deixa de valer na mesma gravação.
+export async function renewInvite(roleId: string, uid: string, previous = '') {
+  const code = newInviteCode();
+  await update(ref(db, 'community'), {
+    [`invites/${code}`]: { roleId, createdBy: uid, createdAt: Date.now() },
+    [`roleInvites/${roleId}`]: code,
+    ...(previous ? { [`invites/${previous}`]: null } : {}),
+  });
+  return code;
+}
+export const revokeInvite = (roleId: string, code: string) =>
+  update(ref(db, 'community'), { [`invites/${code}`]: null, [`roleInvites/${roleId}`]: null });
+// O convite que a pessoa abriu fica guardado até o pedido ser enviado (o login passa por outra página).
+export function rememberInvite() {
+  try {
+    const code = new URLSearchParams(location.search).get('convite');
+    if (code && /^[a-z0-9-]{12,40}$/i.test(code)) localStorage.setItem(INVITE_KEY, code);
+    return localStorage.getItem(INVITE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+export function forgetInvite() {
+  try {
+    localStorage.removeItem(INVITE_KEY);
+  } catch {
+    // Sem armazenamento: nada a apagar.
+  }
+}
+
+/** Para qual cargo é um convite ('' se o código não vale mais). */
+export const inviteRole = (code: string) =>
+  get(ref(db, `community/invites/${code}/roleId`)).then(
+    (s) => (typeof s.val() === 'string' ? (s.val() as string) : ''),
+    () => '',
+  );
+
+/** Esta conta já tem o cargo? Lido direto do banco: é o que decide se um convite ainda vale um pedido. */
+export const hasRoleNow = (uid: string, roleId: string) =>
+  get(ref(db, `community/memberRoles/${uid}/${roleId}`)).then(
+    (s) => s.val() === true,
+    () => false,
+  );
+
+/** Pedido de entrada: sem convite só o proprietário vê; com convite, também a fila do cargo. */
+export type RoleRequest = { email: string; createdAt: number; name?: string };
+// plain: sem convite válido, o pedido vai só para o proprietário. Quem já é membro passa false: um
+// convite recusado (grupo que bloqueou a pessoa, código velho) não vira pedido solto na fila do dono.
+export async function requestAccessWith(uid: string, email: string, name: string, invite: string, plain = true) {
+  const base = { email, createdAt: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) };
+  if (invite) {
+    const roleId = await inviteRole(invite);
+    if (roleId) {
+      // Convite válido: o pedido vai para o proprietário e para a fila do cargo, de uma vez.
+      const sent = await update(ref(db, 'community'), {
+        [`requests/${uid}`]: { ...base, invite, roleId },
+        [`roleRequests/${roleId}/${uid}`]: base,
+      }).then(
+        () => true,
+        () => false,
+      );
+      if (sent) return roleId;
+    }
+  }
+  if (!plain) return '';
+  // Sem convite nesta sessão: um pedido que já existe fica como está. O convite pode ter sido aberto
+  // em outro lugar (no navegador, e agora a pessoa entrou pelo app): regravar apagaria o cargo pedido,
+  // e quem cuida do grupo não conseguiria mais aprovar.
+  const current = await get(ref(db, 'community/requests/' + uid)).then(
+    (s) => s.val() as { roleId?: unknown } | null,
+    () => null,
+  );
+  if (current) return typeof current.roleId === 'string' ? current.roleId : '';
+  await set(ref(db, 'community/requests/' + uid), base);
+  return '';
+}
+export const watchRoleRequests = (roleId: string, cb: (v: Record<string, RoleRequest>) => void) =>
+  onValue(
+    ref(db, `community/roleRequests/${roleId}`),
+    (s) => cb(s.val() || {}),
+    () => cb({}),
+  );
+// Aprovação por quem aceita pedidos de um cargo: a pessoa entra só naquele cargo.
+export const approveIntoRole = (uid: string, roleId: string) =>
+  update(ref(db, 'community'), {
+    [`approved/${uid}`]: true,
+    [`memberRoles/${uid}/${roleId}`]: true,
+    [`roleMembers/${roleId}/${uid}`]: true,
+    [`roleRequests/${roleId}/${uid}`]: null,
+    [`requests/${uid}`]: null,
+  });
+export const rejectRoleRequest = (uid: string, roleId: string) =>
+  update(ref(db, 'community'), { [`roleRequests/${roleId}/${uid}`]: null, [`requests/${uid}`]: null });
+
+// Fecha a comunidade num cargo: quem já é membro entra nele, e toda categoria que estava aberta a
+// todos passa a ser só dele. É o passo que deixa o que existe hoje invisível para quem chegar depois.
+export async function lockIntoRole(
+  roleId: string,
+  memberIds: string[],
+  categoryIds: string[],
+  categoryRoles: RoleLists,
+) {
+  const enter: Changes = {};
+  const leave: Changes = {};
+  for (const uid of memberIds) {
+    enter[`memberRoles/${uid}/${roleId}`] = true;
+    enter[`roleMembers/${roleId}/${uid}`] = true;
+  }
+  for (const id of new Set([DEFAULT_CATEGORY_ID, ...categoryIds])) {
+    if (categoryRoles[id]?.length) continue;
+    enter[`categoryRoles/${id}`] = [roleId];
+    enter[`roleCategories/${roleId}/${id}`] = true;
+    if (id === DEFAULT_CATEGORY_ID) Object.assign(enter, REV);
+    else leave[`categoryIds/${id}`] = null;
+  }
+  await enterThenLeave(enter, leave);
+}

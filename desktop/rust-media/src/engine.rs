@@ -65,8 +65,279 @@ const MAX_VIEWERS: usize = 48;
 /// Rede que some por este tempo encerra a conexão do espectador (ele refaz do lado dele).
 const LOST: Duration = Duration::from_secs(10);
 const SOFTWARE_BITRATE: u32 = 4_000_000;
+
+/// Um degrau da escada de qualidade: altura máxima da imagem, teto de quadros por segundo e a taxa
+/// abaixo da qual o motor desce para o degrau seguinte.
+struct Step {
+    height: u32,
+    fps: u32,
+    floor: u32,
+}
+
+/// Escada de qualidade. Medido em 15/11/2026 com o espectador limitado a 3 Mbps: o controle de banda
+/// pedia 0,8 Mbps, mas o codificador da placa não comprime 1080p com movimento abaixo de ~4 Mbps;
+/// continuava mandando 4 Mbps, 40% se perdia e quem assistia ficava sem imagem. Imagem menor precisa
+/// de bem menos bits, então a taxa pedida passa a caber.
+const LADDER: [Step; 5] = [
+    Step {
+        height: u32::MAX,
+        fps: u32::MAX,
+        floor: 4_000_000,
+    },
+    Step {
+        height: 720,
+        fps: u32::MAX,
+        floor: 2_800_000,
+    },
+    Step {
+        height: 720,
+        fps: 30,
+        floor: 1_700_000,
+    },
+    Step {
+        height: 540,
+        fps: 30,
+        floor: 1_000_000,
+    },
+    Step {
+        height: 360,
+        fps: 30,
+        floor: 0,
+    },
+];
+/// Para descer, a taxa pedida precisa ficar apertada por este número de medições seguidas (uma por
+/// segundo): uma oscilação curta da estimativa não muda a resolução.
+const STEP_DOWN_AFTER: u8 = 2;
+/// Para subir, a taxa pedida precisa passar com folga do piso do degrau de cima por mais tempo:
+/// subir e descer toda hora troca a resolução na tela de quem assiste.
+const STEP_UP_AFTER: u8 = 6;
+/// Subida que não se sustentou (desceu de novo em menos de `BOUNCE`) dobra a espera da próxima, até
+/// este teto. Medido com 3 Mbps de banda: sem isto a live subia para 720p e caía a cada ~12 s, com
+/// travadas de 1 a 4 s em cada volta.
+const STEP_UP_MAX: u8 = 60;
+const BOUNCE: Duration = Duration::from_secs(25);
+/// Perda a partir da qual o motor conclui que está mandando mais do que o caminho aguenta. Perda
+/// pequena e constante (3% medidos) é ruído da rede e se resolve com reenvio, sem baixar a taxa.
+const HEAVY_LOSS: f32 = 0.10;
+/// Por quanto tempo a taxa fica presa abaixo do que foi entregue; dobra a cada recaída, até o teto.
+const LIMIT_HOLD: Duration = Duration::from_secs(30);
+const LIMIT_HOLD_MAX: Duration = Duration::from_secs(240);
+
+/// A perda de um espectador diz algo sobre o caminho dele? Só quando o envio está carregando o
+/// caminho: pelo menos `MEASURABLE` saindo e metade da taxa em vigor. Com imagem leve (medido na live
+/// de um amigo: 0,2 a 0,5 Mbps) perder 10% dos pacotes é ruído do Wi-Fi, que o reenvio resolve; o
+/// freio transformava isso num teto de 0,8 Mbps para todos, por 30 s a 4 min a cada recaída.
+fn loss_counts(loss: f32, sent: u64, current: u32) -> bool {
+    loss >= HEAVY_LOSS && sent >= MEASURABLE && sent * 2 >= u64::from(current)
+}
+
+/// Teto da taxa depois de uma perda alta: uma folga abaixo do que de fato chegou a quem assiste
+/// (o que foi enviado a ele, com reenvios, menos a fração perdida).
+fn delivered_limit(sent: u64, loss: f32) -> u32 {
+    let delivered = sent as f64 * f64::from(1.0 - loss.clamp(0.0, 1.0));
+    ((delivered * 0.85) as u64).clamp(u64::from(MIN_BITRATE), u64::from(u32::MAX)) as u32
+}
+
+/// Degrau mantido por este tempo depois de subir: a espera volta ao normal.
+const SETTLED: Duration = Duration::from_secs(90);
+
+/// Janela em que se mede quanto vídeo foi entregue a um espectador.
+const TRUST_WINDOW: Duration = Duration::from_millis(500);
+/// Intervalo mínimo entre dois recomeços da estimativa de banda de um espectador.
+const RESET_GAP: Duration = Duration::from_secs(3);
+/// Com menos vídeo saindo do que isto, a medição da biblioteca não diz nada sobre o caminho.
+const MEASURABLE: u64 = 1_000_000;
+/// Depois de recomeçar, a biblioteca às vezes passa por valores baixos enquanto remonta as medições
+/// dela (medido: de 0,4 a 6,4 Mbps em 0,5 s; noutra vez, 0,6 Mbps aos 1,6 s e de volta em ~1,5 s):
+/// nesse tempo só subida vale, a não ser que haja perda medida no caminho.
+const TRUST_SETTLE: Duration = Duration::from_secs(4);
+/// Perda a partir da qual uma queda da estimativa vale mesmo logo depois de recomeçar: caminho
+/// apertado de verdade descarta pacotes; a biblioteca remontando as medições, não.
+const SETTLE_LOSS: f32 = 0.05;
+
+/// Banda em que o motor confia para um espectador.
+///
+/// A biblioteca de WebRTC estima a banda medindo o que ela mesma manda. Quando o vídeo gasta bem menos
+/// que a banda estimada (tela parada, área de trabalho, rolagem de página), a sondagem que ela faz de
+/// 5 em 5 s mede o pouco que conseguiu mandar, não o que o caminho aguenta, e esse número vira a
+/// estimativa. Medido em 29/11/2026, em rede local: 22 Mbps ao conectar; 2,2 a 3,1 Mbps depois de 5 s
+/// de tela parada; 0,3 Mbps mais tarde; 5,5 a 8,4 Mbps rolando uma página (3,3 Mbps de vídeo).
+///
+/// O motor acreditava nesse número no primeiro segundo de movimento e descia a resolução; para subir
+/// de volta exigia banda estimada alta, que a tela parada nunca gera. A cada ciclo parado → movimento
+/// descia mais um degrau: a live de quem mostra a área de trabalho ficava em 360p com a rede perfeita
+/// (medido na live de um amigo: 640x360, 0% de perda, 8 ms de ida e volta).
+///
+/// Nem as sondagens do começo da conexão escapam: medem o que a live oferece naquele momento. Medido
+/// em rede local sem limite: 13 e 22 Mbps com a live em 1080p; 4,4 a 5,8 Mbps com ela em 360p e
+/// imagem leve. Na 0.5.8 esse número valia como teto, e a live de um amigo com a rede ótima seguiu em
+/// 640x360 (medido em 29/11/2026: 0% de perda, 7 ms, 0,2 a 0,5 Mbps de vídeo).
+///
+/// Por isso nenhuma medição da biblioteca serve de teto. O motor parte do princípio de que o caminho
+/// aguenta (`optimistic`) e só desce com prova de aperto: a biblioteca estimar abaixo do que **já
+/// está saindo**, com vídeo bastante para medir. Medição menor que a de antes, mas acima do que está
+/// saindo, só diz que o caminho aguenta pelo menos aquilo. E como a biblioteca segura o envio na
+/// estimativa dela, quando o movimento volta ela recomeça do valor confiável. A perda medida continua
+/// freando a taxa por fora (ver `adapt`).
+struct Trust {
+    /// O valor em uso: o que entra em `Shared::estimates`.
+    value: u64,
+    /// A última medição da biblioteca, confiável ou não.
+    raw: u64,
+    /// Vídeo entregue a este espectador na última janela fechada, em bits por segundo.
+    rate: u64,
+    /// Janela de medição em curso: quando começou e quantos bytes.
+    since: Instant,
+    bytes: u64,
+    restarted: Option<Instant>,
+    /// Fração de pacotes perdidos no caminho deste espectador, no último segundo medido.
+    loss: f32,
+}
+
+impl Trust {
+    /// `optimistic`: a banda que o motor supõe até a rede provar que aguenta menos.
+    fn new(now: Instant, optimistic: u64) -> Self {
+        Self {
+            value: optimistic,
+            raw: optimistic,
+            rate: 0,
+            since: now,
+            bytes: 0,
+            restarted: None,
+            loss: 0.0,
+        }
+    }
+
+    /// Perda medida no caminho deste espectador no último segundo.
+    fn lost(&mut self, fraction: f32) {
+        self.loss = fraction;
+    }
+
+    /// Nova medição da biblioteca. Devolve o valor em que o motor passa a confiar.
+    fn measured(&mut self, bps: u64, now: Instant) -> u64 {
+        self.raw = bps;
+        let settling = self
+            .restarted
+            .is_some_and(|at| now.saturating_duration_since(at) < TRUST_SETTLE);
+        // O caminho não aguenta o que já está saindo.
+        let tight = self.rate >= MEASURABLE
+            && bps * 10 < self.rate * 11
+            && (!settling || self.loss >= SETTLE_LOSS);
+        if bps > self.value || tight {
+            self.value = bps;
+        }
+        self.value
+    }
+
+    /// Bytes de vídeo entregues a este espectador.
+    fn sent(&mut self, bytes: usize) {
+        self.bytes += bytes as u64;
+    }
+
+    /// A cada volta da conexão. Devolve o valor do qual a estimativa da biblioteca deve recomeçar:
+    /// o vídeo voltou a sair e ela ficou num valor de tela parada, abaixo do que está saindo.
+    fn tick(&mut self, now: Instant) -> Option<u64> {
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed < TRUST_WINDOW {
+            return None;
+        }
+        // Só na passagem de parado para movimento: com o vídeo saindo o tempo todo, estimativa
+        // abaixo do que sai é rede apertada, e recomeçar seria insistir em mandar demais (medido com
+        // 3 Mbps de limite: 8 recomeços em 45 s e 19,6% de perda, contra 8,3% sem isso).
+        let was_quiet = self.rate < MEASURABLE;
+        self.rate = (self.bytes as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
+        self.since = now;
+        self.bytes = 0;
+        let behind = self.raw * 10 < self.value * 8 && self.raw < self.rate;
+        let recently = self
+            .restarted
+            .is_some_and(|at| now.saturating_duration_since(at) < RESET_GAP);
+        if was_quiet && self.rate >= MEASURABLE && behind && !recently {
+            self.restarted = Some(now);
+            self.raw = self.value;
+            return Some(self.value);
+        }
+        None
+    }
+}
+
+/// O que a última medição diz sobre o degrau atual da escada.
+struct Pressure {
+    /// O codificador produz bem mais do que o alvo em vigor: não comprime tanto nesta resolução.
+    over: bool,
+    /// É preciso descer.
+    tight: bool,
+    /// Dá para subir um degrau.
+    roomy: bool,
+    /// O degrau que a taxa pedida comporta.
+    fit: usize,
+}
+
+/// Lê a pressão sobre o degrau `step`. `wanted`: a taxa que a rede comporta. `current`: o alvo em
+/// vigor no codificador. `produced`: o que ele produziu no último segundo.
+///
+/// Os pisos da escada foram medidos com imagem de jogo. Página parada, texto e menu cabem em 1080p com
+/// uma fração disso, e ficam ilegíveis em 360p. Por isso o piso só manda descer quando o codificador
+/// está usando o que tem (85% da taxa ou mais), e imagem leve (um terço da taxa ou menos) sobe um
+/// degrau mesmo com a taxa abaixo do piso de cima: se não couber lá, o próprio codificador avisa
+/// (`over`, ou volta a usar tudo) e o motor desce de novo, com a espera dobrada.
+///
+/// Essa subida para no máximo `LIGHT_ABOVE_FIT` degraus acima do que a taxa comporta. Medido com 3
+/// Mbps de limite e imagem alternando entre parada e jogo: subindo até 1080p na pausa, a volta do
+/// jogo custava 2 a 3 s com 22% de perda até descer.
+const LIGHT_ABOVE_FIT: usize = 2;
+
+fn pressure(step: usize, wanted: u32, current: u32, produced: u64) -> Pressure {
+    let over = produced > u64::from(current) * 13 / 10;
+    let fit = fitting_step(wanted);
+    let demanding = produced * 100 >= u64::from(wanted) * 85;
+    let cheap = produced * 3 <= u64::from(wanted) && step > fit.saturating_sub(LIGHT_ABOVE_FIT);
+    let tight = (fit > step && demanding) || (over && wanted <= current);
+    let roomy = step > 0
+        && !over
+        && (u64::from(wanted) >= u64::from(LADDER[step - 1].floor) * 5 / 4 || cheap);
+    Pressure {
+        over,
+        tight,
+        roomy,
+        fit,
+    }
+}
+
+/// O degrau que a taxa pedida comporta: o primeiro cujo piso ela alcança.
+fn fitting_step(wanted: u32) -> usize {
+    LADDER
+        .iter()
+        .position(|rung| wanted >= rung.floor)
+        .unwrap_or(LADDER.len() - 1)
+}
+
+/// O degrau em que o motor deve ficar. `fit`: o degrau que a taxa pedida comporta. `over`: o
+/// codificador produz bem mais do que o pedido (não comprime tanto nesta resolução).
+fn next_step(
+    step: usize,
+    fit: usize,
+    over: bool,
+    tight_for: u8,
+    roomy_for: u8,
+    up_after: u8,
+) -> usize {
+    let last = LADDER.len() - 1;
+    if tight_for >= STEP_DOWN_AFTER && step < last {
+        // Desce direto para onde a taxa cabe; se o problema é só o codificador, um degrau.
+        fit.max(step + 1).min(last)
+    } else if roomy_for >= up_after && step > 0 && !over {
+        step - 1
+    } else {
+        step
+    }
+}
 /// Servidores STUN: os mesmos do site, para descobrir o endereço público.
 const STUN_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
+
+/// Começo do erro de quando o Windows recusa criar a captura (ver `Engine::launch`). Pode ser
+/// passageiro (janela ou monitor no meio de uma mudança), então quem chama pode tentar de novo.
+pub const CAPTURE_REFUSED: &str = "captura falhou";
 
 /// O que capturar.
 #[derive(Clone, Copy, Debug)]
@@ -83,8 +354,16 @@ pub enum Source {
 pub enum AudioSource {
     /// Só o som deste processo e dos filhos dele (o jogo).
     Include(u32),
-    /// Todo o som do computador, menos o deste processo e dos filhos dele (o próprio Nimbo).
+    /// Todo o som do computador, menos o deste processo e dos filhos dele. Inclui as vozes de apps
+    /// de chamada (Discord...): para o "Computador" da live, use [`AudioSource::SystemExcept`].
     Exclude(u32),
+    /// Todo o som do computador, menos o de `own` e dos filhos dele (o próprio Nimbo: passe
+    /// `std::process::id()`; o WebView2 é filho dele) e menos o dos apps de chamada de voz
+    /// (`nimbo_audio::CALL_APPS`: Discord, TeamSpeak, Teams, Zoom...), para quem está na chamada
+    /// não se ouvir na live. É o que o "Computador" do site pede (`audio: "system"`). Um programa
+    /// que começa a tocar depois entra em menos de um segundo. Ver
+    /// `nimbo_audio::Mode::SystemExcept`.
+    SystemExcept { own: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +391,12 @@ pub struct Stats {
     pub viewers: usize,
     pub encoder: String,
     pub target_bitrate: u32,
+    /// Quanto o codificador produziu de verdade no último segundo medido, em bits por segundo.
+    pub produced_bitrate: u32,
+    /// A menor banda em que o motor confia entre os espectadores (0 = ninguém assistindo ainda).
+    pub lowest_estimate: u32,
+    /// Teto da taxa por perda alta no caminho de algum espectador (0 = nenhum).
+    pub loss_limit: u32,
     pub frames_encoded: usize,
     /// A captura de áudio está ligada e viva.
     pub audio: bool,
@@ -146,8 +431,17 @@ struct Shared {
     encoder: Mutex<String>,
     /// Banda estimada de cada espectador, em bits por segundo.
     estimates: Mutex<HashMap<u64, (u64, Instant)>>,
+    /// Caminho de cada espectador no último segundo medido: fração de pacotes perdidos e quanto foi
+    /// enviado a ele (bits por segundo, com reenvios).
+    losses: Mutex<HashMap<u64, (f32, u64, Instant)>>,
     /// Taxa de bits que o codificador está usando agora.
     target: AtomicU32,
+    /// Taxa que o codificador produziu de verdade no último segundo medido.
+    produced: AtomicU32,
+    /// A menor banda em que o motor confia entre os espectadores, na última medição.
+    lowest: AtomicU32,
+    /// Teto da taxa por perda alta em vigor (0 = nenhum).
+    limit: AtomicU32,
     next_id: AtomicU64,
     quality: Mutex<Quality>,
     /// A fonte capturada fechou (a janela ou o jogo foi encerrado).
@@ -206,6 +500,40 @@ enum Codec264 {
     },
 }
 
+/// Deixa passar, na média, `fps` quadros por segundo de uma fonte que entrega mais do que isso.
+///
+/// Descartar "o quadro que chegou cedo demais desde o último aceito" derruba a taxa para um divisor
+/// da taxa da fonte. Medido em 15/11/2026: uma janela a 75 quadros por segundo saía a 37,5 com teto de
+/// 60 (um sim, um não), e uma tela de 144 Hz dá 48. Aqui o teto segue um relógio próprio: passa o
+/// primeiro quadro depois de cada batida, então a média fica no teto, com intervalos um pouco
+/// desiguais (em 75 Hz, quatro quadros em cada cinco).
+struct Pacer {
+    due: Instant,
+}
+
+impl Pacer {
+    /// Quadro que chega até isto antes da batida conta como pontual (a fonte não é um relógio exato).
+    const EARLY: Duration = Duration::from_millis(2);
+
+    fn new(now: Instant) -> Self {
+        Self { due: now }
+    }
+
+    fn accept(&mut self, now: Instant, fps: u32) -> bool {
+        if fps == u32::MAX {
+            return true;
+        }
+        if now + Self::EARLY < self.due {
+            return false;
+        }
+        let gap = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+        // A batida seguinte conta a partir da anterior (é o que mantém a média). Depois de uma pausa
+        // (tela parada), no máximo um intervalo de atraso é recuperado: nada de rajada.
+        self.due = (self.due + gap).max(now.checked_sub(gap).unwrap_or(now));
+        true
+    }
+}
+
 /// O codificador de vídeo e o que ele lembra entre quadros. Fica no estado compartilhado porque dois
 /// lugares o alimentam: a captura (quadro novo) e o relógio do motor (repetir o quadro quando a tela
 /// está parada, mandar a tela de pausa, atender um pedido de quadro completo).
@@ -219,11 +547,25 @@ struct Coder {
     checked: Instant,
     /// Última vez que o codificador aceitou um quadro (novo ou repetido).
     fed: Instant,
+    /// Ritmo dos quadros novos: o teto de quadros por segundo é aplicado aqui, não na captura.
+    pacer: Pacer,
     last_key: Instant,
     /// Depois de um erro, só tenta de novo a partir daqui.
     retry_at: Instant,
     /// Bytes de vídeo produzidos desde `checked`: mostra se a tela está parada.
     produced: u64,
+    /// Degrau atual da escada de qualidade (`LADDER`).
+    step: usize,
+    /// Há quantas medições seguidas a taxa está apertada demais para o degrau, ou folgada.
+    tight_for: u8,
+    roomy_for: u8,
+    /// Quantas medições folgadas seguidas são precisas para subir (dobra quando a subida não vinga).
+    up_after: u8,
+    /// Quando o motor subiu de degrau pela última vez.
+    raised: Option<Instant>,
+    /// Teto da taxa depois de uma perda alta, desde quando vale e de qual espectador veio.
+    limit: Option<(u32, Instant, u64)>,
+    limit_hold: Duration,
 }
 
 // SAFETY: o Coder só é usado com o Mutex do estado compartilhado travado, uma thread por vez. O
@@ -240,9 +582,17 @@ impl Coder {
             out: Vec::new(),
             checked: now,
             fed: now,
+            pacer: Pacer::new(now),
             last_key: now,
             retry_at: now,
             produced: 0,
+            step: 0,
+            tight_for: 0,
+            roomy_for: 0,
+            up_after: STEP_UP_AFTER,
+            raised: None,
+            limit: None,
+            limit_hold: LIMIT_HOLD,
         }
     }
 
@@ -321,6 +671,16 @@ impl Shared {
             None if coder.codec.is_none() => return Ok(()),
             None => {}
         }
+        // Teto de quadros por segundo: o da qualidade pedida e o do degrau da escada. A captura entrega
+        // mais rápido que o teto (ver `launch`) e o ritmo certo sai daqui. O codificador por software
+        // tem o próprio teto, mais abaixo.
+        let cap = self.quality.lock().unwrap().fps.min(LADDER[coder.step].fps);
+        if frame.is_some()
+            && matches!(coder.codec, Some(Codec264::Hardware(_)))
+            && !coder.pacer.accept(Instant::now(), cap)
+        {
+            return Ok(());
+        }
         // Ninguém assistindo ainda: não codifica, só guarda o quadro. A captura só entrega quadro
         // quando a tela muda; sem isto, quem entrasse com a tela parada não teria o que ver.
         if self.viewers.load(Ordering::Relaxed) == 0 {
@@ -341,6 +701,13 @@ impl Shared {
             return Ok(());
         }
         self.adapt(coder);
+        if coder.codec.is_none() {
+            // A escada trocou de degrau: recria já com este quadro, ou espera o próximo capturado.
+            match frame.as_deref() {
+                Some(frame) => self.codec_for(coder, frame)?,
+                None => return Ok(()),
+            }
+        }
         let paused = self.paused.load(Ordering::Relaxed);
         let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed);
         // Cada pedido de quadro completo custa caro (~250 KB em 1080p) e vale para todos: junta os
@@ -420,7 +787,9 @@ impl Shared {
         // Solta o antigo antes de criar o novo: os dois juntos disputariam a placa.
         coder.codec = None;
         let quality = *self.quality.lock().unwrap();
-        let scale = f64::from(quality.max_height.min(input.1)) / f64::from(input.1);
+        let rung = &LADDER[coder.step];
+        let height = quality.max_height.min(rung.height).min(input.1);
+        let scale = f64::from(height) / f64::from(input.1);
         let output = (
             (f64::from(input.0) * scale) as u32,
             (f64::from(input.1) * scale) as u32,
@@ -431,7 +800,7 @@ impl Shared {
             frame.device_context(),
             input,
             output,
-            quality.fps,
+            quality.fps.min(rung.fps),
             bitrate,
         ) {
             Ok(encoder) => {
@@ -464,6 +833,8 @@ impl Shared {
         let produced = (coder.produced as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
         coder.checked = Instant::now();
         coder.produced = 0;
+        self.produced
+            .store(produced.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
         let ceiling = self.quality.lock().unwrap().bitrate;
         // Só conta quem respondeu há pouco: conexão que caiu sem avisar para de dar retorno, a
         // estimativa dela despenca e arrastaria a qualidade de todos até o tempo limite.
@@ -476,23 +847,140 @@ impl Shared {
             .map(|(bps, _)| *bps)
             .min();
         let Some(lowest) = lowest else { return };
+        self.lowest
+            .store(lowest.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
         // O áudio sai da mesma banda: o vídeo fica com o que sobra.
         let audio = if self.audio.load(Ordering::Relaxed) {
             u64::from(audio::BITRATE)
         } else {
             0
         };
-        let wanted = ((lowest * 9 / 10)
+        let mut wanted = ((lowest * 9 / 10)
             .saturating_sub(audio)
             .min(u64::from(u32::MAX)) as u32)
             .clamp(MIN_BITRATE.min(ceiling), ceiling);
         let current = self.target.load(Ordering::Relaxed);
+        // Freio pela perda medida. A estimativa de banda, sozinha, oscila demais num caminho que
+        // descarta o excesso sem atrasar (medido com 3 Mbps: ia de 0,8 a 3,7 Mbps a cada ~10 s, e a
+        // imagem travava em cada volta). Com perda alta, o que chega a quem assiste é o que foi
+        // enviado menos o que se perdeu: a taxa fica presa uma folga abaixo disso por um tempo, e
+        // também não desce muito além, porque esse tanto comprovadamente passa.
+        // O espectador com perda alta a quem menos chega: o teto que ele comporta, quanto foi enviado
+        // e quem é.
+        let worst = self
+            .losses
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (loss, sent, seen))| {
+                loss_counts(*loss, *sent, current) && seen.elapsed() < STALE
+            })
+            .map(|(id, (loss, sent, _))| (delivered_limit(*sent, *loss), *sent, *id))
+            .min();
+        if let Some((limit, sent, viewer)) = worst {
+            match coder.limit {
+                // Perda com o envio já dentro do teto: o teto ainda está alto. Aperta e segura por
+                // mais tempo.
+                Some((old, _, _)) if sent <= u64::from(old) / 10 * 12 => {
+                    coder.limit_hold = (coder.limit_hold * 2).min(LIMIT_HOLD_MAX);
+                    coder.limit = Some((old.min(limit), Instant::now(), viewer));
+                }
+                // Perda com o envio ainda acima do teto: o codificador não terminou de descer
+                // (troca de degrau, reenvios). Não aperta mais, senão a taxa desce até o mínimo sem
+                // necessidade.
+                Some(_) => {}
+                None => coder.limit = Some((limit, Instant::now(), viewer)),
+            }
+        }
+        // O espectador que causou o teto saiu: o teto sai junto. Antes ele valia até o fim do prazo,
+        // e a live seguia em 360p por até 4 min depois de a pessoa com a rede ruim ir embora.
+        if let Some((_, _, viewer)) = coder.limit
+            && !self.estimates.lock().unwrap().contains_key(&viewer)
+        {
+            coder.limit = None;
+            coder.limit_hold = LIMIT_HOLD;
+        }
+        match coder.limit {
+            Some((_, since, _)) if since.elapsed() >= coder.limit_hold => {
+                coder.limit = None;
+                // Passou o prazo sem recaída: da próxima vez o prazo volta ao normal.
+                if since.elapsed() >= coder.limit_hold * 2 {
+                    coder.limit_hold = LIMIT_HOLD;
+                }
+            }
+            Some((limit, _, _)) => {
+                let limit = limit.min(ceiling);
+                wanted = wanted.clamp((limit / 10 * 6).min(limit), limit);
+            }
+            None => {}
+        }
+        self.limit.store(
+            coder.limit.map_or(0, |(limit, _, _)| limit),
+            Ordering::Relaxed,
+        );
         // Tela parada (menu, pausa, carregamento): o codificador gasta bem menos que o alvo e a banda
         // estimada cai só por falta de uso, não por rede ruim. Seguir essa queda deixaria todo mundo na
         // qualidade mínima por dezenas de segundos quando a imagem voltasse a se mexer.
+        // Só a taxa fica onde está: a escada continua sendo avaliada. Antes isto saía da função, e uma
+        // live que tinha descido num pico ficava no degrau de baixo enquanto a tela seguisse parada.
         let idle = produced < u64::from(current) / 2;
         if wanted < current && idle {
-            return;
+            wanted = current;
+        }
+        // Escada de qualidade (só no codificador da placa; o de software já trabalha em resolução menor).
+        if matches!(coder.codec, Some(Codec264::Hardware(_))) {
+            let Pressure {
+                over,
+                tight,
+                roomy,
+                fit,
+            } = pressure(coder.step, wanted, current, produced);
+            coder.tight_for = if tight {
+                coder.tight_for.saturating_add(1)
+            } else {
+                0
+            };
+            // Bem acima do que a taxa comporta (só a imagem leve chega aqui) e usando tudo: desce já,
+            // sem esperar a segunda medição.
+            if tight && fit >= coder.step + LIGHT_ABOVE_FIT {
+                coder.tight_for = coder.tight_for.max(STEP_DOWN_AFTER);
+            }
+            coder.roomy_for = if roomy {
+                coder.roomy_for.saturating_add(1)
+            } else {
+                0
+            };
+            // Subiu e ficou: a espera para subir volta ao normal.
+            if coder.raised.is_some_and(|at| at.elapsed() >= SETTLED) {
+                coder.raised = None;
+                coder.up_after = STEP_UP_AFTER;
+            }
+            let step = next_step(
+                coder.step,
+                fit,
+                over,
+                coder.tight_for,
+                coder.roomy_for,
+                coder.up_after,
+            );
+            if step != coder.step {
+                if step > coder.step {
+                    // Desceu logo depois de subir: a rede não aguenta o degrau de cima por enquanto.
+                    if coder.raised.is_some_and(|at| at.elapsed() < BOUNCE) {
+                        coder.up_after = coder.up_after.saturating_mul(2).min(STEP_UP_MAX);
+                    }
+                    coder.raised = None;
+                } else {
+                    coder.raised = Some(Instant::now());
+                }
+                coder.step = step;
+                coder.tight_for = 0;
+                coder.roomy_for = 0;
+                self.target.store(wanted, Ordering::Relaxed);
+                // Outro tamanho de imagem é outro codificador: o próximo quadro capturado recria.
+                coder.codec = None;
+                return;
+            }
         }
         if wanted.abs_diff(current) > current / 12 {
             self.target.store(wanted, Ordering::Relaxed);
@@ -696,6 +1184,7 @@ impl Engine {
             encoded: AtomicUsize::new(0),
             encoder: Mutex::default(),
             estimates: Mutex::default(),
+            losses: Mutex::default(),
             target: AtomicU32::new(quality.bitrate),
             next_id: AtomicU64::new(1),
             quality: Mutex::new(quality),
@@ -707,6 +1196,9 @@ impl Engine {
             audio_packets: AtomicUsize::new(0),
             epoch: Instant::now(),
             audio_rtp: AtomicU64::new(0),
+            produced: AtomicU32::new(0),
+            lowest: AtomicU32::new(0),
+            limit: AtomicU32::new(0),
         });
         let weak = Arc::downgrade(&shared);
         std::thread::spawn(move || ticker(weak));
@@ -730,6 +1222,7 @@ impl Engine {
         let mode = match source {
             AudioSource::Include(pid) => nimbo_audio::Mode::Include(pid),
             AudioSource::Exclude(pid) => nimbo_audio::Mode::Exclude(pid),
+            AudioSource::SystemExcept { own } => nimbo_audio::Mode::SystemExcept { own },
         };
         let start = audio::frames_in(self.shared.epoch.elapsed())
             .max(self.shared.audio_rtp.load(Ordering::Relaxed));
@@ -808,14 +1301,17 @@ impl Engine {
             CursorCaptureSettings::Default,
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Default,
+            // Metade do intervalo do teto: com o intervalo inteiro, o Windows descartava o quadro que
+            // chegava um pouco antes da hora, e uma tela de 75 Hz saía a 37,5 quadros por segundo (144 Hz
+            // dá 48). Assim a captura entrega no máximo o dobro do teto, e o `Pacer` acerta a média.
             MinimumUpdateIntervalSettings::Custom(Duration::from_micros(
-                1_000_000 / u64::from(quality.fps.max(1)),
+                500_000 / u64::from(quality.fps.max(1)),
             )),
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
             self.shared.clone(),
         );
-        Capture::start_free_threaded(settings).map_err(|e| format!("captura falhou: {e}").into())
+        Capture::start_free_threaded(settings).map_err(|e| format!("{CAPTURE_REFUSED}: {e}").into())
     }
 
     fn stop_capture(&self) {
@@ -863,7 +1359,11 @@ impl Engine {
         let offer = SdpOffer::from_sdp_string(&same_stream(&offer.to_sdp_string()))?;
         let ceiling = self.shared.quality.lock().unwrap().bitrate;
         let mut rtc = RtcConfig::new()
-            .enable_bwe(Some(Bitrate::bps(u64::from(ceiling) / 2)))
+            // Começa no teto, não na metade: com a metade, cada espectador que entrava durante uma
+            // imagem pesada parecia um caminho apertado no primeiro instante.
+            .enable_bwe(Some(Bitrate::bps(u64::from(ceiling))))
+            // Uma vez por segundo a conexão informa a perda no caminho (freio da taxa, em `adapt`).
+            .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
 
         // Um soquete por endereço local. Com um só soquete "em qualquer endereço" não dá para saber por
@@ -912,6 +1412,7 @@ impl Engine {
             shared.subscribers.lock().unwrap().remove(&id);
             shared.listeners.lock().unwrap().remove(&id);
             shared.estimates.lock().unwrap().remove(&id);
+            shared.losses.lock().unwrap().remove(&id);
             shared.viewers.fetch_sub(1, Ordering::Relaxed);
         });
         Ok((id, answer))
@@ -937,6 +1438,9 @@ impl Engine {
             viewers: self.shared.viewers.load(Ordering::Relaxed),
             encoder: self.shared.encoder.lock().unwrap().clone(),
             target_bitrate: self.shared.target.load(Ordering::Relaxed),
+            produced_bitrate: self.shared.produced.load(Ordering::Relaxed),
+            lowest_estimate: self.shared.lowest.load(Ordering::Relaxed),
+            loss_limit: self.shared.limit.load(Ordering::Relaxed),
             frames_encoded: self.shared.encoded.load(Ordering::Relaxed),
             audio: self
                 .audio
@@ -1284,6 +1788,17 @@ fn set_hops(socket: &UdpSocket, hops: u32) -> bool {
     }
 }
 
+/// Com `NIMBO_TRACE=1`, escreve no stderr o que acontece com cada espectador (testes de rede).
+fn trace(id: u64, start: Instant, what: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("NIMBO_TRACE").is_some()) {
+        eprintln!(
+            "[espectador {id}] +{} ms {what}",
+            start.elapsed().as_millis()
+        );
+    }
+}
+
 fn viewer(
     mut rtc: Rtc,
     sockets: &[(SocketAddr, UdpSocket)],
@@ -1298,9 +1813,25 @@ fn viewer(
     let mut connected = false;
     // Desde quando a rede deste espectador sumiu (None = está respondendo).
     let mut lost: Option<Instant> = None;
+    // Total de bytes enviados na medição anterior, para saber a taxa entre duas medições.
+    let mut sent_before: Option<(u64, Instant)> = None;
+    // Em qual banda estimada confiar para este espectador (tela parada engana a medição).
+    let optimistic = u64::from(shared.quality.lock().unwrap().bitrate) * 3 / 2;
+    let mut trust = Trust::new(start, optimistic);
     loop {
         if quiet.active && start.elapsed() >= quiet_max() {
             quiet.end(sockets);
+        }
+        if let Some(bps) = trust.tick(Instant::now()) {
+            trace(
+                id,
+                start,
+                &format!(
+                    "movimento voltou: estimativa recomeça de {:.2} Mbps",
+                    bps as f64 / 1e6
+                ),
+            );
+            rtc.bwe().reset(Bitrate::bps(bps));
         }
         quiet.keep_open(sockets, Instant::now());
         let timeout = match rtc.poll_output()? {
@@ -1323,10 +1854,15 @@ fn viewer(
                 match event {
                     // Rede que oscila costuma voltar em segundos: só desiste depois de LOST.
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                        trace(id, start, "ice: Disconnected");
                         lost.get_or_insert_with(Instant::now);
                     }
-                    Event::IceConnectionStateChange(_) => lost = None,
+                    Event::IceConnectionStateChange(state) => {
+                        trace(id, start, &format!("ice: {state:?}"));
+                        lost = None;
+                    }
                     Event::Connected => {
+                        trace(id, start, "conectado");
                         connected = true;
                         shared.keyframe.store(true, Ordering::Relaxed);
                         let target = u64::from(shared.target.load(Ordering::Relaxed));
@@ -1355,9 +1891,58 @@ fn viewer(
                     Event::KeyframeRequest(_) => shared.keyframe.store(true, Ordering::Relaxed),
                     // Quanto esta conexão aguenta; o codificador único segue a mais apertada.
                     Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                        let trusted = trust.measured(estimate.as_u64(), Instant::now());
+                        trace(
+                            id,
+                            start,
+                            &format!(
+                                "banda estimada {:.2} Mbps, em uso {:.2}{}",
+                                estimate.as_f64() / 1e6,
+                                trusted as f64 / 1e6,
+                                if trusted == estimate.as_u64() {
+                                    ""
+                                } else {
+                                    " (medição de tela parada, ignorada)"
+                                }
+                            ),
+                        );
                         let mut estimates = shared.estimates.lock().unwrap();
                         let seen = estimates.get(&id).map_or_else(Instant::now, |e| e.1);
-                        estimates.insert(id, (estimate.as_u64(), seen));
+                        estimates.insert(id, (trusted, seen));
+                    }
+                    Event::PeerStats(stats) => {
+                        // Bytes enviados a este espectador desde a medição anterior, com reenvios.
+                        let sent = sent_before
+                            .replace((stats.peer_bytes_tx, stats.timestamp))
+                            .and_then(|(bytes, at)| {
+                                let seconds =
+                                    stats.timestamp.saturating_duration_since(at).as_secs_f64();
+                                (seconds > 0.2).then(|| {
+                                    (stats.peer_bytes_tx.saturating_sub(bytes) as f64 * 8.0
+                                        / seconds) as u64
+                                })
+                            });
+                        if let Some(loss) = stats.egress_loss_fraction {
+                            trust.lost(loss);
+                        }
+                        if let (Some(loss), Some(sent)) = (stats.egress_loss_fraction, sent) {
+                            if loss >= 0.05 {
+                                trace(
+                                    id,
+                                    start,
+                                    &format!(
+                                        "perda {:.0}% com {:.1} Mbps enviados",
+                                        loss * 100.0,
+                                        sent as f64 / 1e6
+                                    ),
+                                );
+                            }
+                            shared
+                                .losses
+                                .lock()
+                                .unwrap()
+                                .insert(id, (loss, sent, Instant::now()));
+                        }
                     }
                     _ => {}
                 }
@@ -1369,6 +1954,15 @@ fn viewer(
             || (!connected && start.elapsed() > Duration::from_secs(15))
             || lost.is_some_and(|since| since.elapsed() > LOST)
         {
+            trace(
+                id,
+                start,
+                &format!(
+                    "encerrado: vivo={} conectado={connected} semRede={:?}",
+                    rtc.is_alive(),
+                    lost.map(|since| since.elapsed())
+                ),
+            );
             return Ok(());
         }
         // O controle de banda dita o ritmo de envio pacote a pacote; atrasar muito esses avisos faz a
@@ -1410,6 +2004,7 @@ fn viewer(
                         .map(|p| p.pt());
                     if let Some(pt) = pt {
                         let micros = frame.at.saturating_duration_since(start).as_micros() as u64;
+                        trust.sent(frame.data.len());
                         writer.write(
                             pt,
                             frame.at,
@@ -1472,6 +2067,60 @@ mod tests {
     use str0m::media::Direction;
 
     use super::*;
+
+    /// Quantos quadros por segundo passam pelo teto com uma fonte regular de `source` quadros por segundo.
+    fn paced(source: f64, cap: u32) -> f64 {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start);
+        let seconds = 10.0;
+        let mut accepted = 0u32;
+        let mut frame = 0u32;
+        loop {
+            let at = f64::from(frame) / source;
+            if at >= seconds {
+                break;
+            }
+            if pacer.accept(start + Duration::from_secs_f64(at), cap) {
+                accepted += 1;
+            }
+            frame += 1;
+        }
+        f64::from(accepted) / seconds
+    }
+
+    #[test]
+    fn pacer_keeps_the_cap_whatever_the_source_rate() {
+        // Antes, 75 Hz dava 37,5 e 144 Hz dava 48 com teto de 60.
+        for source in [72.0, 75.0, 90.0, 120.0, 144.0, 165.0, 240.0] {
+            let rate = paced(source, 60);
+            assert!((59.0..=61.0).contains(&rate), "fonte {source}: {rate}");
+            let rate = paced(source, 30);
+            assert!((29.5..=30.5).contains(&rate), "fonte {source} a 30: {rate}");
+        }
+    }
+
+    #[test]
+    fn pacer_passes_every_frame_of_a_source_at_or_below_the_cap() {
+        for source in [24.0, 30.0, 59.94, 60.0] {
+            let rate = paced(source, 60);
+            assert!((rate - source).abs() < 0.2, "fonte {source}: {rate}");
+        }
+        assert_eq!(paced(144.0, u32::MAX), 144.0);
+    }
+
+    #[test]
+    fn pacer_does_not_burst_after_a_pause() {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start);
+        assert!(pacer.accept(start, 60));
+        // Tela parada por 5 s; depois, quadros a cada 4 ms. Em 100 ms passam no máximo 8 (seis no
+        // ritmo e a folga de um intervalo), não os 25 que chegaram.
+        let resume = start + Duration::from_secs(5);
+        let passed = (0..25)
+            .filter(|i| pacer.accept(resume + Duration::from_millis(4 * i), 60))
+            .count();
+        assert!((6..=8).contains(&passed), "{passed}");
+    }
 
     #[test]
     fn offers_every_network_card_with_the_default_route_first() {
@@ -1579,6 +2228,56 @@ mod tests {
     }
 
     #[test]
+    fn the_quality_ladder_steps_down_fast_and_up_slowly() {
+        let last = LADDER.len() - 1;
+        // Uma medição apertada só não muda nada; duas seguidas descem.
+        assert_eq!(
+            next_step(0, 1, false, STEP_DOWN_AFTER - 1, 0, STEP_UP_AFTER),
+            0
+        );
+        assert_eq!(next_step(0, 1, false, STEP_DOWN_AFTER, 0, STEP_UP_AFTER), 1);
+        // Desce direto para o degrau que a taxa comporta, sem parar nos do meio.
+        assert_eq!(next_step(0, 3, false, STEP_DOWN_AFTER, 0, STEP_UP_AFTER), 3);
+        // Só o codificador não acompanha (a taxa em si caberia aqui): um degrau.
+        assert_eq!(next_step(1, 1, true, STEP_DOWN_AFTER, 0, STEP_UP_AFTER), 2);
+        // Do último degrau não há para onde descer.
+        assert_eq!(next_step(last, last, true, u8::MAX, 0, STEP_UP_AFTER), last);
+        // Para subir, a folga tem de durar o que a espera atual pede, e um degrau por vez.
+        assert_eq!(
+            next_step(3, 0, false, 0, STEP_UP_AFTER - 1, STEP_UP_AFTER),
+            3
+        );
+        assert_eq!(next_step(3, 0, false, 0, STEP_UP_AFTER, STEP_UP_AFTER), 2);
+        assert_eq!(
+            next_step(3, 0, false, 0, STEP_UP_AFTER, STEP_UP_AFTER * 2),
+            3
+        );
+        assert_eq!(next_step(0, 0, false, 0, u8::MAX, STEP_UP_AFTER), 0);
+        // Não sobe enquanto o codificador estoura a taxa.
+        assert_eq!(next_step(2, 0, true, 0, u8::MAX, STEP_UP_AFTER), 2);
+        // A taxa escolhe o degrau pelo piso; os pisos descem e o último aceita qualquer taxa.
+        assert_eq!(fitting_step(8_000_000), 0);
+        assert_eq!(fitting_step(3_000_000), 1);
+        assert_eq!(fitting_step(2_000_000), 2);
+        assert_eq!(fitting_step(1_200_000), 3);
+        assert_eq!(fitting_step(800_000), last);
+        assert!(LADDER.windows(2).all(|pair| pair[0].floor > pair[1].floor));
+        assert_eq!(LADDER[last].floor, 0);
+    }
+
+    #[test]
+    fn heavy_loss_caps_the_rate_below_what_actually_arrived() {
+        // 6,5 Mbps enviados com 55% de perda: chegam 2,9 Mbps; o teto fica 15% abaixo.
+        let limit = delivered_limit(6_500_000, 0.55);
+        assert!((2_400_000..2_550_000).contains(&limit), "{limit}");
+        // Nunca abaixo do piso do controle de banda, nem com perda total ou valor absurdo.
+        assert_eq!(delivered_limit(6_500_000, 1.0), MIN_BITRATE);
+        assert_eq!(delivered_limit(500_000, 0.5), MIN_BITRATE);
+        assert_eq!(delivered_limit(6_500_000, 7.0), MIN_BITRATE);
+        assert_eq!(delivered_limit(4_000_000, -1.0), 3_400_000);
+    }
+
+    #[test]
     fn many_addresses_of_one_family_do_not_crowd_out_the_other() {
         let mut listed: Vec<IpAddr> = (1..=20u8).map(|n| IpAddr::from([10, 0, 0, n])).collect();
         listed.extend((1..=20u16).map(|n| IpAddr::from([0x2804, 0, 0, 0, 0, 0, 0, n])));
@@ -1639,5 +2338,203 @@ mod tests {
         let answer = answer_to(&viewer_offer(false));
         assert_eq!(answer.matches("\r\nm=").count(), 1, "{answer}");
         assert!(answer.contains("\r\nm=video"), "{answer}");
+    }
+
+    /// Fecha uma janela de medição com o vídeo nessa taxa (bits por segundo).
+    fn window(trust: &mut Trust, now: &mut Instant, bps: u64) -> Option<u64> {
+        *now += TRUST_WINDOW;
+        let elapsed = now.saturating_duration_since(trust.since).as_millis() as u64;
+        trust.sent((bps / 8 * elapsed / 1000) as usize);
+        trust.tick(*now)
+    }
+
+    /// O que o motor supõe para um teto de 8 Mbps.
+    const OPTIMISTIC: u64 = 12_000_000;
+
+    #[test]
+    fn a_connection_starts_trusting_the_path_and_probes_do_not_cap_it() {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now, OPTIMISTIC);
+        // Sondagens do começo com a live em 360p e imagem leve (medido: 4,4 a 5,8 Mbps numa rede
+        // sem limite): medem o que a live oferece, não o caminho.
+        for measured in [8_000_000, 5_580_000, 5_200_000, 4_440_000, 1_200_000] {
+            assert_eq!(window(&mut trust, &mut now, 300_000), None);
+            assert_eq!(trust.measured(measured, now), OPTIMISTIC);
+        }
+        // Medição acima do suposto vale.
+        assert_eq!(trust.measured(22_000_000, now), 22_000_000);
+    }
+
+    #[test]
+    fn a_still_screen_does_not_lower_the_trusted_estimate() {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now, OPTIMISTIC);
+        // Tela parada, 0,1 Mbps de vídeo: a sondagem de 5 em 5 s mede de 0,3 a 3 Mbps.
+        for measured in [2_830_000, 2_180_000, 3_110_000, 1_150_000, 300_000] {
+            assert_eq!(window(&mut trust, &mut now, 100_000), None);
+            assert_eq!(trust.measured(measured, now), OPTIMISTIC);
+        }
+    }
+
+    #[test]
+    fn a_lower_reading_above_what_is_being_sent_is_not_a_drop() {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now, OPTIMISTIC);
+        // Rolando uma página, 3,3 Mbps de vídeo: medido 8,3, 5,5 e 6,4 Mbps. O caminho aguenta pelo
+        // menos isso; não é sinal de rede apertada.
+        for measured in [8_260_000, 5_460_000, 6_410_000] {
+            assert_eq!(window(&mut trust, &mut now, 3_300_000), None);
+            assert_eq!(trust.measured(measured, now), OPTIMISTIC);
+        }
+    }
+
+    #[test]
+    fn a_reading_below_what_is_being_sent_is_a_real_drop() {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now, OPTIMISTIC);
+        // Jogo a 7 Mbps e o caminho aguenta 5: a biblioteca estima abaixo do que está saindo.
+        assert_eq!(window(&mut trust, &mut now, 7_000_000), None);
+        assert_eq!(trust.measured(4_250_000, now), 4_250_000);
+        // Rede apertada de verdade não pede recomeço.
+        assert_eq!(window(&mut trust, &mut now, 7_000_000), None);
+        // Subida depois da queda vale.
+        assert_eq!(trust.measured(6_000_000, now), 6_000_000);
+        // Com pouco vídeo saindo não dá para medir: 0,6 Mbps saindo e 0,5 estimado não é queda.
+        assert_eq!(window(&mut trust, &mut now, 600_000), None);
+        assert_eq!(trust.measured(500_000, now), 6_000_000);
+    }
+
+    #[test]
+    fn a_viewer_joining_during_heavy_motion_does_not_look_like_a_tight_path() {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now, OPTIMISTIC);
+        // Jogo a 8 Mbps; a biblioteca começa no teto (8 Mbps). Cabe no degrau mais alto.
+        assert_eq!(window(&mut trust, &mut now, 8_000_000), None);
+        let trusted = trust.measured(8_000_000, now);
+        assert_eq!(fitting_step((trusted * 9 / 10) as u32), 0);
+    }
+
+    #[test]
+    fn when_motion_returns_the_estimate_restarts_from_the_trusted_value_once() {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now, OPTIMISTIC);
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        trust.measured(300_000, now);
+        // Movimento: 6 Mbps de vídeo e a biblioteca ainda em 0,3 Mbps. Recomeça do valor confiável.
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), Some(OPTIMISTIC));
+        // Logo depois de recomeçar a biblioteca passa por valores baixos: não valem.
+        assert_eq!(trust.measured(400_000, now), OPTIMISTIC);
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), None);
+        assert_eq!(trust.measured(5_000_000, now), OPTIMISTIC);
+        // Com perda medida no caminho, a queda vale mesmo nesse tempo: é rede apertada de verdade.
+        trust.lost(0.08);
+        assert_eq!(trust.measured(5_000_000, now), 5_000_000);
+        // Passado o tempo de assentar, queda abaixo do que está saindo vale sem precisar de perda.
+        trust.lost(0.0);
+        now += TRUST_SETTLE;
+        assert_eq!(trust.measured(4_000_000, now), 4_000_000);
+    }
+
+    #[test]
+    fn the_estimate_restarts_only_when_it_holds_back_what_is_being_sent() {
+        let mut now = Instant::now();
+        let mut trust = Trust::new(now, OPTIMISTIC);
+        // Medição de tela parada acima do que vai sair: não segura o envio, não precisa recomeçar.
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        trust.measured(9_000_000, now);
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), None);
+        // Medição de tela parada abaixo do que vai sair: recomeça quando o vídeo volta.
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        assert_eq!(trust.measured(2_000_000, now), OPTIMISTIC);
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), Some(OPTIMISTIC));
+        // Outra parada curta logo em seguida: espera o intervalo mínimo.
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        assert_eq!(trust.measured(2_000_000, now), OPTIMISTIC);
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), None);
+        // Vídeo saindo o tempo todo com a estimativa abaixo dele: é rede apertada, não recomeça.
+        now += RESET_GAP;
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), None);
+        // Parou e voltou, passado o intervalo: recomeça.
+        assert_eq!(window(&mut trust, &mut now, 100_000), None);
+        assert_eq!(trust.measured(2_000_000, now), OPTIMISTIC);
+        assert_eq!(window(&mut trust, &mut now, 6_000_000), Some(OPTIMISTIC));
+        // No começo de uma imagem pesada a biblioteca está no teto (8 Mbps), igual ao que sai: não
+        // está segurando o envio, não recomeça.
+        let mut now = Instant::now();
+        let mut fresh = Trust::new(now, OPTIMISTIC);
+        fresh.measured(8_000_000, now);
+        assert_eq!(window(&mut fresh, &mut now, 8_000_000), None);
+        // Pouco vídeo saindo nunca pede recomeço.
+        let mut now = Instant::now();
+        let mut quiet = Trust::new(now, OPTIMISTIC);
+        quiet.measured(300_000, now);
+        assert_eq!(window(&mut quiet, &mut now, 400_000), None);
+        // Antes de fechar a janela nada muda.
+        quiet.sent(4_000_000);
+        assert_eq!(quiet.tick(now + TRUST_WINDOW / 2), None);
+    }
+
+    #[test]
+    fn light_content_keeps_its_resolution_when_the_rate_is_below_the_floor() {
+        // 1080p, rede que comporta 2,5 Mbps, página parada gastando 0,3: cabe, não desce.
+        let p = pressure(0, 2_500_000, 2_500_000, 300_000);
+        assert!(!p.tight && !p.over);
+        assert_eq!(p.fit, 2);
+        // A mesma rede com jogo: o codificador usa tudo o que tem. Desce, direto para onde cabe.
+        let p = pressure(0, 2_500_000, 2_500_000, 2_400_000);
+        assert!(p.tight);
+        assert_eq!(
+            next_step(0, p.fit, p.over, STEP_DOWN_AFTER, 0, STEP_UP_AFTER),
+            2
+        );
+        // O codificador não comprime tanto nesta resolução: desce mesmo com a taxa acima do piso.
+        let p = pressure(0, 8_000_000, 8_000_000, 11_400_000);
+        assert!(p.over && p.tight);
+    }
+
+    #[test]
+    fn light_content_climbs_back_even_with_a_low_rate() {
+        // Medido na live de um amigo: 640x360, 0,2 a 0,5 Mbps de vídeo. Com a taxa no piso do motor
+        // (0,8 Mbps) e a imagem gastando um terço disso ou menos, sobe um degrau.
+        let p = pressure(4, 800_000, 800_000, 220_000);
+        assert!(p.roomy && !p.tight);
+        assert_eq!(
+            next_step(4, p.fit, p.over, 0, STEP_UP_AFTER, STEP_UP_AFTER),
+            3
+        );
+        // Gastando mais que um terço, fica: o degrau de cima pode não caber.
+        let p = pressure(4, 800_000, 800_000, 570_000);
+        assert!(!p.roomy && !p.tight);
+        // Entre um terço e 85% da taxa não sobe nem desce: quem acabou de subir não volta na hora.
+        let p = pressure(3, 800_000, 800_000, 600_000);
+        assert!(!p.roomy && !p.tight);
+        // Usando tudo num degrau acima do que a taxa comporta: desce.
+        let p = pressure(3, 800_000, 800_000, 760_000);
+        assert!(p.tight);
+        // A subida por imagem leve para dois degraus acima do que a taxa comporta: com 0,8 Mbps
+        // (cabe 360p) chega a 720p a 30 q/s e fica; com 2,5 Mbps (cabe 720p a 30) chega a 1080p.
+        assert!(pressure(3, 800_000, 800_000, 100_000).roomy);
+        assert!(!pressure(2, 800_000, 800_000, 100_000).roomy);
+        assert!(pressure(1, 2_500_000, 2_500_000, 100_000).roomy);
+        // Com a taxa folgada sobe como antes, e no degrau mais alto não há para onde subir.
+        assert!(pressure(1, 8_000_000, 8_000_000, 3_000_000).roomy);
+        assert!(!pressure(0, 8_000_000, 8_000_000, 100_000).roomy);
+        // Codificador produzindo além do alvo nunca sobe.
+        assert!(!pressure(2, 8_000_000, 2_000_000, 3_000_000).roomy);
+    }
+
+    #[test]
+    fn loss_only_brakes_when_the_stream_is_loading_the_path() {
+        // Imagem leve (0,3 Mbps de 8) com 15% de perda: ruído, não rede apertada.
+        assert!(!loss_counts(0.15, 300_000, 8_000_000));
+        // Abaixo do que dá para medir, mesmo sendo a taxa inteira em vigor.
+        assert!(!loss_counts(0.30, 700_000, 800_000));
+        // Jogo usando a taxa, com perda alta: o caminho não aguenta.
+        assert!(loss_counts(0.12, 6_500_000, 8_000_000));
+        assert!(loss_counts(0.12, 4_000_000, 8_000_000));
+        // Menos da metade da taxa em vigor: ainda não é o caminho.
+        assert!(!loss_counts(0.12, 3_900_000, 8_000_000));
+        // Perda pequena e constante nunca freia.
+        assert!(!loss_counts(0.03, 6_500_000, 8_000_000));
     }
 }
