@@ -11,7 +11,7 @@ import {
   update,
 } from 'firebase/database';
 import { db } from './firebase';
-import { accountPath, platformPath, type Server } from './lib/paths';
+import { accountPath, MAIN_SERVER, memberOfPath, platformPath, userServerPath, type Server } from './lib/paths';
 export type Category = { name: string; createdAt: number; createdBy: string; order: number; icon?: string };
 export const DEFAULT_CATEGORY_ID = 'lives';
 export const DEFAULT_CATEGORIES: Record<string, Category> = {
@@ -628,6 +628,17 @@ export function visibleChannelNames(memberId: string, data: AccessData) {
 export type AccessRequest = { email: string; createdAt: number; name?: string; invite?: string; roleId?: string };
 export const watchApproval = (server: Server, uid: string, cb: (approved: boolean) => void, onError: (e: Error) => void) =>
   onValue(ref(db, `${server.root}/approved/` + uid), (s) => cb(s.val() === true), onError);
+// "Membro do Nimbo" é quem aponta, em memberOf/{uid}, para um servidor em que está aprovado: é o que abre
+// perfis, fotos, presença e o servidor de retransmissão, que são do Nimbo inteiro. A própria conta grava,
+// depois de aprovada, e as regras conferem a aprovação a cada leitura.
+export async function proveMembership(server: Server, uid: string) {
+  const at = ref(db, memberOfPath(uid));
+  const current: unknown = await get(at).then(
+    (s) => s.val(),
+    () => null,
+  );
+  if (current !== server.id) await set(at, server.id);
+}
 export const requestAccess = (server: Server, uid: string, email: string) =>
   set(ref(db, `${server.root}/requests/` + uid), { email, createdAt: Date.now() });
 export const watchRequests = (server: Server, cb: (v: Record<string, AccessRequest>) => void, onError: (e: Error) => void) =>
@@ -644,7 +655,9 @@ export async function approveMember(server: Server, uid: string, roleIds: string
   };
   for (const id of roleIds) changes[`roleMembers/${id}/${uid}`] = true;
   if (requestedRole) changes[`roleRequests/${requestedRole}/${uid}`] = null;
-  await update(ref(db, server.root), changes);
+  // O servidor entra na lista da pessoa na mesma gravação (as regras exigem), e o pedido dela ainda tem
+  // de existir neste momento: por isso ele é apagado depois.
+  await update(ref(db), { ...inServer(server, changes), [userServerPath(uid, server.id)]: Date.now() });
   await remove(ref(db, `${server.root}/requests/` + uid)).catch(() => {});
 }
 export const rejectRequest = (server: Server, uid: string, requestedRole = '') =>
@@ -652,6 +665,10 @@ export const rejectRequest = (server: Server, uid: string, requestedRole = '') =
     [`requests/${uid}`]: null,
     ...(requestedRole ? { [`roleRequests/${requestedRole}/${uid}`]: null } : {}),
   });
+// A permissão de rede é do Nimbo, não de um servidor: só o dono do Nimbo a tira, e ele é o dono da
+// comunidade que já existia. Vai numa gravação à parte: junto, o dono de outro servidor teria tudo negado.
+const dropNetAdmin = (server: Server, uid: string) =>
+  server.id === MAIN_SERVER ? remove(ref(db, platformPath(`netAdmins/${uid}`))).catch(() => {}) : Promise.resolve();
 // Revogar tira tudo o que dava acesso: aprovação, nível, cargos e a permissão de rede. Nome e foto ficam.
 export const revokeMember = (server: Server, uid: string, roles: Record<string, true> = {}) =>
   update(ref(db), {
@@ -662,8 +679,8 @@ export const revokeMember = (server: Server, uid: string, roles: Record<string, 
       [`memberRoles/${uid}`]: null,
       ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
     }),
-    [platformPath(`netAdmins/${uid}`)]: null,
-  });
+    [userServerPath(uid, server.id)]: null,
+  }).then(() => dropNetAdmin(server, uid));
 // Prévias das lives de uma pessoa num canal (uma leitura só, quando o mouse passa em cima dela).
 export const loadPreviews = (server: Server, roomId: string, uid: string) =>
   get(ref(db, `${server.rooms}/${roomId}/previews/${uid}`)).then(
@@ -850,8 +867,8 @@ export const banMember = (server: Server, uid: string, name: string, roles: Reco
       [`requests/${uid}`]: null,
       ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
     }),
-    [platformPath(`netAdmins/${uid}`)]: null,
-  });
+    [userServerPath(uid, server.id)]: null,
+  }).then(() => dropNetAdmin(server, uid));
 export const unbanMember = (server: Server, uid: string) => remove(ref(db, `${server.root}/banned/${uid}`));
 /** Tira a pessoa de um cargo e impede que ela peça para entrar nele de novo (gerente do cargo ou proprietário). */
 export const blockFromRole = (server: Server, uid: string, roleId: string) =>
@@ -973,12 +990,15 @@ export const watchRoleRequests = (server: Server, roleId: string, cb: (v: Record
   );
 // Aprovação por quem aceita pedidos de um cargo: a pessoa entra só naquele cargo.
 export const approveIntoRole = (server: Server, uid: string, roleId: string) =>
-  update(ref(db, server.root), {
-    [`approved/${uid}`]: true,
-    [`memberRoles/${uid}/${roleId}`]: true,
-    [`roleMembers/${roleId}/${uid}`]: true,
-    [`roleRequests/${roleId}/${uid}`]: null,
-    [`requests/${uid}`]: null,
+  update(ref(db), {
+    ...inServer(server, {
+      [`approved/${uid}`]: true,
+      [`memberRoles/${uid}/${roleId}`]: true,
+      [`roleMembers/${roleId}/${uid}`]: true,
+      [`roleRequests/${roleId}/${uid}`]: null,
+      [`requests/${uid}`]: null,
+    }),
+    [userServerPath(uid, server.id)]: Date.now(),
   });
 export const rejectRoleRequest = (server: Server, uid: string, roleId: string) =>
   update(ref(db, server.root), { [`roleRequests/${roleId}/${uid}`]: null, [`requests/${uid}`]: null });
