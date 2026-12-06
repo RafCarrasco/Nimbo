@@ -49,7 +49,7 @@ import { setCreator, watchCreators } from '../servers';
 import { usePeople, type CommunityData } from '../hooks/useCommunity';
 import type { SettingsTarget } from './ChannelSettings';
 import { RoleEditor } from './RoleEditor';
-import { GroupAdmin } from './GroupAdmin';
+import { GroupAdmin, InviteBox } from './GroupAdmin';
 import { useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
 
@@ -175,6 +175,7 @@ export function AdminPanel({
 
       {tab === 'requests' && (
         <div className="admin-list">
+          {owner && <InviteBox uid={uid} />}
           {pending.length === 0 && <p className="empty muted">Nenhuma solicitação pendente.</p>}
           {pending.length > 0 && roleEntries.length > 0 && (
             <p className="muted admin-note">

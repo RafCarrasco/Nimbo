@@ -10,7 +10,8 @@ import {
   hasRoleNow,
   inviteRole,
   rememberInvite,
-  requestAccessWith,
+  requestByInvite,
+  saveInvite,
   channelAllowed,
   createChannel,
   isStaff,
@@ -62,7 +63,7 @@ import {
 } from './lib/liveAlerts';
 import { startShortcuts, whyPicker, type ShortcutAction } from './lib/shortcuts';
 import { playSound } from './lib/sounds';
-import { LoadingScreen, LoginScreen, NicknameScreen, PendingScreen } from './components/AuthScreens';
+import { JoinScreen, LoadingScreen, LoginScreen, NicknameScreen } from './components/AuthScreens';
 import { Sidebar } from './components/Sidebar';
 import { DownloadApp } from './components/DownloadApp';
 import { MemberList, type Person } from './components/MemberList';
@@ -115,11 +116,11 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
   const rights = useAccountRights(uid);
   const [chosen, setChosen] = useState(startServer);
   // O escolhido, se a conta está nele; senão a comunidade do Nimbo; senão o primeiro da lista. Sem
-  // servidor nenhum, o que aparece é o pedido de entrada na comunidade do Nimbo.
+  // servidor nenhum, o que aparece é a tela de entrar por convite.
   const current =
     mine.servers.find((s) => s.id === chosen) || mine.servers.find((s) => s.id === MAIN_SERVER) || mine.servers[0];
   const server = serverOf(current?.id || MAIN_SERVER);
-  const access = useAccess(server, { uid, email, name }, mine.loaded);
+  const access = useAccess(server, uid, mine.loaded);
   // Membro do Nimbo: aprovada em algum servidor. Enquanto a aprovação do servidor seguinte é consultada
   // vale a última resposta, para a marca de online não piscar a cada troca.
   const [member, setMember] = useState(false);
@@ -134,6 +135,29 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
     if (shown.current && shown.current !== server.id) history.replaceState(null, '', addressOf(server.id));
     shown.current = server.id;
   }, [mine.loaded, server]);
+  // Convite aberto (pelo link, ou colado na tela de entrada) para um servidor em que a conta ainda não
+  // está: o pedido de entrada vai para lá. Convite de cargo de um servidor em que ela já está é com a
+  // comunidade aberta (mais abaixo). `asked`: o que aconteceu com o pedido deste convite.
+  const toast = useToast();
+  const [invite, setInvite] = useState(rememberInvite);
+  const [asked, setAsked] = useState<{ code: string; sent: boolean } | null>(null);
+  const inside = mine.servers.some((s) => s.id === invite.server);
+  const alone = mine.servers.length === 0;
+  useEffect(() => {
+    if (!mine.loaded || !invite.code || inside || !email) return;
+    let live = true;
+    void requestByInvite(serverOf(invite.server), uid, email, name, invite.code).then((kind) => {
+      if (!live) return;
+      setAsked({ code: invite.code, sent: kind !== '' });
+      // Quem já está em algum servidor não vê a tela de entrada: o aviso vai por cima do que está aberto.
+      if (alone) return;
+      if (kind) toast.success('Pedido de entrada enviado. O servidor aparece na barra quando aprovarem.');
+      else toast.info('Este convite não vale mais, ou não está disponível para a sua conta.');
+    });
+    return () => {
+      live = false;
+    };
+  }, [mine.loaded, invite, inside, alone, uid, email, name, toast]);
   const guard = useRef<Guard>(NO_ROOM);
   const account = useMemo<AccountData>(
     () => ({
@@ -153,7 +177,20 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
   // Servidor da lista em que a aprovação ainda não chegou (acabou de ser criado, ou de ser apagado): é
   // questão de um instante, não um pedido pendente.
   if (!mine.loaded || access.approved === null || (!access.approved && current)) return <LoadingScreen />;
-  if (!access.approved) return <PendingScreen email={email} invited={access.invited} banned={access.banned} />;
+  if (!access.approved)
+    return (
+      <AccountProvider value={account}>
+        <JoinScreen
+          uid={uid}
+          email={email}
+          state={!invite.code ? 'none' : asked?.code !== invite.code ? 'sending' : asked.sent ? 'sent' : 'refused'}
+          onInvite={(next) => {
+            saveInvite(next);
+            setInvite(next);
+          }}
+        />
+      </AccountProvider>
+    );
   return (
     <AccountProvider value={account}>
       <ServerProvider value={server}>
@@ -199,20 +236,21 @@ function Community({
     const timer = setTimeout(clear, wait);
     return () => clearTimeout(timer);
   }, [uid, ownUntil]);
-  // Quem já é membro e abre o convite de outro grupo: o pedido vai para a fila daquele grupo.
+  // Quem já é membro deste servidor e abre o convite de um grupo dele: o pedido vai para a fila daquele
+  // grupo. (Convite de outro servidor fica guardado até a conta entrar nele.)
   const inviteSent = useRef(false);
   useEffect(() => {
     if (!community.loaded || inviteSent.current) return;
     inviteSent.current = true;
-    const code = rememberInvite();
-    if (!code) return;
+    const { server: target, code } = rememberInvite();
+    if (!code || target !== server.id) return;
     forgetInvite();
     void inviteRole(server, code)
       .then(async (roleId) => {
-        // Convite que não vale mais, ou de um grupo em que a pessoa já está: nada a pedir. O cargo é
-        // conferido no banco: a lista que a tela monta pode ainda não ter chegado neste instante.
+        // Convite do servidor, convite que não vale mais, ou de um grupo em que a pessoa já está: nada a
+        // pedir. O cargo é conferido no banco: a lista que a tela monta pode ainda não ter chegado.
         if (!roleId || (await hasRoleNow(server, uid, roleId))) return;
-        const sent = await requestAccessWith(server, uid, email, nickname, code, false);
+        const sent = await requestByInvite(server, uid, email, nickname, code);
         if (sent) toast.success('Pedido de entrada no grupo enviado. Você entra quando aprovarem.');
         else toast.info('Este convite não está disponível para a sua conta.');
       })

@@ -11,10 +11,10 @@ export function addressServer() {
   const id = new URLSearchParams(location.search).get('s') || MAIN_SERVER;
   return SERVER_ID.test(id) ? id : MAIN_SERVER;
 }
-/** O servidor a abrir primeiro: o do link, se o link pede um servidor ou um canal; senão, o último aberto. */
+/** O servidor a abrir primeiro: o do link, se o link pede um servidor, um canal ou traz um convite; senão, o último aberto. */
 export function startServer() {
   const params = new URLSearchParams(location.search);
-  if (params.has('s') || params.has('room')) return addressServer();
+  if (params.has('s') || params.has('room') || params.has('convite')) return addressServer();
   try {
     const saved = localStorage.getItem(SERVER_KEY) || '';
     return SERVER_ID.test(saved) ? saved : '';

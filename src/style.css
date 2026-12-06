@@ -475,6 +475,15 @@ h2 {
   margin-top: 14px;
   border: 1px solid rgba(240, 71, 90, 0.35);
 }
+.join-form {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+.join-form input {
+  flex: 1;
+  min-width: 0;
+}
 .creator-toggle {
   display: flex;
   align-items: center;

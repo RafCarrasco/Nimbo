@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { ImageUp, LoaderCircle, LogOut, Plus, Trash2 } from 'lucide-react';
 import { AvatarCropper, loadImage } from './Avatar';
-import { leaveServer } from '../community';
+import { forgetInvite, leaveServer, rememberInvite } from '../community';
 import { useAccount } from '../hooks/useAccount';
 import { useServer } from '../hooks/useServer';
 import { errorMessage } from '../lib/errors';
@@ -94,7 +94,7 @@ export function IconPicker({
   );
 }
 
-function CreateServer({ uid, onClose, onCreated }: { uid: string; onClose: () => void; onCreated: (id: string) => void }) {
+export function CreateServer({ uid, onClose, onCreated }: { uid: string; onClose: () => void; onCreated: (id: string) => void }) {
   const [name, setName] = useState('');
   const [icon, setIcon] = useState('');
   const [busy, setBusy] = useState(false);
@@ -186,6 +186,8 @@ export function ServerRail({ uid }: { uid: string }) {
     if (!ok) return;
     // Saindo do servidor que está aberto: antes, sai do canal.
     if (target.id === server.id && !(await account.quit())) return;
+    // O convite guardado deste servidor não vale um pedido novo: quem saiu só volta por outro link.
+    if (rememberInvite().server === target.id) forgetInvite();
     await leaveServer(serverOf(target.id), uid).then(
       () => toast.success(`Você saiu de ${target.name}`),
       (e) => toast.error(e),

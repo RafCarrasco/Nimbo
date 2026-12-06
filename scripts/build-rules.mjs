@@ -566,8 +566,9 @@ const server = {
       '.validate': 'newData.isBoolean()',
     },
   },
-  // Pedido de entrada. Sem convite, só o proprietário vê. Com convite (invite + roleId), também
-  // aparece na fila do cargo (roleRequests) para quem aceita por ele.
+  // Pedido de entrada: só com um convite deste servidor. O convite do servidor (sem cargo) leva o
+  // pedido ao proprietário; o de um cargo (invite + roleId) leva também à fila do cargo (roleRequests),
+  // para quem aceita por ele.
   requests: {
     '.read': and(google, isOwner),
     $uid: {
@@ -593,23 +594,22 @@ const server = {
         "newData.hasChildren(['email','createdAt'])",
         "newData.child('email').isString()",
         "newData.child('createdAt').isNumber()",
-        // O cargo pedido tem de ser o do convite, e a pessoa não pode estar bloqueada nele.
-        // Pedido sem convite: por enquanto só na comunidade do Nimbo (os outros servidores exigem convite).
+        // O convite tem de existir neste servidor. O cargo pedido é o do convite (nenhum, se o convite é
+        // do servidor), e a pessoa não pode estar bloqueada nele.
+        "newData.child('invite').isString()",
+        "root.child('servers/'+$s+'/invites').child(newData.child('invite').val()).exists()",
+        "root.child('servers/'+$s+'/invites').child(newData.child('invite').val()).child('roleId').val() === newData.child('roleId').val()",
         or(
-          "($s === 'nimbo' && !newData.child('invite').exists() && !newData.child('roleId').exists())",
-          and(
-            "newData.child('invite').isString()",
-            "newData.child('roleId').isString()",
-            "root.child('servers/'+$s+'/invites').child(newData.child('invite').val()).child('roleId').val() === newData.child('roleId').val()",
-            "!root.child('servers/'+$s+'/roleBans').child(newData.child('roleId').val()).child($uid).exists()",
-          ),
+          "!newData.child('roleId').exists()",
+          "!root.child('servers/'+$s+'/roleBans').child(newData.child('roleId').val()).child($uid).exists()",
         ),
       ),
       email: { '.validate': 'newData.isString() && newData.val().length <= 200' },
       createdAt: { '.validate': 'newData.isNumber()' },
       // Nome da conta Google, para quem aprova reconhecer a pessoa.
       name: { '.validate': 'newData.isString() && newData.val().length <= 60' },
-      invite: { '.validate': 'newData.isString() && newData.val().length <= 40' },
+      // O código entra num caminho das regras: sem barra, que apontaria para outro lugar.
+      invite: { '.validate': 'newData.isString() && newData.val().matches(/^[A-Za-z0-9-]{12,40}$/)' },
       roleId: { '.validate': 'newData.isString() && newData.val().length <= 40' },
       ...noOtherFields,
     },
@@ -646,9 +646,9 @@ const server = {
       },
     },
   },
-  // Convite de um cargo: um código que leva o pedido de entrada para a fila daquele cargo. Quem
-  // tem o código lê só para qual cargo ele é (um id, sem nome). Cria e apaga: o proprietário ou
-  // quem aceita pedidos daquele cargo.
+  // Convite: um código que deixa pedir a entrada. O de um cargo (roleId) leva o pedido para a fila
+  // daquele cargo; o do servidor (sem roleId), só ao proprietário. Quem tem o código lê só para qual
+  // cargo ele é (um id, sem nome). Cria e apaga: o proprietário ou, o de um cargo, quem aceita pedidos dele.
   invites: {
     '.read': approvedOwner,
     $code: {
@@ -662,9 +662,14 @@ const server = {
         ),
       ),
       '.validate': and(
-        "newData.hasChildren(['roleId','createdBy','createdAt'])",
-        "newData.child('roleId').isString()",
-        "root.child('servers/'+$s+'/roleDefs').child(newData.child('roleId').val()).exists()",
+        "newData.hasChildren(['createdBy','createdAt'])",
+        or(
+          "!newData.child('roleId').exists()",
+          and(
+            "newData.child('roleId').isString()",
+            "root.child('servers/'+$s+'/roleDefs').child(newData.child('roleId').val()).exists()",
+          ),
+        ),
         "newData.child('createdBy').val() === auth.uid",
         "newData.child('createdAt').isNumber()",
         '$code.length >= 12 && $code.length <= 40',
@@ -674,6 +679,17 @@ const server = {
       createdAt: { '.validate': 'newData.isNumber()' },
       ...noOtherFields,
     },
+  },
+  // O convite do servidor em vigor (o código), para o proprietário copiar o link.
+  serverInvite: {
+    '.read': approvedOwner,
+    '.write': approvedOwner,
+    '.validate': and(
+      'newData.isString()',
+      // O código é de um convite sem cargo (que pode estar sendo criado nesta mesma gravação).
+      "newData.parent().child('invites').child(newData.val()).exists()",
+      "!newData.parent().child('invites').child(newData.val()).child('roleId').exists()",
+    ),
   },
   // O convite em vigor de cada cargo (o código), para quem cuida do cargo copiar o link.
   roleInvites: {
