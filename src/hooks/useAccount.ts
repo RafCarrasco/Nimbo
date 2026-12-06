@@ -25,7 +25,14 @@ export type Account = {
   open: (id: string) => void;
   /** Sai do canal em que a conta está (antes de sair de um servidor ou apagá-lo). false: a pessoa desistiu. */
   quit: () => Promise<boolean>;
+  /** Abre o painel de um servidor numa aba (troca para ele antes, se for outro). */
+  manage: (id: string, tab: PanelTab) => void;
+  /** O painel pedido por `manage`, até a comunidade daquele servidor abri-lo e chamar `managed`. */
+  wanted: { server: string; tab: PanelTab } | null;
+  managed: () => void;
 };
+/** As abas do painel que o menu de um servidor abre. */
+export type PanelTab = 'server' | 'requests' | 'members' | 'channels' | 'roles';
 const AccountContext = createContext<Account>({
   servers: [],
   nimboOwner: false,
@@ -33,6 +40,9 @@ const AccountContext = createContext<Account>({
   createLeft: 0,
   open: () => {},
   quit: async () => true,
+  manage: () => {},
+  wanted: null,
+  managed: () => {},
 });
 export const AccountProvider = AccountContext.Provider;
 export const useAccount = () => useContext(AccountContext);
@@ -69,7 +79,12 @@ export function useMyServers(uid: string) {
       }),
     [ids, metas, icons],
   );
-  return { loaded: order !== null && ids.every((id) => metas[id] !== undefined), servers };
+  // Carregada uma vez, a lista não volta a "carregando": servidor que acabou de entrar nela (criado agora,
+  // pedido aprovado) aparece quando o nome dele chega, sem a tela inteira piscar. (Quem usa
+  // remonta a cada conta, então o valor não passa de uma conta para outra.)
+  const loaded = useRef(false);
+  if (order !== null && ids.every((id) => metas[id] !== undefined)) loaded.current = true;
+  return { loaded: loaded.current, servers };
 }
 
 /** O que a conta pode fazer no Nimbo: é a dona dele, pode criar servidores, e quantos ainda. */

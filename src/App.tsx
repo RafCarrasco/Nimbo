@@ -37,10 +37,11 @@ import {
   useMyServers,
   useOwnPresence,
   type Account as AccountData,
+  type PanelTab,
   type OwnPresence,
 } from './hooks/useAccount';
 import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
-import { Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
+import { LoaderCircle, Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
 import { useAutoIdle } from './hooks/useAutoIdle';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
@@ -65,6 +66,7 @@ import { startShortcuts, whyPicker, type ShortcutAction } from './lib/shortcuts'
 import { playSound } from './lib/sounds';
 import { JoinScreen, LoadingScreen, LoginScreen, NicknameScreen } from './components/AuthScreens';
 import { Sidebar } from './components/Sidebar';
+import { ServerRail } from './components/ServerRail';
 import { DownloadApp } from './components/DownloadApp';
 import { MemberList, type Person } from './components/MemberList';
 import { UserPanel } from './components/UserPanel';
@@ -115,10 +117,16 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
   const mine = useMyServers(uid);
   const rights = useAccountRights(uid);
   const [chosen, setChosen] = useState(startServer);
-  // O escolhido, se a conta está nele; senão a comunidade do Nimbo; senão o primeiro da lista. Sem
-  // servidor nenhum, o que aparece é a tela de entrar por convite.
+  // O escolhido, se a conta está nele; senão o que já estava aberto (o escolhido acabou de ser criado e
+  // ainda não chegou à lista); senão a comunidade do Nimbo; senão o primeiro da lista. Sem servidor
+  // nenhum, o que aparece é a tela de entrar por convite.
+  const opened = useRef('');
   const current =
-    mine.servers.find((s) => s.id === chosen) || mine.servers.find((s) => s.id === MAIN_SERVER) || mine.servers[0];
+    mine.servers.find((s) => s.id === chosen) ||
+    mine.servers.find((s) => s.id === opened.current) ||
+    mine.servers.find((s) => s.id === MAIN_SERVER) ||
+    mine.servers[0];
+  opened.current = current?.id || '';
   const server = serverOf(current?.id || MAIN_SERVER);
   const access = useAccess(server, uid, mine.loaded);
   // Membro do Nimbo: aprovada em algum servidor. Enquanto a aprovação do servidor seguinte é consultada
@@ -159,25 +167,34 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
     };
   }, [mine.loaded, invite, inside, alone, uid, email, name, toast]);
   const guard = useRef<Guard>(NO_ROOM);
-  const account = useMemo<AccountData>(
-    () => ({
+  // Painel pedido pelo menu de um servidor: quem abre é a comunidade daquele servidor, quando estiver na tela.
+  const [wanted, setWanted] = useState<{ server: string; tab: PanelTab } | null>(null);
+  const openId = server.id;
+  const account = useMemo<AccountData>(() => {
+    const open = (id: string, then?: () => void) =>
+      void guard.current().then((ok) => {
+        if (!ok) return;
+        rememberServer(id);
+        setChosen(id);
+        then?.();
+      });
+    return {
       servers: mine.servers,
       ...rights,
-      open: (id) =>
-        void guard.current().then((ok) => {
-          if (!ok) return;
-          rememberServer(id);
-          setChosen(id);
-        }),
+      open: (id) => open(id),
       quit: () => guard.current(),
-    }),
-    [mine.servers, rights],
-  );
+      manage: (id, tab) => (id === openId ? setWanted({ server: id, tab }) : open(id, () => setWanted({ server: id, tab }))),
+      wanted,
+      managed: () => setWanted(null),
+    };
+  }, [mine.servers, rights, openId, wanted]);
 
-  // Servidor da lista em que a aprovação ainda não chegou (acabou de ser criado, ou de ser apagado): é
-  // questão de um instante, não um pedido pendente.
-  if (!mine.loaded || access.approved === null || (!access.approved && current)) return <LoadingScreen />;
-  if (!access.approved)
+  // Servidor da lista em que a aprovação ainda não chegou (acabou de ser aberto, criado ou apagado): é
+  // questão de um instante, não um pedido pendente. Quem já foi confirmado como membro nesta sessão nem
+  // espera: a lista de servidores só tem servidor em que a conta está aprovada, e a comunidade abre direto
+  // (sem a tela de carregando piscar a cada troca).
+  if (!mine.loaded || (current ? !access.approved && !member : access.approved === null)) return <LoadingScreen />;
+  if (!current)
     return (
       <AccountProvider value={account}>
         <JoinScreen
@@ -356,6 +373,14 @@ function Community({
   const [settings, setSettings] = useState<SettingsTarget | null>(null);
   const [menu, setMenu] = useState<{ at: MenuAt; target: MenuTarget } | null>(null);
   const [adminTab, setAdminTab] = useState<AdminTab | undefined>(undefined);
+  // O menu do servidor (botão direito na barra) pediu o painel numa aba.
+  const { wanted: panelWanted, managed } = account;
+  useEffect(() => {
+    if (!community.loaded || panelWanted?.server !== server.id) return;
+    setAdminTab(panelWanted.tab);
+    setAdminOpen(true);
+    managed();
+  }, [community.loaded, panelWanted, managed, server]);
   // Configurações da pessoa abertas (e em qual aba), editor do status e as boas-vindas de quem acabou de
   // escolher o nome.
   const [userSettings, setUserSettings] = useState<SettingsTab | null>(null);
@@ -719,7 +744,21 @@ function Community({
     }
   };
 
-  if (!data.loaded) return <LoadingScreen />;
+  // Enquanto o servidor carrega, a moldura fica: a barra de servidores não some a cada troca.
+  if (!data.loaded)
+    return (
+      <div className={'app' + (sidebarHidden ? ' sidebar-hidden' : '')}>
+        <nav className="sidebar" aria-label="Comunidade">
+          <ServerRail uid={uid} />
+          <div className="sidebar-main" />
+        </nav>
+        <main className="content">
+          <div className="home">
+            <LoaderCircle className="spin muted" size={28} />
+          </div>
+        </main>
+      </div>
+    );
   if (!nickname)
     return (
       <NicknameScreen
