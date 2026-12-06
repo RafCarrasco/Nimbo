@@ -24,13 +24,17 @@ export type Account = {
   /** Troca o servidor aberto na tela. Sai do canal antes (e confirma, se houver live no ar). */
   open: (id: string) => void;
   /** Sai do canal em que a conta está (antes de sair de um servidor ou apagá-lo). false: a pessoa desistiu. */
-  quit: () => Promise<boolean>;
+  quit: (force?: boolean) => Promise<boolean>;
+  /** O canal em que a conta está conectada, em qualquer servidor (navegar entre servidores não tira dele). */
+  call: Call | null;
   /** Abre o painel de um servidor numa aba (troca para ele antes, se for outro). */
   manage: (id: string, tab: PanelTab) => void;
   /** O painel pedido por `manage`, até a comunidade daquele servidor abri-lo e chamar `managed`. */
   wanted: { server: string; tab: PanelTab } | null;
   managed: () => void;
 };
+/** O canal em que a conta está: servidor, canal, nome do canal e se ela está transmitindo. */
+export type Call = { server: string; room: string; name: string; onAir: boolean };
 /** As abas do painel que o menu de um servidor abre. */
 export type PanelTab = 'server' | 'requests' | 'members' | 'channels' | 'roles';
 const AccountContext = createContext<Account>({
@@ -40,6 +44,7 @@ const AccountContext = createContext<Account>({
   createLeft: 0,
   open: () => {},
   quit: async () => true,
+  call: null,
   manage: () => {},
   wanted: null,
   managed: () => {},

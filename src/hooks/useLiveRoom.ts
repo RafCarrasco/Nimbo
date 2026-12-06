@@ -31,6 +31,8 @@ type Handlers = {
   onKicked: (message: string) => void;
   // A equipe desconectou esta conta do canal ou a moveu para outro.
   onOrder: (order: RoomOrder) => void;
+  // Este servidor não é o que está na tela (a conta navega por outro): o endereço da página não é dele.
+  background?: boolean;
 };
 
 // Liga o LiveRoom ao React e garante uma única sala ativa por vez (e por usuário entre abas).
@@ -47,7 +49,7 @@ export function useLiveRoom(server: Server, uid: string, handlers: Handlers) {
     const room = current.current;
     current.current = null;
     setSnapshot(EMPTY);
-    history.replaceState(null, '', addressOf(server.id));
+    if (!handlersRef.current.background) history.replaceState(null, '', addressOf(server.id));
     await room?.leave();
   }, [server]);
 
@@ -80,7 +82,7 @@ export function useLiveRoom(server: Server, uid: string, handlers: Handlers) {
           setSnapshot(EMPTY);
           throw e;
         }
-        history.replaceState(null, '', addressOf(server.id, roomId));
+        if (!handlersRef.current.background) history.replaceState(null, '', addressOf(server.id, roomId));
         // Mesmo usuário em outra aba: a aba antiga sai do canal para não duplicar presença.
         channel.current?.postMessage({ uid, tabId, room: roomId });
       } finally {

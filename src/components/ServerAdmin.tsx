@@ -40,7 +40,7 @@ export function ServerAdmin({ uid }: { uid: string }) {
     });
     if (typed === null) return;
     // Quem está num canal sai dele antes: depois de apagado, não há mais de onde sair.
-    if (!(await account.quit())) return;
+    if (account.call?.server === server.id && !(await account.quit())) return;
     await run('delete', () => deleteServer(server, uid), 'Servidor apagado');
   };
   return (

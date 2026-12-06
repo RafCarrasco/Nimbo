@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Lock,
   MonitorPlay,
+  PhoneOff,
   Plus,
   Radio,
   Settings,
@@ -111,7 +112,11 @@ export function Sidebar({
   footer: React.ReactNode;
 }) {
   const server = useServer();
-  const here = useAccount().servers.find((s) => s.id === server.id);
+  const account = useAccount();
+  const here = account.servers.find((s) => s.id === server.id);
+  // A conta está num canal de outro servidor: a faixa leva de volta para lá, ou desconecta.
+  const away = account.call && account.call.server !== server.id ? account.call : null;
+  const awayServer = away ? account.servers.find((s) => s.id === away.server)?.name || '' : '';
   const role = data.roles[uid] || 'member';
   const staff = isStaff(role);
   const owner = role === 'owner';
@@ -523,6 +528,22 @@ export function Sidebar({
           );
         })}
       </div>
+      {away && (
+        <div className="call-away">
+          <button className="call-back" title="Voltar para o canal" onClick={() => account.open(away.server)}>
+            <span className={'connection ' + (away.onAir ? 'live' : 'ok')}>
+              <Radio size={16} />
+            </span>
+            <span className="connection-text">
+              <strong>{away.onAir ? 'Ao vivo' : 'Conectado'}</strong>
+              <small>{[away.name, awayServer].filter(Boolean).join(' · ')}</small>
+            </span>
+          </button>
+          <button className="icon-button danger" title="Sair do canal" aria-label="Sair do canal" onClick={() => void account.quit()}>
+            <PhoneOff size={16} />
+          </button>
+        </div>
+      )}
       {footer}
       </div>
       {peek && !drag && <LivePeek {...peek} />}

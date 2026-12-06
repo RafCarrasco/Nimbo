@@ -184,8 +184,8 @@ export function ServerRail({ uid }: { uid: string }) {
       danger: true,
     });
     if (!ok) return;
-    // Saindo do servidor que está aberto: antes, sai do canal.
-    if (target.id === server.id && !(await account.quit())) return;
+    // Saindo do servidor em que está num canal: antes, sai do canal.
+    if (target.id === account.call?.server && !(await account.quit())) return;
     // O convite guardado deste servidor não vale um pedido novo: quem saiu só volta por outro link.
     if (rememberInvite().server === target.id) forgetInvite();
     await leaveServer(serverOf(target.id), uid).then(
@@ -202,7 +202,7 @@ export function ServerRail({ uid }: { uid: string }) {
       validate: (v) => (v.trim() === target.name ? '' : 'O nome não confere.'),
     });
     if (typed === null) return;
-    if (target.id === server.id && !(await account.quit())) return;
+    if (target.id === account.call?.server && !(await account.quit())) return;
     await deleteServer(serverOf(target.id), uid).then(
       () => toast.success('Servidor apagado'),
       (e) => toast.error(e),
@@ -236,8 +236,10 @@ export function ServerRail({ uid }: { uid: string }) {
       {account.servers.map((item) => (
         <button
           key={item.id}
-          className={'server-button' + (item.id === server.id ? ' active' : '')}
-          title={item.name}
+          className={
+            'server-button' + (item.id === server.id ? ' active' : '') + (item.id === account.call?.server ? ' in-call' : '')
+          }
+          title={item.id === account.call?.server ? `${item.name} · você está em ${account.call.name}` : item.name}
           aria-label={item.name}
           aria-current={item.id === server.id}
           onClick={() => item.id !== server.id && account.open(item.id)}

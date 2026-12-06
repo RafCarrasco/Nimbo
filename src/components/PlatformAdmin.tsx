@@ -55,8 +55,8 @@ export function PlatformAdmin({ uid }: { uid: string }) {
       validate: (v) => (v.trim() === entry.name ? '' : 'O nome não confere.'),
     });
     if (typed === null) return;
-    // Apagando o servidor que está aberto: antes, sai do canal.
-    if (id === server.id && !(await account.quit())) return;
+    // Apagando o servidor em que está num canal: antes, sai do canal.
+    if (id === account.call?.server && !(await account.quit())) return;
     await run('delete:' + id, () => deleteServer(serverOf(id), uid), 'Servidor apagado');
   };
 
