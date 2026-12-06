@@ -1,13 +1,13 @@
 import { useRef, useState } from 'react';
-import { ImageUp, LoaderCircle, LogOut, Plus, Trash2 } from 'lucide-react';
+import { FolderTree, ImageUp, LoaderCircle, LogOut, Plus, Settings, Trash2, UserPlus, Users } from 'lucide-react';
 import { AvatarCropper, loadImage } from './Avatar';
 import { forgetInvite, leaveServer, rememberInvite } from '../community';
 import { useAccount } from '../hooks/useAccount';
 import { useServer } from '../hooks/useServer';
 import { errorMessage } from '../lib/errors';
-import { serverOf } from '../lib/paths';
-import { createServer, MAX_OWNED, serverNameError, setServerIcon, type ServerInfo } from '../servers';
-import { ContextMenu, menuAt, type MenuAt } from '../ui/ContextMenu';
+import { MAIN_SERVER, serverOf } from '../lib/paths';
+import { createServer, deleteServer, MAX_OWNED, serverNameError, setServerIcon, type ServerInfo } from '../servers';
+import { ContextMenu, menuAt, type MenuAt, type MenuItem } from '../ui/ContextMenu';
 import { Modal, useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
 
@@ -194,6 +194,43 @@ export function ServerRail({ uid }: { uid: string }) {
     );
   };
 
+  const remove = async (target: ServerInfo) => {
+    const typed = await dialogs.prompt({
+      title: `Apagar ${target.name}?`,
+      label: 'Canais, cargos, convites e membros somem para todos, e não dá para desfazer. Digite o nome do servidor para confirmar',
+      confirmLabel: 'Apagar servidor',
+      validate: (v) => (v.trim() === target.name ? '' : 'O nome não confere.'),
+    });
+    if (typed === null) return;
+    if (target.id === server.id && !(await account.quit())) return;
+    await deleteServer(serverOf(target.id), uid).then(
+      () => toast.success('Servidor apagado'),
+      (e) => toast.error(e),
+    );
+  };
+  // O menu do botão direito: o dono chega às configurações do servidor; os demais, a sair dele.
+  const itemsFor = (target: ServerInfo): MenuItem[] => {
+    const pick = (run: () => void) => () => {
+      setMenu(null);
+      run();
+    };
+    if (target.owner !== uid)
+      return [{ label: 'Sair do servidor', icon: <LogOut size={15} />, danger: true, onSelect: pick(() => void leave(target)) }];
+    return [
+      { label: 'Convidar pessoas', icon: <UserPlus size={15} />, onSelect: pick(() => account.manage(target.id, 'requests')) },
+      { kind: 'separator' },
+      { label: 'Configurações do servidor', icon: <Settings size={15} />, onSelect: pick(() => account.manage(target.id, 'server')) },
+      { label: 'Membros', icon: <Users size={15} />, onSelect: pick(() => account.manage(target.id, 'members')) },
+      { label: 'Canais e categorias', icon: <FolderTree size={15} />, onSelect: pick(() => account.manage(target.id, 'channels')) },
+      ...(target.id === MAIN_SERVER
+        ? []
+        : ([
+            { kind: 'separator' },
+            { label: 'Apagar servidor', icon: <Trash2 size={15} />, danger: true, onSelect: pick(() => void remove(target)) },
+          ] as MenuItem[])),
+    ];
+  };
+
   return (
     <div className="server-rail" aria-label="Servidores">
       {account.servers.map((item) => (
@@ -204,7 +241,7 @@ export function ServerRail({ uid }: { uid: string }) {
           aria-label={item.name}
           aria-current={item.id === server.id}
           onClick={() => item.id !== server.id && account.open(item.id)}
-          onContextMenu={(e) => (item.owner === uid ? e.preventDefault() : setMenu({ at: menuAt(e), target: item }))}
+          onContextMenu={(e) => setMenu({ at: menuAt(e), target: item })}
         >
           <ServerIcon id={item.id} name={item.name} icon={item.icon} />
         </button>
@@ -237,18 +274,7 @@ export function ServerRail({ uid }: { uid: string }) {
         <ContextMenu
           {...menu.at}
           onClose={() => setMenu(null)}
-          items={[
-            {
-              label: 'Sair do servidor',
-              icon: <LogOut size={15} />,
-              danger: true,
-              onSelect: () => {
-                const { target } = menu;
-                setMenu(null);
-                void leave(target);
-              },
-            },
-          ]}
+          items={itemsFor(menu.target)}
         />
       )}
     </div>
