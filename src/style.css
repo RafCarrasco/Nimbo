@@ -16,7 +16,8 @@
   --danger: #f0475a;
   --live: #ff3b4e;
   --radius: 10px;
-  --sidebar-width: 288px;
+  --sidebar-width: 360px;
+  --rail-width: 72px;
   color-scheme: dark;
   font-family:
     Inter,
@@ -360,10 +361,128 @@ h2 {
 /* ---------- Barra lateral ---------- */
 .sidebar {
   display: flex;
-  flex-direction: column;
   min-height: 0;
   background: var(--sidebar);
   border-right: 1px solid var(--border);
+}
+.sidebar-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+/* Coluna dos servidores da conta, à esquerda dos canais. */
+.server-rail {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: var(--rail-width);
+  padding: 12px 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  background: var(--bg);
+  border-right: 1px solid var(--border);
+}
+.server-button {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.server-button::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 4px;
+  height: 0;
+  border-radius: 0 4px 4px 0;
+  background: var(--text);
+  transform: translateY(-50%);
+  transition: height 0.12s ease-out;
+}
+.server-button:hover::before {
+  height: 18px;
+}
+.server-button.active::before {
+  height: 34px;
+}
+.server-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  object-fit: cover;
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+  transition: border-radius 0.12s ease-out;
+}
+.server-button:hover .server-icon,
+.server-button.active .server-icon {
+  border-radius: 15px;
+}
+.server-add .server-icon {
+  background: var(--surface-2);
+  color: var(--success);
+}
+.server-add:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+.sidebar-head .server-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  font-size: 12px;
+}
+.sidebar-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.server-preview .server-icon {
+  width: 72px;
+  height: 72px;
+  border-radius: 22px;
+  font-size: 26px;
+}
+.server-create-note {
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.server-name-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+.server-name-form .field {
+  flex: 1;
+  max-width: 360px;
+}
+.server-danger {
+  margin-top: 14px;
+  border: 1px solid rgba(240, 71, 90, 0.35);
+}
+.creator-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
 }
 .sidebar-head {
   display: flex;
@@ -1927,7 +2046,7 @@ body.dragging-place * {
     position: fixed;
     inset: 0 auto 0 0;
     z-index: 30;
-    width: min(320px, calc(86vw / var(--zoom, 1)));
+    width: min(392px, calc(92vw / var(--zoom, 1)));
     transform: translateX(-100%);
     transition: transform 0.2s ease-out;
     box-shadow: 20px 0 60px rgba(0, 0, 0, 0.45);

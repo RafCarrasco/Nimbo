@@ -2,32 +2,23 @@ import { useEffect, useState } from 'react';
 import { completeGoogleRedirect, observeUser, signInDevUser } from '../session';
 import { proveMembership, rememberInvite, requestAccessWith, watchApproval, watchOne } from '../community';
 import { errorMessage } from '../lib/errors';
-import type { Server } from '../lib/paths';
+import { MAIN_SERVER, type Server } from '../lib/paths';
 import { reloadIfOutdated } from '../lib/version';
 
+/** A conta que entrou (login com Google). Nada aqui depende de servidor. */
 export type AuthState = {
   ready: boolean;
   uid: string;
   email: string;
-  // null enquanto a aprovação ainda está sendo consultada.
-  approved: boolean | null;
-  // O proprietário baniu esta conta: ela não consegue pedir acesso.
-  banned: boolean;
-  // O pedido de entrada foi para a fila de um grupo (veio por convite).
-  invited: boolean;
+  // Nome da conta Google, para quem aprova reconhecer a pessoa.
+  name: string;
   error: string;
 };
 
-export function useAuth(server: Server): AuthState {
+export function useAuth(): AuthState {
   const [user, setUser] = useState<{ uid: string; email: string; name: string } | null>(null);
-  const [banned, setBanned] = useState(false);
-  const [invited, setInvited] = useState(false);
-  // O código do convite sai do link (?convite=) e fica guardado: o login passa por outra página.
-  const [invite] = useState(rememberInvite);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
-  // A aprovação fica associada ao uid; trocar de conta nunca reaproveita o estado anterior.
-  const [approval, setApproval] = useState<{ uid: string; value: boolean } | null>(null);
 
   useEffect(() => {
     void completeGoogleRedirect().catch((e) => setError(errorMessage(e)));
@@ -38,16 +29,42 @@ export function useAuth(server: Server): AuthState {
     });
   }, []);
 
-  const uid = user?.uid || '';
-  const email = user?.email || '';
-  const name = user?.name || '';
+  return { ready, uid: user?.uid || '', email: user?.email || '', name: user?.name || '', error };
+}
+
+/** O acesso de uma conta a um servidor. */
+export type AccessState = {
+  // null enquanto a aprovação ainda está sendo consultada.
+  approved: boolean | null;
+  // O proprietário baniu esta conta: ela não consegue pedir acesso.
+  banned: boolean;
+  // O pedido de entrada foi para a fila de um grupo (veio por convite).
+  invited: boolean;
+  error: string;
+};
+
+/**
+ * Acompanha a aprovação da conta em `server`. `enabled`: só começa quando já se sabe qual é o servidor
+ * (a lista de servidores da conta chegou).
+ */
+export function useAccess(server: Server, user: { uid: string; email: string; name: string }, enabled: boolean): AccessState {
+  const { uid, email, name } = user;
+  const [banned, setBanned] = useState(false);
+  const [invited, setInvited] = useState(false);
+  // O código do convite sai do link (?convite=) e fica guardado: o login passa por outra página.
+  const [invite] = useState(rememberInvite);
+  const [error, setError] = useState('');
+  // A aprovação fica associada à conta e ao servidor; trocar um dos dois nunca reaproveita o estado anterior.
+  const [approval, setApproval] = useState<{ key: string; value: boolean } | null>(null);
+  const key = `${uid}@${server.id}`;
+
   useEffect(() => {
-    if (!uid) return;
+    if (!uid || !enabled) return;
     setBanned(false);
     return watchOne<unknown>(`${server.root}/banned/${uid}`, (value) => setBanned(value !== null));
-  }, [server, uid]);
+  }, [server, uid, enabled]);
   useEffect(() => {
-    if (!uid) return;
+    if (!uid || !enabled) return;
     let requested = false;
     let live = true;
     const stop = watchApproval(
@@ -58,14 +75,15 @@ export function useAuth(server: Server): AuthState {
           // Aprovada: antes de abrir a comunidade, a conta aponta o servidor que prova que ela é membro do
           // Nimbo. Sem isso o banco recusa perfis, fotos e presença.
           void proveMembership(server, uid).then(
-            () => live && setApproval({ uid, value }),
+            () => live && setApproval({ key, value }),
             (e) => live && setError(errorMessage(e)),
           );
           return;
         }
-        setApproval({ uid, value });
-        // Só registra a solicitação quando ainda não aprovado, para não recriá-la a cada login.
-        if (!value && !requested && email) {
+        setApproval({ key, value });
+        // Só registra a solicitação quando ainda não aprovado, para não recriá-la a cada login. Pedido
+        // solto (sem convite) só existe na comunidade do Nimbo; nos outros servidores entra-se por convite.
+        if (!requested && email && server.id === MAIN_SERVER) {
           requested = true;
           void requestAccessWith(server, uid, email, name, invite).then(
             (roleId) => setInvited(Boolean(roleId)),
@@ -81,15 +99,7 @@ export function useAuth(server: Server): AuthState {
       live = false;
       stop();
     };
-  }, [server, uid, email, name, invite]);
+  }, [server, uid, email, name, invite, enabled, key]);
 
-  return {
-    ready,
-    uid,
-    email,
-    approved: approval && approval.uid === uid ? approval.value : null,
-    banned,
-    invited,
-    error,
-  };
+  return { approved: approval && approval.key === key ? approval.value : null, banned, invited, error };
 }

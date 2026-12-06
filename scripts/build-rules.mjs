@@ -38,6 +38,26 @@ const nimboMember = and(
   `root.child('servers/'+${proof}.val()+'/approved/'+auth.uid).val() === true`,
 );
 
+// Id de um servidor novo: sempre gerado pelo banco. `nimbo` não pode ser criado nem apagado.
+const NEW_SERVER_ID = '/^-[A-Za-z0-9_-]{19}$/';
+// Cada conta é dona de até 3 servidores: ownedServers/{uid}/{0|1|2}. As regras não contam itens, então o
+// limite são as posições: criar ocupa uma, e ela só é reaproveitada quando o servidor dela deixa de existir.
+const OWNED_SLOTS = ['0', '1', '2'];
+// Criação de um servidor: ele não existia e quem grava passa a ser o dono em `meta`. A regra de `meta`
+// confere o resto (direito de criar, id, limite, índices), e uma gravação em vários caminhos só passa
+// inteira. `n` é a profundidade do nó, a partir da raiz do servidor.
+const creating = (n) =>
+  and(google, `!${serverExists}`, `${after(n)}.child('meta/createdBy').val() === auth.uid`);
+// Sair do servidor: a própria conta, nunca o dono, com a aprovação saindo na mesma gravação.
+const leaving = (n) =>
+  and(
+    approved,
+    '$uid === auth.uid',
+    '!newData.exists()',
+    `${role} !== 'owner'`,
+    `!${after(n)}.child('approved').child($uid).exists()`,
+  );
+
 // Nível mínimo exigido por um nó de acesso (member | admin | owner). O proprietário sempre passa.
 const levelOk = (node) =>
   or(`!${node}.exists()`, `${node}.val() === 'member'`, and(`${node}.val() === 'admin'`, isAdmin), isOwner);
@@ -399,6 +419,11 @@ const account = {
 const platform = {
   // Dono do Nimbo. Cada conta lê só a própria marca; nenhuma regra deixa gravar (só console ou CLI).
   owner: { $uid: { '.read': and(google, 'auth.uid === $uid') } },
+  // Quem pode criar servidores: só o dono do Nimbo escolhe. Cada conta lê a própria marca.
+  creators: {
+    '.read': nimboOwner,
+    $uid: { '.read': and(google, 'auth.uid === $uid'), '.write': nimboOwner, '.validate': 'newData.val() === true' },
+  },
   // Quem pode configurar a rede além do dono do Nimbo (ele escolhe).
   netAdmins: {
     '.read': nimboOwner,
@@ -446,8 +471,67 @@ const platform = {
 
 // Um servidor (comunidade): servers/{servidor}/...
 const server = {
-  // Nome e dono do servidor. Qualquer conta lê pelo id (é o que o convite mostra); ninguém grava por aqui.
-  meta: { '.read': google },
+  // Nome e dono do servidor. Qualquer conta lê pelo id (é o que o convite mostra).
+  meta: {
+    '.read': google,
+    '.write': or(
+      // Criar: só quem o dono do Nimbo liberou (ou ele mesmo), com um id gerado pelo banco que nunca foi
+      // usado, ocupando uma das posições de quem cria. A aprovação e o nível de dono de quem cria, a
+      // marca em serverIndex e a entrada em userServers têm de ir na mesma gravação.
+      and(
+        google,
+        '!data.exists()',
+        'newData.exists()',
+        or(nimboOwner, "root.child('platform/creators').child(auth.uid).val() === true"),
+        `$s.matches(${NEW_SERVER_ID})`,
+        "!root.child('servers/'+$s).exists()",
+        "!root.child('serverIndex/'+$s).exists()",
+        or(...OWNED_SLOTS.map((i) => `${after(3)}.child('ownedServers/'+auth.uid+'/${i}').val() === $s`)),
+        "newData.parent().child('approved/'+auth.uid).val() === true",
+        "newData.parent().child('roles/'+auth.uid).val() === 'owner'",
+        `${after(3)}.child('serverIndex/'+$s).exists()`,
+      ),
+      // Renomear: o dono, com o nome andando junto no índice.
+      and(
+        approvedOwner,
+        'data.exists()',
+        'newData.exists()',
+        `${after(3)}.child('serverIndex/'+$s+'/name').val() === newData.child('name').val()`,
+      ),
+    ),
+    // O dono é quem criou, e nunca muda.
+    '.validate': and(
+      "newData.hasChildren(['name','createdBy','createdAt'])",
+      str('name', 2, 32),
+      "newData.child('createdAt').isNumber()",
+      or(
+        and('!data.exists()', "newData.child('createdBy').val() === auth.uid"),
+        and(
+          'data.exists()',
+          "newData.child('createdBy').val() === data.child('createdBy').val()",
+          "newData.child('createdAt').val() === data.child('createdAt').val()",
+        ),
+      ),
+    ),
+    name: { '.validate': 'newData.isString()' },
+    createdBy: { '.validate': 'newData.isString()' },
+    createdAt: { '.validate': 'newData.isNumber()' },
+    ...noOtherFields,
+  },
+  // Ícone do servidor, sem Firebase Storage: uma imagem pequena em texto, como a foto de perfil.
+  icon: {
+    '.read': google,
+    '.write': and(approvedOwner, serverExists),
+    '.validate': and(
+      'newData.isString()',
+      or(
+        "newData.val().beginsWith('data:image/webp;base64,')",
+        "newData.val().beginsWith('data:image/jpeg;base64,')",
+        "newData.val().beginsWith('data:image/png;base64,')",
+      ),
+      'newData.val().length <= 24000',
+    ),
+  },
   approved: {
     '.read': and(google, isOwner),
     $uid: {
@@ -467,6 +551,15 @@ const server = {
             ),
           ),
           and(approved, 'newData.val() === true', acceptsRequestOf('$uid'), `!${isBanned('$uid')}`),
+          // Quem cria o servidor já entra aprovado nele.
+          and(creating(2), '$uid === auth.uid', 'newData.val() === true'),
+          // Sair por conta própria: nível, cargos e gerência saem junto.
+          and(
+            leaving(2),
+            "!newData.parent().parent().child('roles').child($uid).exists()",
+            "!newData.parent().parent().child('memberRoles').child($uid).exists()",
+            "!newData.parent().parent().child('managers').child($uid).exists()",
+          ),
         ),
         `(newData.val() === true) === ${after(4)}.child('userServers/'+$uid+'/'+$s).exists()`,
       ),
@@ -600,7 +693,7 @@ const server = {
     '.read': approvedOwner,
     $uid: {
       '.read': own('$uid'),
-      '.write': approvedOwner,
+      '.write': or(approvedOwner, leaving(2)),
       $roleId: {
         '.validate': 'newData.hasChildren()',
         accept: { '.validate': 'newData.val() === true' },
@@ -652,9 +745,14 @@ const server = {
     '.read': approvedOwner,
     $uid: {
       '.read': own('$uid'),
-      // Um dono só por servidor: ninguém vira proprietário, e o nível do dono não muda.
-      '.write': and(approvedOwner, '$uid !== auth.uid'),
-      '.validate': "newData.val() === 'admin' || newData.val() === 'member'",
+      // Um dono só por servidor: quem cria. Depois ninguém vira proprietário, e o nível do dono não muda.
+      // Quem sai do servidor por conta própria apaga o próprio nível.
+      '.write': or(and(approvedOwner, '$uid !== auth.uid'), and(creating(2), '$uid === auth.uid'), leaving(2)),
+      '.validate': or(
+        "newData.val() === 'admin'",
+        "newData.val() === 'member'",
+        and("newData.val() === 'owner'", creating(2), '$uid === auth.uid'),
+      ),
     },
   },
   // Índices só com ids, para o app descobrir o que existe. Cada índice é lido só por quem enxerga o
@@ -869,7 +967,8 @@ const server = {
     '.read': approvedOwner,
     $uid: {
       '.read': own('$uid'),
-      '.write': approvedOwner,
+      // Quem sai do servidor por conta própria leva os cargos junto.
+      '.write': or(approvedOwner, leaving(2)),
       // Gerente: põe no cargo dele quem pediu a entrada, e tira quem está nele.
       $roleId: { '.write': managerGrant('$roleId', '$uid'), '.validate': 'newData.val() === true' },
     },
@@ -882,7 +981,7 @@ const server = {
     $roleId: {
       '.read': and(approved, or(hasRole('$roleId'), managesAny('$roleId'))),
       '.write': approvedOwner,
-      $uid: { '.write': managerGrant('$roleId', '$uid'), '.validate': 'newData.val() === true' },
+      $uid: { '.write': or(managerGrant('$roleId', '$uid'), leaving(3)), '.validate': 'newData.val() === true' },
     },
   },
   ...Object.fromEntries(
@@ -951,14 +1050,95 @@ const memberOf = {
     ),
   },
 };
+// Os servidores de que cada conta é dona, em até 3 posições (ver OWNED_SLOTS). Só a própria conta grava.
+const ownedServers = {
+  $uid: {
+    '.read': and(google, 'auth.uid === $uid'),
+    $slot: {
+      '.write': and(
+        google,
+        'auth.uid === $uid',
+        or(
+          // Ocupar: a posição está vazia, ou aponta para um servidor que não existe mais; e o servidor
+          // novo está sendo criado agora, por esta conta (a regra de servers/$s/meta confere o resto).
+          and(
+            'newData.isString()',
+            `newData.val().matches(${NEW_SERVER_ID})`,
+            or('!data.exists()', "!root.child('servers/'+data.val()+'/meta').exists()"),
+            "!root.child('servers/'+newData.val()+'/meta').exists()",
+            `${after(3)}.child('servers/'+newData.val()+'/meta/createdBy').val() === auth.uid`,
+          ),
+          // Liberar: só quando o servidor deixou de existir.
+          and('!newData.exists()', `!${after(3)}.child('servers/'+data.val()+'/meta').exists()`),
+        ),
+      ),
+      '.validate': and(or(...OWNED_SLOTS.map((i) => `$slot === '${i}'`)), 'newData.isString()'),
+    },
+  },
+};
+// O que o dono do Nimbo lista: nome e dono de cada servidor, sem ver nada de dentro dele. A entrada nasce
+// com o servidor e nunca é apagada: quando o servidor some ela fica com a data, e o id não é reaproveitado.
+const serverIndex = {
+  '.read': nimboOwner,
+  $s: {
+    '.write': or(
+      // Junto com a criação do servidor.
+      and(
+        google,
+        '!data.exists()',
+        "!root.child('servers/'+$s).exists()",
+        `${after(2)}.child('servers/'+$s+'/meta/createdBy').val() === auth.uid`,
+      ),
+      // Depois: o dono do servidor (ao renomear ou apagar) ou o dono do Nimbo (ao apagar).
+      and('data.exists()', 'newData.exists()', or(approvedOwner, nimboOwner)),
+    ),
+    '.validate': and(
+      "newData.hasChildren(['name','createdBy','createdAt'])",
+      or(
+        // Enquanto o servidor existe, é a cópia do que está em meta.
+        and(
+          `newData.child('name').val() === ${after(2)}.child('servers/'+$s+'/meta/name').val()`,
+          `newData.child('createdBy').val() === ${after(2)}.child('servers/'+$s+'/meta/createdBy').val()`,
+          `newData.child('createdAt').val() === ${after(2)}.child('servers/'+$s+'/meta/createdAt').val()`,
+          "!newData.child('deletedAt').exists()",
+        ),
+        // Apagado, fica o que estava, mais a data.
+        and(
+          `!${after(2)}.child('servers/'+$s+'/meta').exists()`,
+          'data.exists()',
+          "newData.child('name').val() === data.child('name').val()",
+          "newData.child('createdBy').val() === data.child('createdBy').val()",
+          "newData.child('createdAt').val() === data.child('createdAt').val()",
+          "newData.child('deletedAt').isNumber()",
+        ),
+      ),
+    ),
+    name: { '.validate': 'newData.isString()' },
+    createdBy: { '.validate': 'newData.isString()' },
+    createdAt: { '.validate': 'newData.isNumber()' },
+    deletedAt: { '.validate': 'newData.isNumber()' },
+    ...noOtherFields,
+  },
+};
+// Apagar um servidor inteiro: o dono dele ou o dono do Nimbo, nunca o `nimbo`, e deixando a data em
+// serverIndex. É a única gravação aceita na raiz de um servidor; tudo o mais passa pelas regras de dentro.
+const deleteServer = and(
+  "$s !== 'nimbo'",
+  'data.exists()',
+  '!newData.exists()',
+  or(approvedOwner, nimboOwner),
+  `${after(2)}.child('serverIndex/'+$s+'/deletedAt').exists()`,
+);
 
 const rules = {
   rules: {
-    servers: { $s: server },
+    servers: { $s: { '.write': deleteServer, ...server } },
     ...account,
     platform,
     userServers,
     memberOf,
+    ownedServers,
+    serverIndex,
   },
 };
 

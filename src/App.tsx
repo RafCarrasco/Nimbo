@@ -24,14 +24,20 @@ import {
   setMemberRole,
   setCustomStatus,
   setNick,
-  setStatus,
-  startPresence,
-  watchStatus,
   DEFAULT_CATEGORY_ID,
   type Status,
 } from './community';
 import { ServerProvider, useServer } from './hooks/useServer';
-import { useAuth } from './hooks/useAuth';
+import { useAccess, useAuth } from './hooks/useAuth';
+import {
+  AccountProvider,
+  useAccount,
+  useAccountRights,
+  useMyServers,
+  useOwnPresence,
+  type Account as AccountData,
+  type OwnPresence,
+} from './hooks/useAccount';
 import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
 import { Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
 import { useAutoIdle } from './hooks/useAutoIdle';
@@ -42,6 +48,7 @@ import { frontSource } from './live/native';
 import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
+import { addressOf, addressServer, rememberServer, startServer } from './lib/address';
 import { MAIN_SERVER, serverOf } from './lib/paths';
 import {
   BELL_LABEL,
@@ -90,45 +97,95 @@ const writeFlag = (key: string) => {
 };
 
 export default function App() {
-  // Por enquanto existe um servidor só: a comunidade do Nimbo.
-  const server = serverOf(MAIN_SERVER);
-  const auth = useAuth(server);
+  const auth = useAuth();
   if (!auth.ready) return <LoadingScreen />;
   if (!auth.uid) return <LoginScreen error={auth.error} />;
-  if (auth.approved === null) return <LoadingScreen />;
-  if (!auth.approved) return <PendingScreen email={auth.email} invited={auth.invited} banned={auth.banned} />;
-  // key: trocar de conta remonta tudo, sem herdar sala, perfis ou cargos da conta anterior.
+  // key: trocar de conta remonta tudo, sem herdar servidor, sala, perfis ou cargos da conta anterior.
+  return <Account key={auth.uid} uid={auth.uid} email={auth.email} name={auth.name} />;
+}
+
+// Sair do canal antes de trocar de servidor (ou de sair dele, ou de apagá-lo). Quem responde é a
+// comunidade aberta; sem nenhuma aberta, não há canal de que sair.
+type Guard = () => Promise<boolean>;
+const NO_ROOM: Guard = async () => true;
+
+/** O que é da conta e fica acima do servidor aberto: os servidores dela, o status e qual está na tela. */
+function Account({ uid, email, name }: { uid: string; email: string; name: string }) {
+  const mine = useMyServers(uid);
+  const rights = useAccountRights(uid);
+  const [chosen, setChosen] = useState(startServer);
+  // O escolhido, se a conta está nele; senão a comunidade do Nimbo; senão o primeiro da lista. Sem
+  // servidor nenhum, o que aparece é o pedido de entrada na comunidade do Nimbo.
+  const current =
+    mine.servers.find((s) => s.id === chosen) || mine.servers.find((s) => s.id === MAIN_SERVER) || mine.servers[0];
+  const server = serverOf(current?.id || MAIN_SERVER);
+  const access = useAccess(server, { uid, email, name }, mine.loaded);
+  // Membro do Nimbo: aprovada em algum servidor. Enquanto a aprovação do servidor seguinte é consultada
+  // vale a última resposta, para a marca de online não piscar a cada troca.
+  const [member, setMember] = useState(false);
+  useEffect(() => {
+    if (access.approved !== null) setMember(access.approved);
+  }, [access.approved]);
+  const own = useOwnPresence(uid, member);
+  // O endereço acompanha o servidor aberto. O primeiro fica como veio: pode trazer um canal (?room=).
+  const shown = useRef('');
+  useEffect(() => {
+    if (!mine.loaded) return;
+    if (shown.current && shown.current !== server.id) history.replaceState(null, '', addressOf(server.id));
+    shown.current = server.id;
+  }, [mine.loaded, server]);
+  const guard = useRef<Guard>(NO_ROOM);
+  const account = useMemo<AccountData>(
+    () => ({
+      servers: mine.servers,
+      ...rights,
+      open: (id) =>
+        void guard.current().then((ok) => {
+          if (!ok) return;
+          rememberServer(id);
+          setChosen(id);
+        }),
+      quit: () => guard.current(),
+    }),
+    [mine.servers, rights],
+  );
+
+  // Servidor da lista em que a aprovação ainda não chegou (acabou de ser criado, ou de ser apagado): é
+  // questão de um instante, não um pedido pendente.
+  if (!mine.loaded || access.approved === null || (!access.approved && current)) return <LoadingScreen />;
+  if (!access.approved) return <PendingScreen email={email} invited={access.invited} banned={access.banned} />;
   return (
-    <ServerProvider value={server}>
-      <Community key={auth.uid} uid={auth.uid} email={auth.email} />
-    </ServerProvider>
+    <AccountProvider value={account}>
+      <ServerProvider value={server}>
+        {/* key: trocar de servidor remonta a comunidade, sem herdar canal, cargos ou pessoas do anterior. */}
+        <Community key={server.id} uid={uid} email={email} own={own} guard={guard} />
+      </ServerProvider>
+    </AccountProvider>
   );
 }
 
-function Community({ uid, email }: { uid: string; email: string }) {
+function Community({
+  uid,
+  email,
+  own,
+  guard,
+}: {
+  uid: string;
+  email: string;
+  own: OwnPresence;
+  guard: React.MutableRefObject<Guard>;
+}) {
   const server = useServer();
-  const community = useCommunity(server, uid);
+  const account = useAccount();
+  const community = useCommunity(server, uid, account.nimboOwner);
   const toast = useToast();
   const dialogs = useDialogs();
   const role = community.roles[uid] || 'member';
   const staff = isStaff(role);
   const nickname = community.profiles[uid]?.displayName || '';
-  // Status escolhido pela pessoa. Começa sem valor: até ele chegar ninguém é marcado online, para quem
-  // está invisível não aparecer por um instante ao abrir o Nimbo.
-  const [status, setOwnStatus] = useState<Status | null>(null);
-  useEffect(() => watchStatus(uid, setOwnStatus), [uid]);
-  // Online enquanto o Nimbo estiver aberto nesta conta (é o que a barra de pessoas mostra), menos para
-  // quem está invisível: aí nenhuma marca é gravada. Trocar entre online, ausente e não perturbe não
-  // mexe na marca. Ao sair da conta ela é apagada antes do logout: depois dele o banco recusa a gravação.
-  const shown = status !== null && status !== 'invisible';
-  const stopPresence = useRef(() => {});
-  useEffect(() => {
-    if (!shown) return;
-    const stop = startPresence(uid);
-    stopPresence.current = stop;
-    return stop;
-  }, [uid, shown]);
-  const chooseStatus = (next: Status) => void setStatus(uid, next).catch((e) => toast.error(e));
+  // Status escolhido pela pessoa (null até chegar) e a marca de online: são da conta, vêm de cima.
+  const { status } = own;
+  const chooseStatus = (next: Status) => void own.choose(next).catch((e) => toast.error(e));
   // Status personalizado (frase e emoji). Vencido o prazo, o app da própria pessoa apaga; os dos outros
   // já deixam de mostrar sozinhos.
   const ownCustom = community.profiles[uid]?.custom;
@@ -171,6 +228,28 @@ function Community({ uid, email }: { uid: string; email: string }) {
   });
   const { snapshot } = live;
   useRoomSounds(snapshot, status === 'dnd');
+  // Trocar de servidor tira a conta do canal. Com live no ar, pergunta antes.
+  const onAir = Object.keys(snapshot.local).length > 0;
+  const { leave: leaveRoom } = live;
+  useEffect(() => {
+    guard.current = async () => {
+      if (
+        onAir &&
+        !(await dialogs.confirm({
+          title: 'Encerrar a live?',
+          message: 'Você está transmitindo. Ao sair deste servidor a live é encerrada.',
+          confirmLabel: 'Encerrar e sair',
+          danger: true,
+        }))
+      )
+        return false;
+      await leaveRoom();
+      return true;
+    };
+    return () => {
+      guard.current = NO_ROOM;
+    };
+  }, [guard, onAir, leaveRoom, dialogs]);
   // Atalhos globais do app (definido mais abaixo, depois de `toggleBroadcast`). Valem enquanto há conta
   // dentro; ao sair da conta, o app solta as teclas.
   const shortcut = useRef<(action: ShortcutAction) => void>(() => {});
@@ -482,10 +561,11 @@ function Community({ uid, email }: { uid: string; email: string }) {
   useEffect(() => {
     if (autoJoined || !data.loaded || !nickname) return;
     setAutoJoined(true);
-    const target = new URLSearchParams(location.search).get('room');
+    // O canal do link só vale no servidor do link (a conta pode ter caído em outro).
+    const target = addressServer() === server.id ? new URLSearchParams(location.search).get('room') : null;
     if (target && allowedChannels.includes(target)) void join(target);
     else if (target) toast.error('Você não tem acesso a este canal.');
-  }, [autoJoined, data.loaded, nickname, allowedChannels, join, toast]);
+  }, [server, autoJoined, data.loaded, nickname, allowedChannels, join, toast]);
 
   // Permissão retirada enquanto conectado: sai do canal (o servidor também já bloqueia a leitura).
   // Só depois de 3 s sem acesso: enquanto cargos e permissões estão sendo gravados, os dados chegam
@@ -602,7 +682,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
     );
 
   const signOut = () => {
-    stopPresence.current();
+    own.stop();
     void live.leave().then(() => signOutAccount());
   };
   // O que os itens do menu de uma pessoa, canal ou categoria fazem.
@@ -820,7 +900,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
             onToggle={(kind) => void toggleBroadcast(kind)}
             onStreamSettings={() => setUserSettings('stream')}
             onInvite={() =>
-              void navigator.clipboard.writeText(`${location.origin}/?room=${encodeURIComponent(room)}`).then(
+              void navigator.clipboard.writeText(location.origin + addressOf(server.id, room)).then(
                 () => toast.success('Convite copiado'),
                 (e) => toast.error(e),
               )
@@ -836,7 +916,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
             <Menu size={20} />
           </button>
           <img src="/nimbo-icon-64.png" alt="" />
-          <strong>{room ? channelName : 'Nimbo'}</strong>
+          <strong>{room ? channelName : account.servers.find((s) => s.id === server.id)?.name || 'Nimbo'}</strong>
           {Object.keys(snapshot.local).length > 0 && <span className="live-pill">AO VIVO</span>}
         </header>
         {adminOpen && (staff || data.netAdmins[uid] || Object.keys(data.managers[uid] || {}).length > 0) ? (

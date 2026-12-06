@@ -43,12 +43,14 @@ function encode(canvas: HTMLCanvasElement) {
 
 // Janela "Editar imagem", no estilo do Discord: arrastar para enquadrar, zoom na barra ou na roda
 // do mouse, e só o que está dentro do círculo vira a foto.
-function AvatarCropper({
+export function AvatarCropper({
   image,
+  kicker = 'FOTO DE PERFIL',
   onApply,
   onCancel,
 }: {
   image: HTMLImageElement;
+  kicker?: string;
   onApply: (data: string) => Promise<void>;
   onCancel: () => void;
 }) {
@@ -108,7 +110,7 @@ function AvatarCropper({
   return (
     <Modal
       title="Editar imagem"
-      kicker="FOTO DE PERFIL"
+      kicker={kicker}
       size="sm"
       onClose={onCancel}
       footer={
@@ -170,7 +172,7 @@ function AvatarCropper({
   );
 }
 
-function loadImage(file: File) {
+export function loadImage(file: File) {
   return new Promise<HTMLImageElement>((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const image = new Image();

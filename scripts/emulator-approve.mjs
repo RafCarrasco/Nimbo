@@ -27,6 +27,8 @@ for (const { localId: uid, email = '' } of users) {
   patch[`memberOf/${uid}`] = SERVER;
   if (owner) {
     patch[`servers/${SERVER}/meta`] = { name: 'Nimbo', createdBy: uid, createdAt: now };
+    // A lista que a dona do Nimbo vê (o nome fica nos dois lugares; renomear exige os dois).
+    patch[`serverIndex/${SERVER}`] = { name: 'Nimbo', createdBy: uid, createdAt: now };
     patch[`platform/owner/${uid}`] = true;
   }
   added.push(email || uid);

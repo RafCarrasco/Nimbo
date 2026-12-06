@@ -172,7 +172,8 @@ function withIcons<T extends { icon?: string }>(items: Record<string, T>, icons:
   return next;
 }
 
-export function useCommunity(server: Server, uid: string): CommunityData {
+/** `nimboOwner`: a conta é a dona do Nimbo (só ela lê a lista de quem cuida da rede). */
+export function useCommunity(server: Server, uid: string, nimboOwner = false): CommunityData {
   // Nível da própria conta: decide se o resto é lido em lista (proprietário) ou item a item.
   const [level, setLevel] = useState<CommunityRole | undefined>(undefined);
   const owner = level === 'owner';
@@ -225,7 +226,6 @@ export function useCommunity(server: Server, uid: string): CommunityData {
       ? [
           ...own,
           watchRoles(server, setAllRoles),
-          watchNetAdmins(setNetAdmins),
           watchRoleDefs(server, setAllDefs),
           watchMemberRoles(server, setAllMemberRoles),
           watchRoleMembers(server, setRoleMembers),
@@ -245,12 +245,21 @@ export function useCommunity(server: Server, uid: string): CommunityData {
         ]
       : [
           ...own,
-          watchOne<true>(platformPath(`netAdmins/${uid}`), (v) => setNetAdmins(v ? { [uid]: true } : {})),
           watchOne<Flags>(`${server.root}/memberRoles/${uid}`, (v) => setOwnRoles(v || {})),
           watchOne<Record<string, ManagerPerms>>(`${server.root}/managers/${uid}`, (v) => setOwnManagers(v || {})),
         ];
     return () => unsubs.forEach((u) => u());
   }, [server, uid, level, owner]);
+
+  // Quem cuida da rede (TURN) é da plataforma, não do servidor: a dona do Nimbo lê a lista, os demais
+  // só a própria marca.
+  useEffect(
+    () =>
+      nimboOwner
+        ? watchNetAdmins(setNetAdmins)
+        : watchOne<true>(platformPath(`netAdmins/${uid}`), (v) => setNetAdmins(v ? { [uid]: true } : {})),
+    [uid, nimboOwner],
+  );
 
   // Proprietário: mantém o índice cargo → pessoas igual aos cargos de cada um.
   useEffect(() => {

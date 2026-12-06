@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { gameWatchOf, type NativeSource } from '../desktop';
 import { db, useEmulators } from '../firebase';
 import { LiveRoom, testTurn, type LiveSnapshot, type RoomOrder } from '../live/room';
+import { addressOf } from '../lib/address';
 import type { Server } from '../lib/paths';
 import { isNativeLive, stopNative } from '../live/native';
 import {
@@ -46,9 +47,9 @@ export function useLiveRoom(server: Server, uid: string, handlers: Handlers) {
     const room = current.current;
     current.current = null;
     setSnapshot(EMPTY);
-    history.replaceState(null, '', location.pathname + keepDevParams());
+    history.replaceState(null, '', addressOf(server.id));
     await room?.leave();
-  }, []);
+  }, [server]);
 
   const join = useCallback(
     async (roomId: string) => {
@@ -79,7 +80,7 @@ export function useLiveRoom(server: Server, uid: string, handlers: Handlers) {
           setSnapshot(EMPTY);
           throw e;
         }
-        history.replaceState(null, '', `?room=${encodeURIComponent(roomId)}` + keepDevParams('&'));
+        history.replaceState(null, '', addressOf(server.id, roomId));
         // Mesmo usuário em outra aba: a aba antiga sai do canal para não duplicar presença.
         channel.current?.postMessage({ uid, tabId, room: roomId });
       } finally {
@@ -169,13 +170,4 @@ export function useLiveRoom(server: Server, uid: string, handlers: Handlers) {
   }, [server, uid]);
 
   return { snapshot, busy, join, leave, start, stop, retry, watch, previews };
-}
-
-function keepDevParams(prefix = '?') {
-  if (!useEmulators) return '';
-  const params = new URLSearchParams(location.search);
-  const keep = new URLSearchParams();
-  for (const key of ['devUser', 'fakeMedia']) if (params.has(key)) keep.set(key, params.get(key)!);
-  const text = keep.toString();
-  return text ? prefix + text : '';
 }

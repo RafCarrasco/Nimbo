@@ -172,7 +172,13 @@ beforeEach(async () => {
         outro: { displayName: 'Outro', createdAt: 1, updatedAt: 1 },
       },
       // O dono do Nimbo (a plataforma) é o `owner`, que também é o dono do servidor `nimbo`.
-      platform: { owner: { owner: true } },
+      // `dona` e `criador` podem criar servidores; a `dona` já ocupa uma das 3 posições dela.
+      platform: { owner: { owner: true }, creators: { dona: true, criador: true } },
+      ownedServers: { dona: { 0: VIZINHO } },
+      serverIndex: {
+        nimbo: { name: 'Nimbo', createdBy: 'owner', createdAt: 1 },
+        [VIZINHO]: { name: 'Vizinho', createdBy: 'dona', createdAt: 1 },
+      },
       // Os servidores de cada conta (andam junto com `approved`) e a prova de "membro do Nimbo".
       userServers: {
         ...Object.fromEntries(NIMBO.map((uid) => [uid, { nimbo: 1 }])),
@@ -1489,14 +1495,9 @@ describe('servidores', () => {
     await assertSucceeds(get(ref(as('viz'), V + '/rooms/geral/members')));
     await assertSucceeds(get(ref(member(), V + '/rooms/geral/members')));
   });
-  test('nome e dono do servidor: qualquer conta lê pelo id; ninguém grava', async () => {
+  test('nome e dono do servidor: qualquer conta lê pelo id', async () => {
     await assertSucceeds(get(ref(pending(), V + '/meta')));
     await assertFails(get(ref(env.unauthenticatedContext().database(), V + '/meta')));
-    await assertFails(set(ref(dona(), V + '/meta/name'), 'Outro nome'));
-    await assertFails(set(ref(dona(), V + '/meta/createdBy'), 'viz'));
-    await assertFails(set(ref(owner(), 'servers/nimbo/meta/createdBy'), 'member'));
-    await assertFails(remove(ref(owner(), V + '/meta')));
-    await assertFails(remove(ref(dona(), V)));
   });
   test('nível de um servidor não vale no outro', async () => {
     // `admin` é administrador no `nimbo` e membro comum no vizinho.
@@ -1709,8 +1710,212 @@ describe('membro do Nimbo (memberOf) e o que é da plataforma', () => {
       await assertFails(get(ref(who, '/')));
       await assertFails(set(ref(who, 'community/approved/' + 'x'), true));
       await assertFails(set(ref(who, 'rooms/geral/members/x'), { joinedAt: 1 }));
-      await assertFails(set(ref(who, 'serverIndex/' + VIZINHO), { name: 'x' }));
-      await assertFails(set(ref(who, 'ownedServers/x/0'), VIZINHO));
     }
+  });
+});
+
+// Criar um servidor é uma gravação só, em vários caminhos, que as regras só aceitam inteira. `criador` foi
+// liberado pelo dono do Nimbo e não está em servidor nenhum; `dona` também foi, e já é dona do vizinho.
+describe('criar, renomear, apagar e sair de um servidor', () => {
+  const V = 'servers/' + VIZINHO;
+  const ids = ['-Nnovo0000000000000a', '-Nnovo0000000000000b', '-Nnovo0000000000000c', '-Nnovo0000000000000d'];
+  const NOVO = ids[0];
+  const creation = (uid, sid = NOVO, slot = 0, name = 'Meu servidor') => ({
+    [`servers/${sid}/meta`]: { name, createdBy: uid, createdAt: 5 },
+    [`servers/${sid}/approved/${uid}`]: true,
+    [`servers/${sid}/roles/${uid}`]: 'owner',
+    [`ownedServers/${uid}/${slot}`]: sid,
+    [`serverIndex/${sid}`]: { name, createdBy: uid, createdAt: 5 },
+    [`userServers/${uid}/${sid}`]: 5,
+  });
+  const create = (uid, sid, slot) => update(ref(as(uid)), creation(uid, sid, slot));
+  // Apagar: o servidor some inteiro e a marca em serverIndex ganha a data.
+  const deletion = (sid, extra = {}) => ({ [`servers/${sid}`]: null, [`serverIndex/${sid}/deletedAt`]: 9, ...extra });
+
+  test('só quem o dono do Nimbo liberou cria servidor (e ele mesmo)', async () => {
+    await assertFails(create('member'));
+    await assertFails(create('admin'));
+    await assertFails(update(ref(as('criador', 'anonymous')), creation('criador')));
+    await assertSucceeds(create('criador'));
+    await assertSucceeds(create('owner', ids[1]));
+    // Quem perde o direito não cria mais.
+    await assertSucceeds(remove(ref(owner(), 'platform/creators/dona')));
+    await assertFails(create('dona', ids[2], 1));
+  });
+  test('quem pode criar: só o dono do Nimbo escolhe; cada conta lê a própria marca', async () => {
+    await assertFails(set(ref(member(), 'platform/creators/member'), true));
+    await assertFails(set(ref(dona(), 'platform/creators/viz'), true));
+    await assertFails(remove(ref(dona(), 'platform/creators/criador')));
+    await assertSucceeds(set(ref(owner(), 'platform/creators/member'), true));
+    await assertFails(set(ref(owner(), 'platform/creators/member'), 'sim'));
+    await assertSucceeds(get(ref(member(), 'platform/creators/member')));
+    await assertFails(get(ref(member(), 'platform/creators/criador')));
+    await assertFails(get(ref(dona(), 'platform/creators')));
+    await assertSucceeds(get(ref(owner(), 'platform/creators')));
+    await assertSucceeds(create('member'));
+  });
+  test('a criação só passa inteira e com os valores certos', async () => {
+    const whole = creation('criador');
+    for (const path of Object.keys(whole)) {
+      const part = { ...whole };
+      delete part[path];
+      await assertFails(update(ref(as('criador')), part));
+    }
+    const wrong = (path, value) => update(ref(as('criador')), { ...whole, [path]: value });
+    await assertFails(wrong(`servers/${NOVO}/meta`, { name: 'Meu servidor', createdBy: 'member', createdAt: 5 }));
+    await assertFails(wrong(`servers/${NOVO}/meta`, { name: 'M', createdBy: 'criador', createdAt: 5 }));
+    await assertFails(wrong(`servers/${NOVO}/meta`, { name: 'x'.repeat(33), createdBy: 'criador', createdAt: 5 }));
+    await assertFails(wrong(`servers/${NOVO}/meta`, { name: 'Meu servidor', createdBy: 'criador', createdAt: 5, extra: 1 }));
+    await assertFails(wrong(`servers/${NOVO}/roles/criador`, 'admin'));
+    await assertFails(wrong(`servers/${NOVO}/approved/criador`, false));
+    await assertFails(wrong(`serverIndex/${NOVO}`, { name: 'Outro nome', createdBy: 'criador', createdAt: 5 }));
+    await assertFails(wrong(`serverIndex/${NOVO}`, { name: 'Meu servidor', createdBy: 'member', createdAt: 5 }));
+    await assertFails(wrong(`serverIndex/${NOVO}`, { name: 'Meu servidor', createdBy: 'criador', createdAt: 5, deletedAt: 9 }));
+    // De carona na criação não entra mais ninguém, nem outro dono.
+    await assertFails(wrong(`servers/${NOVO}/approved/member`, true));
+    await assertFails(wrong(`servers/${NOVO}/roles/member`, 'owner'));
+    await assertFails(wrong(`ownedServers/member/0`, NOVO));
+    // O id é sempre um gerado pelo banco.
+    for (const sid of ['meu-servidor', 'nimbo', '-curto', NOVO + 'x']) await assertFails(create('criador', sid));
+    await assertSucceeds(update(ref(as('criador')), whole));
+  });
+  test('ninguém toma um servidor que existe pelo caminho de criação', async () => {
+    await assertFails(create('criador', VIZINHO));
+    await assertFails(
+      update(ref(as('criador')), { [V + '/approved/criador']: true, [V + '/roles/criador']: 'owner', ['userServers/criador/' + VIZINHO]: 5 }),
+    );
+    await assertFails(set(ref(as('criador'), V + '/roles/criador'), 'owner'));
+    await assertFails(set(ref(as('criador'), V + '/meta'), { name: 'Tomado', createdBy: 'criador', createdAt: 5 }));
+    // Nem a dona recria o que já é dela (trocaria a data de criação, ou ocuparia outra posição).
+    await assertFails(create('dona', VIZINHO, 1));
+    // Um servidor com dados e sem `meta` (não deveria existir) também não é criado por cima.
+    await env.withSecurityRulesDisabled((ctx) => set(ref(ctx.database(), `servers/${NOVO}/approved/member`), true));
+    await assertFails(create('criador'));
+  });
+  test('limite de 3 servidores por conta: as posições não são furadas nem travadas', async () => {
+    for (const i of [0, 1, 2]) await assertSucceeds(create('criador', ids[i], i));
+    // O quarto não tem onde ficar: posição ocupada por servidor vivo não troca, e não existe uma quarta.
+    for (const i of [0, 1, 2]) await assertFails(create('criador', ids[3], i));
+    await assertFails(create('criador', ids[3], 3));
+    // Uma posição só é liberada quando o servidor dela deixa de existir.
+    await assertFails(remove(ref(as('criador'), 'ownedServers/criador/0')));
+    await assertFails(set(ref(as('criador'), 'ownedServers/criador/0'), ids[1]));
+    // Ninguém mexe nas posições de outra conta, nem aponta uma posição para servidor alheio ou inventado.
+    await assertFails(set(ref(owner(), 'ownedServers/criador/0'), ids[3]));
+    await assertFails(remove(ref(owner(), 'ownedServers/criador/0')));
+    await assertFails(set(ref(as('outro'), 'ownedServers/outro/0'), VIZINHO));
+    await assertFails(set(ref(as('outro'), 'ownedServers/outro/0'), ids[3]));
+    await assertFails(get(ref(owner(), 'ownedServers/criador')));
+    await assertSucceeds(get(ref(as('criador'), 'ownedServers/criador')));
+    // Apagou um: a posição volta, na mesma gravação ou depois.
+    await assertSucceeds(update(ref(as('criador')), deletion(ids[0], { 'ownedServers/criador/0': null })));
+    await assertSucceeds(create('criador', ids[3], 0));
+    // Apagado pelo dono do Nimbo, a posição fica apontando para um servidor que não existe: reaproveitável.
+    await assertSucceeds(update(ref(owner()), deletion(ids[1])));
+    await assertSucceeds(create('criador', '-Nnovo0000000000000e', 1));
+  });
+  test('id de servidor apagado não é reaproveitado, e a marca dele não some', async () => {
+    await assertSucceeds(create('criador'));
+    await assertSucceeds(update(ref(as('criador')), deletion(NOVO, { 'ownedServers/criador/0': null })));
+    await assertFails(create('criador'));
+    await assertFails(create('dona', NOVO, 1));
+    await assertFails(remove(ref(owner(), 'serverIndex/' + NOVO)));
+    await assertFails(remove(ref(as('criador'), 'serverIndex/' + NOVO)));
+    // Só o dono do Nimbo lê a lista, e nela o servidor apagado aparece com a data.
+    await assertFails(get(ref(as('criador'), 'serverIndex')));
+    await assertFails(get(ref(as('criador'), 'serverIndex/' + NOVO)));
+    await assertSucceeds(get(ref(owner(), 'serverIndex')));
+  });
+  test('renomear e ícone: só o dono do servidor; o nome anda junto no índice; o dono nunca muda', async () => {
+    const rename = (name) => ({ [V + '/meta/name']: name, ['serverIndex/' + VIZINHO + '/name']: name });
+    await assertFails(set(ref(dona(), V + '/meta/name'), 'Outro nome'));
+    await assertFails(set(ref(dona(), 'serverIndex/' + VIZINHO + '/name'), 'Outro nome'));
+    await assertFails(update(ref(as('viz')), rename('Outro nome')));
+    await assertFails(update(ref(owner()), rename('Outro nome')));
+    await assertFails(update(ref(dona()), rename('x')));
+    await assertFails(update(ref(dona()), rename('x'.repeat(33))));
+    await assertSucceeds(update(ref(dona()), rename('Outro nome')));
+    await assertSucceeds(update(ref(owner()), { 'servers/nimbo/meta/name': 'Nimbo 2', 'serverIndex/nimbo/name': 'Nimbo 2' }));
+    await assertFails(set(ref(dona(), V + '/meta/createdBy'), 'viz'));
+    await assertFails(set(ref(dona(), V + '/meta/createdAt'), 99));
+    await assertFails(set(ref(owner(), 'servers/nimbo/meta/createdBy'), 'member'));
+    await assertFails(remove(ref(dona(), V + '/meta')));
+    // Ícone: uma imagem pequena em texto. Qualquer conta lê pelo id, como o nome.
+    const icon = 'data:image/webp;base64,' + 'A'.repeat(200);
+    await assertFails(set(ref(as('viz'), V + '/icon'), icon));
+    await assertFails(set(ref(owner(), V + '/icon'), icon));
+    await assertFails(set(ref(dona(), V + '/icon'), 'https://exemplo.test/icone.png'));
+    await assertFails(set(ref(dona(), V + '/icon'), 'data:image/webp;base64,' + 'A'.repeat(24000)));
+    await assertSucceeds(set(ref(dona(), V + '/icon'), icon));
+    await assertSucceeds(get(ref(pending(), V + '/icon')));
+    await assertSucceeds(remove(ref(dona(), V + '/icon')));
+  });
+  test('apagar: o dono do servidor ou o dono do Nimbo, nunca o nimbo, deixando a data no índice', async () => {
+    await assertFails(update(ref(as('viz')), deletion(VIZINHO)));
+    await assertFails(update(ref(admin()), deletion(VIZINHO)));
+    // Sem a data no índice, ou a data sem apagar: recusado.
+    await assertFails(remove(ref(dona(), V)));
+    await assertFails(set(ref(dona(), 'serverIndex/' + VIZINHO + '/deletedAt'), 9));
+    await assertFails(set(ref(owner(), 'serverIndex/' + VIZINHO + '/deletedAt'), 9));
+    // O `nimbo` não é apagado por ninguém.
+    await assertFails(update(ref(owner()), deletion('nimbo')));
+    await assertFails(remove(ref(owner(), 'servers/nimbo')));
+    await assertSucceeds(update(ref(dona()), deletion(VIZINHO, { 'ownedServers/dona/0': null })));
+    // Quem só estava nele deixa de ser membro do Nimbo; quem estava em outro continua.
+    await assertFails(get(ref(as('viz'), 'profiles/member')));
+    await assertSucceeds(get(ref(member(), 'profiles/outro')));
+    // A entrada que sobrou na lista de cada conta, a própria conta limpa.
+    await assertSucceeds(remove(ref(member(), 'userServers/member/' + VIZINHO)));
+    await assertSucceeds(remove(ref(as('viz'), 'userServers/viz/' + VIZINHO)));
+    // O dono do Nimbo apaga o servidor de outra pessoa sem ver nada de dentro dele.
+    await assertSucceeds(create('criador'));
+    await assertFails(get(ref(owner(), `servers/${NOVO}/approved`)));
+    await assertFails(remove(ref(owner(), 'servers/' + NOVO)));
+    await assertFails(remove(ref(owner(), `servers/${NOVO}/meta`)));
+    await assertSucceeds(update(ref(owner()), deletion(NOVO)));
+  });
+  test('sair do servidor: a própria conta, nunca o dono, levando nível e cargos', async () => {
+    const leave = (extra = {}) => putOut('member', { 'roles/member': null, 'memberRoles/member': null, 'roleMembers/faculdade/member': null, ...extra });
+    // Ninguém sai no lugar de outra conta, e sair não deixa nível nem cargos para trás.
+    await assertFails(update(ref(as('outro')), leave()));
+    await assertFails(update(ref(member()), putOut('member')));
+    await assertFails(update(ref(member()), putOut('member', { 'roles/member': null })));
+    await assertFails(update(ref(member()), putOut('member', { 'memberRoles/member': null })));
+    // Sem sair, ninguém apaga os próprios cargos ou o próprio nível (seria um jeito de esconder o rastro).
+    await assertFails(remove(ref(member(), 'servers/nimbo/memberRoles/member')));
+    await assertFails(remove(ref(member(), 'servers/nimbo/roleMembers/faculdade/member')));
+    await assertFails(remove(ref(admin(), 'servers/nimbo/roles/admin')));
+    await assertSucceeds(update(ref(member()), leave()));
+    await assertFails(get(ref(member(), 'servers/nimbo/rooms/geral/members')));
+    await assertSucceeds(get(ref(member(), 'servers/' + VIZINHO + '/rooms/geral/members')));
+    // Quem cuida de um cargo leva a gerência junto.
+    await assertFails(update(ref(as('gerente')), putOut('gerente')));
+    await assertSucceeds(update(ref(as('gerente')), putOut('gerente', { 'managers/gerente': null })));
+    // O dono não sai: apaga o servidor.
+    await assertFails(update(ref(owner()), putOut('owner', { 'roles/owner': null })));
+    await assertFails(
+      update(ref(dona()), { [V + '/approved/dona']: null, [V + '/roles/dona']: null, ['userServers/dona/' + VIZINHO]: null }),
+    );
+  });
+  test('servidor novo funciona como os outros, e só para quem está nele', async () => {
+    await assertSucceeds(create('criador'));
+    const N = 'servers/' + NOVO;
+    // Criar o servidor é o que torna a conta membro do Nimbo: ela aponta para ele.
+    await assertFails(get(ref(as('criador'), 'profiles/member')));
+    await assertSucceeds(set(ref(as('criador'), 'memberOf/criador'), NOVO));
+    await assertSucceeds(get(ref(as('criador'), 'profiles/member')));
+    await assertSucceeds(set(ref(as('criador'), 'profiles/criador'), { displayName: 'Criador', createdAt: 1, updatedAt: 1 }));
+    // O dono faz o que um dono faz; os canais que já vêm com o Nimbo existem.
+    await assertSucceeds(get(ref(as('criador'), N + '/approved')));
+    await assertSucceeds(set(ref(as('criador'), N + '/roleDefs/turma'), { name: 'Turma', color: '#7c6cff', createdAt: 1 }));
+    await assertSucceeds(set(ref(as('criador'), N + '/rooms/geral/members/criador'), { joinedAt: 1 }));
+    await assertFails(set(ref(as('criador'), N + '/roles/criador'), 'member'));
+    for (const who of [owner(), dona(), member()]) {
+      await assertFails(get(ref(who, N + '/approved')));
+      await assertFails(get(ref(who, N + '/rooms/geral/members')));
+      await assertFails(set(ref(who, N + '/rooms/geral/members/x'), { joinedAt: 1 }));
+    }
+    // Quem pede a entrada precisa de convite (fora do nimbo), e quem aprova é o dono do servidor.
+    await assertFails(set(ref(member(), N + '/requests/member'), { email: 'member@example.com', createdAt: 2 }));
   });
 });

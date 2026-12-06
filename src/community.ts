@@ -681,6 +681,27 @@ export const revokeMember = (server: Server, uid: string, roles: Record<string, 
     }),
     [userServerPath(uid, server.id)]: null,
   }).then(() => dropNetAdmin(server, uid));
+/**
+ * A própria conta sai do servidor, levando nível, cargos e gerência (o banco só aceita tudo junto). O
+ * dono não sai: apaga o servidor. `roles`: os cargos que a conta tem.
+ */
+export async function leaveServer(server: Server, uid: string) {
+  // Os cargos da conta neste servidor: cada um tem a conta numa lista, que precisa sair junto.
+  const roles: Record<string, true> = await get(ref(db, `${server.root}/memberRoles/${uid}`)).then(
+    (s) => s.val() || {},
+    () => ({}),
+  );
+  await update(ref(db), {
+    ...inServer(server, {
+      [`approved/${uid}`]: null,
+      [`roles/${uid}`]: null,
+      [`managers/${uid}`]: null,
+      [`memberRoles/${uid}`]: null,
+      ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
+    }),
+    [userServerPath(uid, server.id)]: null,
+  });
+}
 // Prévias das lives de uma pessoa num canal (uma leitura só, quando o mouse passa em cima dela).
 export const loadPreviews = (server: Server, roomId: string, uid: string) =>
   get(ref(db, `${server.rooms}/${roomId}/previews/${uid}`)).then(
