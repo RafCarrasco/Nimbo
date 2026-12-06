@@ -415,6 +415,50 @@ h2 {
 .server-button.active::before {
   height: 34px;
 }
+/* A conta está num canal deste servidor. */
+.server-button.in-call::after {
+  content: '';
+  position: absolute;
+  right: 12px;
+  bottom: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--success);
+  border: 3px solid var(--bg);
+}
+/* Uma comunidade por servidor aberto; a do canal em que a conta está fica escondida ao navegar por outro. */
+.server-view {
+  display: contents;
+}
+.server-view[hidden] {
+  display: none;
+}
+.call-away {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+.call-back {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.call-back:hover {
+  background: var(--surface);
+}
 .server-icon {
   display: grid;
   place-items: center;

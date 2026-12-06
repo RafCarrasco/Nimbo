@@ -37,6 +37,7 @@ import {
   useMyServers,
   useOwnPresence,
   type Account as AccountData,
+  type Call,
   type PanelTab,
   type OwnPresence,
 } from './hooks/useAccount';
@@ -109,7 +110,8 @@ export default function App() {
 
 // Sair do canal antes de trocar de servidor (ou de sair dele, ou de apagá-lo). Quem responde é a
 // comunidade aberta; sem nenhuma aberta, não há canal de que sair.
-type Guard = () => Promise<boolean>;
+// Tira a conta do canal em que ela está. Com live no ar pergunta antes, a não ser com `force`.
+type Guard = (force?: boolean) => Promise<boolean>;
 const NO_ROOM: Guard = async () => true;
 
 /** O que é da conta e fica acima do servidor aberto: os servidores dela, o status e qual está na tela. */
@@ -138,11 +140,23 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
   const own = useOwnPresence(uid, member);
   // O endereço acompanha o servidor aberto. O primeiro fica como veio: pode trazer um canal (?room=).
   const shown = useRef('');
+  // O canal em que a conta está, em qualquer servidor: quem avisa é a comunidade daquele servidor.
+  const [call, setCall] = useState<Call | null>(null);
+  const onCall = useCallback(
+    (id: string, next: Omit<Call, 'server'> | null) =>
+      setCall((old) => {
+        if (!next) return old?.server === id ? null : old;
+        const same = old && old.server === id && old.room === next.room && old.name === next.name && old.onAir === next.onAir;
+        return same ? old : { server: id, ...next };
+      }),
+    [],
+  );
+  const callRoom = call?.server === server.id ? call.room : '';
   useEffect(() => {
     if (!mine.loaded) return;
-    if (shown.current && shown.current !== server.id) history.replaceState(null, '', addressOf(server.id));
+    if (shown.current) history.replaceState(null, '', addressOf(server.id, callRoom));
     shown.current = server.id;
-  }, [mine.loaded, server]);
+  }, [mine.loaded, server, callRoom]);
   // Convite aberto (pelo link, ou colado na tela de entrada) para um servidor em que a conta ainda não
   // está: o pedido de entrada vai para lá. Convite de cargo de um servidor em que ela já está é com a
   // comunidade aberta (mais abaixo). `asked`: o que aconteceu com o pedido deste convite.
@@ -171,29 +185,31 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
   const [wanted, setWanted] = useState<{ server: string; tab: PanelTab } | null>(null);
   const openId = server.id;
   const account = useMemo<AccountData>(() => {
-    const open = (id: string, then?: () => void) =>
-      void guard.current().then((ok) => {
-        if (!ok) return;
-        rememberServer(id);
-        setChosen(id);
-        then?.();
-      });
+    // Trocar de servidor não tira a conta do canal: a comunidade do canal continua viva por trás.
+    const open = (id: string, then?: () => void) => {
+      rememberServer(id);
+      setChosen(id);
+      then?.();
+    };
     return {
       servers: mine.servers,
       ...rights,
       open: (id) => open(id),
-      quit: () => guard.current(),
+      quit: (force) => guard.current(force),
+      call,
       manage: (id, tab) => (id === openId ? setWanted({ server: id, tab }) : open(id, () => setWanted({ server: id, tab }))),
       wanted,
       managed: () => setWanted(null),
     };
-  }, [mine.servers, rights, openId, wanted]);
+  }, [mine.servers, rights, openId, wanted, call]);
 
   // Servidor da lista em que a aprovação ainda não chegou (acabou de ser aberto, criado ou apagado): é
   // questão de um instante, não um pedido pendente. Quem já foi confirmado como membro nesta sessão nem
   // espera: a lista de servidores só tem servidor em que a conta está aprovada, e a comunidade abre direto
   // (sem a tela de carregando piscar a cada troca).
   if (!mine.loaded || (current ? !access.approved && !member : access.approved === null)) return <LoadingScreen />;
+  const elsewhere = call && call.server !== server.id && mine.servers.some((s) => s.id === call.server) ? call.server : '';
+  const views = elsewhere ? [elsewhere, server.id] : [server.id];
   if (!current)
     return (
       <AccountProvider value={account}>
@@ -210,10 +226,15 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
     );
   return (
     <AccountProvider value={account}>
-      <ServerProvider value={server}>
-        {/* key: trocar de servidor remonta a comunidade, sem herdar canal, cargos ou pessoas do anterior. */}
-        <Community key={server.id} uid={uid} email={email} own={own} guard={guard} />
-      </ServerProvider>
+      {/* Uma comunidade por servidor (key), sem herdar canal, cargos ou pessoas de outro. A do servidor
+          em que a conta está num canal continua montada, escondida, enquanto ela navega por outro. */}
+      {views.map((id) => (
+        <ServerProvider key={id} value={serverOf(id)}>
+          <div className="server-view" hidden={id !== server.id}>
+            <Community uid={uid} email={email} own={own} guard={guard} background={id !== server.id} onCall={onCall} />
+          </div>
+        </ServerProvider>
+      ))}
     </AccountProvider>
   );
 }
@@ -223,11 +244,16 @@ function Community({
   email,
   own,
   guard,
+  background,
+  onCall,
 }: {
   uid: string;
   email: string;
   own: OwnPresence;
   guard: React.MutableRefObject<Guard>;
+  // A conta está num canal daqui, mas com outro servidor na tela: esta comunidade fica escondida.
+  background: boolean;
+  onCall: (server: string, call: Omit<Call, 'server'> | null) => void;
 }) {
   const server = useServer();
   const account = useAccount();
@@ -280,19 +306,24 @@ function Community({
     onIssue: (message) => toast.info(message),
     onKicked: (message) => toast.error(message),
     onOrder: (order) => obey.current(order),
+    background,
   });
   const { snapshot } = live;
   useRoomSounds(snapshot, status === 'dnd');
-  // Trocar de servidor tira a conta do canal. Com live no ar, pergunta antes.
+  // Quem está num canal daqui é quem sabe tirar a conta dele (para entrar num canal de outro servidor,
+  // sair do servidor, apagá-lo ou sair da conta). Com live no ar, pergunta antes.
   const onAir = Object.keys(snapshot.local).length > 0;
   const { leave: leaveRoom } = live;
+  const inRoom = Boolean(snapshot.room);
   useEffect(() => {
-    guard.current = async () => {
+    if (!inRoom) return;
+    const quit: Guard = async (force) => {
       if (
         onAir &&
+        !force &&
         !(await dialogs.confirm({
           title: 'Encerrar a live?',
-          message: 'Você está transmitindo. Ao sair deste servidor a live é encerrada.',
+          message: 'Você está transmitindo. Ao sair do canal a live é encerrada.',
           confirmLabel: 'Encerrar e sair',
           danger: true,
         }))
@@ -301,16 +332,18 @@ function Community({
       await leaveRoom();
       return true;
     };
+    guard.current = quit;
     return () => {
-      guard.current = NO_ROOM;
+      if (guard.current === quit) guard.current = NO_ROOM;
     };
-  }, [guard, onAir, leaveRoom, dialogs]);
+  }, [guard, inRoom, onAir, leaveRoom, dialogs]);
+  const elsewhere = Boolean(account.call && account.call.server !== server.id);
   // Atalhos globais do app (definido mais abaixo, depois de `toggleBroadcast`). Valem enquanto há conta
   // dentro; ao sair da conta, o app solta as teclas.
   const shortcut = useRef<(action: ShortcutAction) => void>(() => {});
   useEffect(() => startShortcuts((action) => shortcut.current(action)), []);
   // Ausente automático: só para quem está "online"; transmitindo, ninguém fica ausente.
-  useAutoIdle(uid, status === 'online', Object.keys(snapshot.local).length > 0);
+  useAutoIdle(uid, status === 'online' && !background, onAir || Boolean(account.call?.onAir));
   const room = snapshot.room;
 
   // Lives abertas no palco, por chave "uid:screen" / "uid:camera".
@@ -554,11 +587,15 @@ function Community({
   const join = useCallback(
     async (channelId: string, watch?: string) => {
       setAdminOpen(false);
+      // Movida ou chamada para uma live com outro servidor na tela: este vem para a frente.
+      if (background) account.open(server.id);
       if (room === channelId) {
         if (watch) setVisible((ids) => [...new Set([...ids, ...keysOf(watch)])]);
         return;
       }
       try {
+        // Um canal por vez: entrar aqui sai do canal do outro servidor.
+        if (elsewhere && !(await account.quit())) return;
         await live.join(channelId);
         setVisible([]);
         autoOpen.current = { until: Date.now() + 5000, member: watch };
@@ -566,7 +603,7 @@ function Community({
         toast.error(e);
       }
     },
-    [live, room, keysOf, toast],
+    [live, room, keysOf, toast, background, elsewhere, account, server],
   );
 
   // Aviso de live dos outros canais da categoria em que esta conta está conectada (pedido do dono: só
@@ -618,6 +655,16 @@ function Community({
       void join(order.to);
     }
   };
+
+  // Avisa a conta do canal em que ela está aqui (a barra de servidores e a faixa "conectado" dos outros
+  // servidores saem daí). Durante a troca de canal não há canal por um instante: aí vale o último aviso.
+  const roomName = room ? data.channels[room]?.name || 'Canal' : '';
+  const joining = live.busy === 'joining';
+  useEffect(() => {
+    if (room) onCall(server.id, { room, name: roomName, onAir });
+    else if (!joining) onCall(server.id, null);
+  }, [onCall, server, room, roomName, onAir, joining]);
+  useEffect(() => () => onCall(server.id, null), [onCall, server]);
 
   // Link de convite (?room=) e reabertura da página.
   const [autoJoined, setAutoJoined] = useState(false);
@@ -695,8 +742,12 @@ function Community({
   // (não há janela para transmitir: o próprio Nimbo ou a área de trabalho na frente) ou de explicação.
   const shortcutBusy = useRef(false);
   shortcut.current = (action) => {
+    // Com a conta num canal de outro servidor, o atalho é com a comunidade de lá.
+    if (elsewhere) return;
     const show = () => void desktop?.shortcuts?.show();
     if (action === 'show') return show();
+    // Transmitir pode abrir uma escolha: ela aparece aqui, então este servidor vem para a frente.
+    if (background && action !== 'leave') account.open(server.id);
     if (!room) {
       show();
       toast.info('Entre em um canal para usar este atalho.');
@@ -771,7 +822,11 @@ function Community({
 
   const signOut = () => {
     own.stop();
-    void live.leave().then(() => signOutAccount());
+    // O canal pode ser de outro servidor: sai dele antes, enquanto o banco ainda aceita a gravação.
+    void account
+      .quit(true)
+      .then(() => live.leave())
+      .then(() => signOutAccount());
   };
   // O que os itens do menu de uma pessoa, canal ou categoria fazem.
   const actions: MenuActions = {
@@ -925,7 +980,7 @@ function Community({
         (membersHidden ? '' : ' members-open')
       }
     >
-      <UpdateBanner live={Object.keys(snapshot.local).length > 0} />
+      <UpdateBanner live={onAir || Boolean(account.call?.onAir)} />
       {/* No celular a barra lateral vira um menu que abre por cima. */}
       <button className="menu-backdrop" aria-label="Fechar menu" onClick={() => setMenuOpen(false)} />
       <Sidebar
