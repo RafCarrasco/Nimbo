@@ -440,6 +440,24 @@ impl Room {
         done
     }
 
+    /// A fonte de uma live no ar mudou (a troca de janela): refaz o anúncio com o som e o jogo da
+    /// fonte nova, sem mexer no início nem no identificador, como o `replaceSource` do site. Quem
+    /// assiste continua na mesma live. `Ok(false)` sem live desse tipo no ar. Bloqueia até o
+    /// servidor confirmar.
+    pub fn update_stream(&self, kind: &str, sound: bool, game: &str) -> Result<bool, DbError> {
+        let game: String = game.trim().chars().take(48).collect();
+        let local = {
+            let mut state = self.inner.state.lock().expect("estado da sala");
+            let Some(local) = state.locals.get_mut(kind) else {
+                return Ok(false);
+            };
+            local.sound = sound;
+            local.game = game;
+            local.clone()
+        };
+        self.inner.publish(kind, &local).map(|()| true)
+    }
+
     /// Tira o anúncio de uma live desta conta (e a prévia dela). Bloqueia até o servidor confirmar.
     pub fn unpublish_stream(&self, kind: &str) {
         self.inner

@@ -23,6 +23,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use winit::platform::windows::EventLoopBuilderExtWindows;
+
 mod admin;
 mod app;
 mod background;
@@ -51,8 +53,10 @@ mod session_store;
 mod settings;
 mod shortcuts;
 mod sidebar;
+mod source;
 mod stage;
 mod theme;
+mod typed;
 mod user_settings;
 mod video;
 mod welcome;
@@ -103,6 +107,8 @@ fn main() -> eframe::Result {
             "--clicks" => args.clicks = list.next(),
             // Toques de atalho global sem tocar no teclado: "ms:ação" separados por `;` (as ações são
             // `screen`, `leave` e `show`). A janela não vem para a frente de verdade nesses testes.
+            // Um toque pode dizer a janela "da frente" dele: "ms:ação@janela" (o identificador, ou
+            // `nimbo`); sem isso vale a de `--front`.
             "--press" => args.press = list.next(),
             // A janela que os toques de teste tratam como "a da frente": o identificador dela no
             // Windows, ou `nimbo` para a do próprio app. Sem isto, nenhuma: a janela da frente de
@@ -167,6 +173,11 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
+        // As teclas de um atalho sendo gravado são lidas na mensagem do Windows, um passo antes
+        // de a janela recebê-las (`typed.rs`).
+        event_loop_builder: Some(Box::new(|builder| {
+            builder.with_msg_hook(typed::on_message);
+        })),
         ..Default::default()
     };
     eframe::run_native(

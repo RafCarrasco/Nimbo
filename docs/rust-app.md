@@ -528,6 +528,7 @@ Peças novas:
 | N19 | Atalho que disparava ao ser gravado (PR 50 do site) | **Feito** (05/12/2026): depois de gravar, os atalhos só voltam a valer quando a tecla gravada é solta (teto de 4 s; perder o foco também encerra). Testes unitários e quatro casos na janela de teste, com a tecla "segurada" como evento dentro do app; com uma tecla de verdade segurada no teclado não foi testado. Detalhes abaixo |
 | N20 | A janela de teste pedia a frente ao entrar | **Corrigido** (05/12/2026): toda entrada pedia a frente para a janela, e no Windows a biblioteca de janela faz isso com um toque de ALT por software e `SetForegroundWindow`. Valia também para a conta de teste: os testes com janela feitos desde 15/11 tiravam o foco de quem usava o computador. Agora só quem volta do navegador pede a frente, e janela de teste nunca. Depois, com o dono usando o computador, a janela de teste ainda recebeu a frente pelo próprio Windows por 7 s (ela estava no Alt+Tab e na fila de janelas): agora ela não pode mais recebê-la (`WS_EX_NOACTIVATE`). Testes de unidade e medição por fora. Detalhes abaixo |
 | N21 | Atalho de transmitir acha o jogo aberto (0.6.3 do app oficial, PR 51 do site) | **Feito** (05/12/2026): sem janela para transmitir na frente (o próprio Nimbo, a área de trabalho), a live começa pelo jogo aberto, se houver um só; sem jogo, ou com mais de um, a escolha abre com um aviso dizendo o motivo. Testes unitários (os três do app oficial e mais dois) e cinco casos na janela de teste, com um "jogo" de teste; com jogo de verdade e tecla de verdade não foi testado. Detalhes abaixo |
+| N22 | Qualquer tecla como atalho, o atalho passa a live para a janela da frente e começo de captura mais firme (0.6.4 do app oficial, PR 52 do site) | **Feito** (05/12/2026): as três partes, com as regras do app oficial. Testes unitários e nove casos na janela de teste (gravação por roteiro e por mensagem de tecla do Windows, troca com quem assiste conectado). Tecla de verdade, gancho de teclado de verdade, jogo de verdade e janela minimizada voltando não foram testados. Detalhes abaixo |
 
 Medido em 15/11/2026 (i5-14600KF + RTX 5070), app nativo parado na tela inicial, compilado em modo otimizado:
 
@@ -1046,6 +1047,63 @@ Não testado: jogo de verdade (CS2, Valorant) e tecla de verdade; o jogo minimiz
 (traria uma janela para a frente no computador do dono); dois jogos abertos e o jogo que só aparece pelo
 processo, na janela (só nos testes de unidade).
 
+### O que a 0.6.4 do app oficial mudou, no nativo (05/12/2026)
+
+O que a 0.6.4 do app oficial mudou (PR 52 do site, merge `629a90b`), feito também aqui. São três partes.
+
+| Parte | O que faz |
+| --- | --- |
+| Qualquer tecla como atalho | Vale qualquer tecla, sozinha ou com Ctrl, Alt e Shift: letra, número, pontuação, teclado numérico (separado da fileira de números), Num Lock, Caps Lock, Scroll Lock, Print Screen, Pause, F1 a F24. Recusados: a tecla Windows, Ctrl+Alt+Delete e Ctrl, Alt ou Shift sozinhos. A tecla vale pela posição no teclado (código de varredura, mais a marca de tecla estendida), não pela letra: o atalho continua no mesmo lugar em outro layout. O nome mostrado é o do teclado da pessoa |
+| Escutado ou registrado | A regra é a `shared` do app oficial: tecla sozinha, só com Shift e as combinações de uso comum (Ctrl+C e parecidas) são só escutadas pelo gancho de teclado, sem tirar a tecla dos outros programas; o resto é registrado no Windows, e o registro recusado cai na escuta. A aba Atalhos diz quando "o Nimbo só escuta essa tecla" e avisa que tecla de escrever dispara no meio de um texto |
+| Atalho passa a live | Com a live no ar, o atalho de transmitir apertado em outra janela passa a live para ela (a regra `switchesTo` do oficial, em `source::switches_to`): quem assiste continua na mesma live, o anúncio no banco só troca o som e o jogo (`Room::update_stream`), e a prévia é refeita. Apertado na janela transmitida, com o Nimbo na frente, ou com uma tela inteira no ar, encerra como antes. Se a troca falha, a fonte anterior volta ao ar |
+| Começo de captura mais firme | A janela minimizada volta para a tela e o app espera a volta de verdade (até 4 s, mais 300 ms) antes de capturar; a que cobre o monitor inteiro é capturada pelo monitor (conta refeita na hora, porque o jogo minimizado volta em tela cheia); quando o Windows recusa criar a captura (`CAPTURE_REFUSED` do motor), há até três novas tentativas (250, 600 e 1200 ms); o erro diz o que o app viu da fonte |
+
+Como foi feito:
+
+- `desktop/rust-ui/src/listen.rs`: `Key` é o código de varredura com a marca de estendida; a escuta compara
+  a posição, com Num Lock, Pause, Print Screen e as outras teclas sem código de varredura fixo pelo código
+  virtual.
+- `desktop/rust-ui/src/typed.rs` (novo): a gravação do atalho lê a mensagem de tecla que o Windows manda para
+  a própria janela (gancho no laço de mensagens do winit, `with_msg_hook`). O egui não serve para isso: junta
+  o teclado numérico com a fileira de números e entrega pontuação pelo caractere. Só olha as teclas enquanto
+  um atalho está sendo gravado, ou até a tecla gravada ser solta.
+- `desktop/rust-ui/src/shortcuts.rs`: `parse`, `shared`, `problem_with`, `plan` e os textos novos.
+- `desktop/rust-ui/src/source.rs` (novo): `ready`, `begin` (com as novas tentativas) e `switches_to`.
+- `desktop/rust-ui/src/live.rs`: a ordem `Switch` na thread da live; enquanto a troca acontece, a live não é
+  dada como "a janela fechou" (`source_gone`).
+- A pausa da live quando o jogo sai da frente (`Started { monitor }` no oficial) não existe no nativo: nada
+  a ligar.
+
+Nos testes, a janela de teste nunca instala o gancho de teclado de verdade nem lê o estado das teclas de
+quem usa o computador. As teclas entram pelo roteiro (`--clicks tecla:`, pelo nome do código, como
+`Numpad5`), ou como mensagem de tecla posta na fila da própria janela (`mensagem:<código>`), que passa pelo
+mesmo gancho do laço de mensagens. Cada toque de `--press` pode dizer que janela "está na frente"
+(`ms:ação@janela`).
+
+Como foi testado:
+
+- Testes unitários: 83 na janela (1 ignorado), 43 no `rust-core`, 34 no `rust-media`; fmt e clippy
+  `-D warnings` limpos nos três.
+- Na janela de teste (emulador, fora da tela, sem foco e sem som; a janela da frente de verdade foi amostrada
+  por fora e nenhuma janela de teste passou por ela):
+
+| Caso | Resultado |
+| --- | --- |
+| Gravar pelo roteiro: Ctrl+Alt+Shift+F24, Shift+J, Num Lock | "Ctrl + Alt + Shift + F24" sem aviso; "Shift + J" com o aviso de só escutada e o de tecla de escrever; "Num Lock" com o aviso de só escutada |
+| Gravar pela mensagem de tecla do Windows: 5 do numérico, Print Screen, Esc, a tecla do ponto e vírgula | "Num 5"; "Print Screen" (vale ao soltar); Esc desiste sem fechar as configurações; ";" |
+| Num Lock segurado depois de gravar | os atalhos ficam parados até a tecla ser solta: o toque no meio é ignorado, o de depois é atendido |
+| O mesmo com Ctrl+Alt+Shift+F24 | igual (regressão do N19) |
+| Ctrl+Alt+Delete | recusado, com o texto de combinação reservada |
+| Live no ar pelo programa de teste; atalho com o "jogo" de teste na frente | "passou a live para a janela da frente": o anúncio no banco é o mesmo (`streamId` e início) e ganha `game: "Jogo de teste"`; quem assiste (Bia) segue conectada e vê "Jogo de teste" |
+| Atalho de novo na janela transmitida | encerra |
+| Atalho com o programa na frente, sem live | começa outra live |
+| Atalho com o Nimbo na frente, live no ar | encerra |
+
+Não testado: tecla de verdade e o gancho de teclado de verdade (a escuta de tecla sozinha em outro programa),
+e por isso também a tecla Windows recusada; jogo de verdade; a janela minimizada voltando para a tela (traria
+uma janela para a frente no computador do dono); a recusa de captura do Windows, na janela (só nos testes de
+unidade); a troca que falha e volta para a fonte anterior (nem na janela nem em teste de unidade).
+
 ### Live nativa de ponta a ponta (medido em 15/11/2026)
 
 Dois `nimbo-native` no mesmo canal do emulador, na mesma máquina (i5-14600KF + RTX 5070), compilados em modo
@@ -1149,7 +1207,14 @@ atalhos entram em pausa por causa de um atalho recém-gravado e quando voltam a 
 apertos tratam como "a da frente" (sem isso, nenhuma: a janela da frente de verdade nunca entra num
 teste; `--front nimbo` é a do próprio app) e `--games <janela,janela>` diz quais janelas eles podem achar
 como "o jogo aberto". Num teste de atalho o app só enxerga essas janelas, também na escolha do que
-transmitir. `--log-alerts` imprime uma linha por aviso de live (o texto, o que o Assistir faria e se a
+transmitir. Cada aperto pode dizer a sua janela da frente: `--press "6000:screen@<janela>;9000:screen@nimbo"`
+(sem o `@`, vale a de `--front`); é assim que se testa a live passando de uma janela para outra. Em
+`--clicks`, a tecla também pode vir pelo nome que o atalho guarda (`tecla:NumLock`, `tecla:Shift+KeyJ`,
+`tecla:Ctrl+Numpad5`): enquanto um atalho é gravado ela vai para a leitura do atalho, como a de verdade, e
+não para a interface. `mensagem:Numpad5` põe na fila da própria janela a mensagem de tecla que o Windows
+mandaria (aperta e solta), para exercitar a leitura de ponta a ponta sem tocar no teclado. Em janela de
+teste (`--position` ou `--press`) o app nunca escuta o teclado de verdade: atalho só escutado aparece como
+tal e só dispara por `--press`. `--log-alerts` imprime uma linha por aviso de live (o texto, o que o Assistir faria e se a
 notificação do Windows iria) e não mostra notificação de verdade. `--idle-after <segundos>` encurta o prazo do
 ausente automático e `--idle-window` conta só o que acontece na janela de teste. As escolhas deste
 aparelho ficam em `preferencias.json` (`preferencias-emulador.json` nos emuladores), ao lado da sessão.

@@ -444,6 +444,9 @@ pub struct Capture {
     /// Nome do jogo, quando a fonte é um jogo (vai no anúncio da live, até 48 caracteres). Título de
     /// janela qualquer não vai: pode expor o que a pessoa não quis mostrar.
     pub game: String,
+    /// O item da escolha que foi posto no ar (`screen:<índice>`, `window:<hwnd>` ou `game:<pid>`),
+    /// para o atalho saber se a janela da frente é outra. Vazio quando a live não veio da escolha.
+    pub id: String,
 }
 
 /// Quanto custou a última prévia (para `--stats`).
@@ -460,12 +463,7 @@ fn snapshot(source: Source) -> Option<String> {
     let target = match source {
         Source::Window(hwnd) => sources::CaptureTarget::Window(hwnd),
         Source::Monitor(index) => sources::CaptureTarget::Monitor(index),
-        Source::PrimaryMonitor => sources::CaptureTarget::Monitor(
-            sources::list_monitors()
-                .into_iter()
-                .find(|monitor| monitor.primary)
-                .map_or(1, |monitor| monitor.index),
-        ),
+        Source::PrimaryMonitor => sources::CaptureTarget::Monitor(crate::source::primary_monitor()),
     };
     let shot = sources::capture_thumbnail_as(
         target,
@@ -508,6 +506,8 @@ enum Order {
         sdp: String,
         nonce: String,
     },
+    /// A live passa para outra fonte, sem encerrar.
+    Switch(Capture),
     Stop,
 }
 
@@ -524,6 +524,22 @@ pub struct Broadcasting {
     members: Arc<Mutex<Vec<String>>>,
     /// A última prévia gravada (data URL) e quanto ela custou.
     preview: Arc<Mutex<(Option<String>, PreviewCost)>>,
+    /// O que a pessoa pôs no ar (muda numa troca que deu certo).
+    on_air: Arc<Mutex<Capture>>,
+    /// Como acabou a última troca de fonte pedida, até alguém perguntar.
+    switched: Arc<Mutex<Option<Result<(), String>>>>,
+    /// Há uma troca de fonte em andamento: o motor fica um instante sem capturar nada, e isso não
+    /// é a janela transmitida ter fechado.
+    switching: Arc<AtomicBool>,
+}
+
+/// Prepara a fonte e a põe no ar no motor, com o som dela. Devolve por onde o motor captura de
+/// verdade (a janela que cobre o monitor vira o monitor).
+fn put_on_air(engine: &Engine, capture: &Capture) -> Result<Source, String> {
+    let source = crate::source::ready(capture.source)?;
+    engine.set_audio(capture.audio).map_err(|e| e.to_string())?;
+    crate::source::begin(engine, source, capture.quality)?;
+    Ok(source)
 }
 
 impl Broadcasting {
@@ -541,6 +557,9 @@ impl Broadcasting {
         );
         let (orders, inbox) = channel();
         let preview = Arc::new(Mutex::new((None, PreviewCost::default())));
+        let on_air = Arc::new(Mutex::new(capture.clone()));
+        let switched = Arc::new(Mutex::new(None));
+        let switching = Arc::new(AtomicBool::new(false));
         let this = Self {
             engine: engine.clone(),
             orders,
@@ -549,6 +568,9 @@ impl Broadcasting {
             out: out.clone(),
             members: members.clone(),
             preview: preview.clone(),
+            on_air: on_air.clone(),
+            switched: switched.clone(),
+            switching: switching.clone(),
         };
         let repaint = repaint.clone();
         std::thread::spawn(move || {
@@ -557,24 +579,21 @@ impl Broadcasting {
                 repaint.request_repaint();
             };
             let stream_id = random_id();
-            let started = engine
-                .set_audio(capture.audio)
-                .and_then(|()| engine.start(capture.source, capture.quality))
-                .map_err(|e| e.to_string())
-                .and_then(|()| {
-                    room.publish_stream(
-                        "screen",
-                        &stream_id,
-                        capture.audio.is_some(),
-                        &capture.game,
-                    )
+            // O pedido que está no ar e por onde o motor captura (mudam numa troca de fonte).
+            let mut capture = capture;
+            let started = put_on_air(&engine, &capture).and_then(|source| {
+                room.publish_stream("screen", &stream_id, capture.audio.is_some(), &capture.game)
+                    .map(|()| source)
                     .map_err(|e| e.to_string())
-                });
-            if let Err(e) = started {
-                *error.lock().expect("erro da transmissão") = e;
-                engine.stop();
-                return set(BroadcastState::Failed);
-            }
+            });
+            let mut source = match started {
+                Ok(source) => source,
+                Err(e) => {
+                    *error.lock().expect("erro da transmissão") = e;
+                    engine.stop();
+                    return set(BroadcastState::Failed);
+                }
+            };
             set(BroadcastState::Live);
             let mut next_preview = Instant::now() + PREVIEW_FIRST;
             // Uma oferta por vez, na ordem em que chegaram: duas ofertas da mesma pessoa (nova
@@ -583,11 +602,48 @@ impl Broadcasting {
                 let wait = next_preview.saturating_duration_since(Instant::now());
                 let (from, sdp, nonce) = match inbox.recv_timeout(wait) {
                     Ok(Order::Offer { from, sdp, nonce }) => (from, sdp, nonce),
+                    Ok(Order::Switch(next)) => {
+                        // Trocar de fonte é parar e começar de novo no motor: quem assiste continua
+                        // conectado e recebe a fonte nova.
+                        let outcome = match put_on_air(&engine, &next) {
+                            Ok(to) => {
+                                // O anúncio é refeito quando a fonte nova tem (ou deixa de ter) som,
+                                // ou é outro jogo. Se não der, vale o antigo: a live não cai por isso.
+                                if next.audio.is_some() != capture.audio.is_some()
+                                    || next.game != capture.game
+                                {
+                                    let _ = room.update_stream(
+                                        "screen",
+                                        next.audio.is_some(),
+                                        &next.game,
+                                    );
+                                }
+                                capture = next;
+                                source = to;
+                                *on_air.lock().expect("no ar") = capture.clone();
+                                next_preview = Instant::now() + PREVIEW_FIRST;
+                                Ok(())
+                            }
+                            Err(e) => {
+                                // Uma troca que falha não derruba a live: ela volta para a fonte de
+                                // antes, com o som dela.
+                                let _ = engine.set_audio(capture.audio);
+                                if !engine.stats().capturing {
+                                    let _ = engine.start(source, capture.quality);
+                                }
+                                Err(e)
+                            }
+                        };
+                        *switched.lock().expect("troca") = Some(outcome);
+                        switching.store(false, Ordering::Relaxed);
+                        repaint.request_repaint();
+                        continue;
+                    }
                     Ok(Order::Stop) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         next_preview = Instant::now() + PREVIEW_EVERY;
                         let started = Instant::now();
-                        if let Some(data) = snapshot(capture.source) {
+                        if let Some(data) = snapshot(source) {
                             let millis = started.elapsed().as_secs_f64() * 1000.0;
                             if room.publish_preview("screen", &data).is_ok() {
                                 let mut slot = preview.lock().expect("prévia");
@@ -656,6 +712,35 @@ impl Broadcasting {
 
     pub fn error(&self) -> String {
         self.error.lock().expect("erro da transmissão").clone()
+    }
+
+    /// O que a pessoa pôs no ar.
+    pub fn on_air(&self) -> Capture {
+        self.on_air.lock().expect("no ar").clone()
+    }
+
+    /// Passa a live para outra fonte, sem encerrar (na thread da transmissão). O resultado aparece
+    /// em `take_switch()`; se a troca falhar, a live segue na fonte de antes.
+    pub fn switch(&self, capture: Capture) {
+        self.switching.store(true, Ordering::Relaxed);
+        if self.orders.send(Order::Switch(capture)).is_err() {
+            // A transmissão já acabou: não há troca nenhuma em andamento.
+            self.switching.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// A janela (ou o jogo) que estava no ar fechou: a live está valendo e o motor não captura mais
+    /// nada. Durante uma troca de fonte não vale: ali o motor para a fonte antiga antes de começar a
+    /// nova, e a conta só é refeita quando a troca termina.
+    pub fn source_gone(&self) -> bool {
+        self.state() == BroadcastState::Live
+            && !self.switching.load(Ordering::Relaxed)
+            && !self.stats().capturing
+    }
+
+    /// Como acabou a troca de fonte pedida, uma vez só: `Ok` ou o motivo de não ter dado.
+    pub fn take_switch(&self) -> Option<Result<(), String>> {
+        self.switched.lock().expect("troca").take()
     }
 
     /// Oferta de alguém que quer assistir à live.

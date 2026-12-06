@@ -19,6 +19,9 @@ sources = { package = "nimbo-native", path = "../rust-native" }
 # Janela e desenho. wgpu: a mesma placa que decodifica a live desenha a interface.
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts"] }
 egui = "0.37"
+# O laço de mensagens da janela (o mesmo winit do eframe, que não o reexporta): é nele que a gravação
+# de atalho lê as teclas pela posição no teclado, antes de a janela recebê-las (`src/typed.rs`).
+winit = { version = "0.30", default-features = false }
 # Emoji coloridos (a Segoe UI Emoji é uma fonte COLR). A feature fica na epaint e a egui não repassa.
 epaint = { version = "0.37", default-features = false, features = ["color_fonts"] }
 # Os mesmos ícones do site (lucide), como fonte.

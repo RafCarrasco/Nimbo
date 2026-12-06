@@ -4,16 +4,36 @@
 //!
 //! Formato: passos separados por `;`, cada um `ms:tipo:valor`, com `ms` contado da abertura do app:
 //! `1500:dir:120,173` (botão direito), `2500:esq:390,360` (esquerdo), `3000:duplo:700,400`,
-//! `3500:tecla:Escape` (ou com Ctrl, Alt e Shift: `3500:tecla:Ctrl+Shift+L`), `4000:texto:Novo nome`,
+//! `3500:tecla:Escape` (ou com Ctrl, Alt e Shift: `3500:tecla:Ctrl+Shift+L`; a tecla também pode vir
+//! pelo nome que o atalho guarda, para as que a interface não conhece: `3500:tecla:NumLock`,
+//! `3500:tecla:Shift+Numpad5`), `4000:texto:Novo nome`,
 //! `4500:tudo` (Ctrl+A), `5000:mover:120,143` (só passa o mouse), `5500:arrastar:60,150>60,300`
 //! (aperta, leva e solta), `6000:segurar:60,150>60,300` (aperta e leva, sem soltar: a foto pega o
 //! arrasto no meio) e `7000:soltar:60,300`. Tecla segurada: `3000:segurar-tecla:Ctrl+Shift+F9`
 //! (aperta e não solta) e `4500:soltar-tecla:F9`.
+//!
+//! Enquanto a pessoa grava um atalho, a tecla do roteiro vai para a leitura do atalho (`typed.rs`) e
+//! não para a interface, como a tecla de verdade. `5000:mensagem:NumLock` vai um passo além: põe na
+//! fila da própria janela a mensagem de tecla que o Windows mandaria, para exercitar a leitura de
+//! ponta a ponta sem tocar no teclado de quem usa o computador.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, pos2};
+
+use crate::listen;
+use crate::shortcuts;
+use crate::typed::{self, Typed};
+
+/// Uma tecla do roteiro: a da interface (quando ela conhece a tecla) e a mesma pela posição no
+/// teclado, que é o que a gravação de atalho lê.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pressed {
+    key: Option<Key>,
+    place: Option<listen::Key>,
+    modifiers: Modifiers,
+}
 
 enum Step {
     Click(PointerButton, Pos2),
@@ -22,16 +42,35 @@ enum Step {
     Drag(Pos2, Pos2, bool),
     Release(Pos2),
     Double(Pos2),
-    Key(Key, Modifiers),
+    Key(Pressed),
     /// Só aperta (`true`) ou só solta (`false`) a tecla: uma tecla segurada.
-    KeyHalf(Key, Modifiers, bool),
+    KeyHalf(Pressed, bool),
+    /// A tecla chega como mensagem do Windows à própria janela (aperta e solta).
+    Message(listen::Key),
     Text(String),
 }
 
-/// `Ctrl+Shift+F9`: a tecla e os modificadores.
-fn keys(text: &str) -> Option<(Key, Modifiers)> {
+/// O que entra num quadro.
+enum Frame {
+    Events(Vec<Event>),
+    /// Uma tecla que desce (`true`) ou sobe.
+    Key(Pressed, bool),
+    Message(listen::Key, bool),
+}
+
+/// `Ctrl+Shift+F9`: a tecla e os modificadores. A tecla vem pelo nome da interface ("L", "Escape")
+/// ou pelo que o atalho guarda ("KeyL", "NumLock").
+fn keys(text: &str) -> Option<Pressed> {
     let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
-    let key = Key::from_name(parts.pop()?)?;
+    let name = parts.pop()?;
+    let key = Key::from_name(name);
+    let place = listen::Key::named(name).or_else(|| {
+        key.and_then(shortcuts::code_of)
+            .and_then(|code| listen::Key::named(&code))
+    });
+    if key.is_none() && place.is_none() {
+        return None;
+    }
     let mut modifiers = Modifiers::NONE;
     for part in parts {
         modifiers |= match part {
@@ -41,13 +80,17 @@ fn keys(text: &str) -> Option<(Key, Modifiers)> {
             _ => return None,
         };
     }
-    Some((key, modifiers))
+    Some(Pressed {
+        key,
+        place,
+        modifiers,
+    })
 }
 
 pub struct Script {
     steps: VecDeque<(Duration, Step)>,
-    /// Eventos já gerados, um lote por quadro (apertar e soltar em quadros diferentes).
-    frames: VecDeque<Vec<Event>>,
+    /// O que já foi gerado, um lote por quadro (apertar e soltar em quadros diferentes).
+    frames: VecDeque<Frame>,
     started: Instant,
 }
 
@@ -88,19 +131,15 @@ impl Script {
                     Step::Drag(from, to, false)
                 }
                 "soltar" => Step::Release(point(value)?),
-                "tecla" => {
-                    let (key, modifiers) = keys(value)?;
-                    Step::Key(key, modifiers)
-                }
-                "segurar-tecla" => {
-                    let (key, modifiers) = keys(value)?;
-                    Step::KeyHalf(key, modifiers, true)
-                }
-                "soltar-tecla" => {
-                    let (key, modifiers) = keys(value)?;
-                    Step::KeyHalf(key, modifiers, false)
-                }
-                "tudo" => Step::Key(Key::A, Modifiers::COMMAND),
+                "tecla" => Step::Key(keys(value)?),
+                "segurar-tecla" => Step::KeyHalf(keys(value)?, true),
+                "soltar-tecla" => Step::KeyHalf(keys(value)?, false),
+                "mensagem" => Step::Message(listen::Key::named(value.trim())?),
+                "tudo" => Step::Key(Pressed {
+                    key: Some(Key::A),
+                    place: None,
+                    modifiers: Modifiers::COMMAND,
+                }),
                 "texto" => Step::Text(value.to_owned()),
                 _ => return None,
             };
@@ -134,65 +173,76 @@ impl Script {
                 pressed,
                 modifiers: Modifiers::NONE,
             };
+            let mut frame = |events: Vec<Event>| self.frames.push_back(Frame::Events(events));
             match step {
                 Step::Click(button, pos) => {
-                    self.frames.push_back(vec![Event::PointerMoved(pos)]);
-                    self.frames.push_back(vec![press(pos, button, true)]);
-                    self.frames.push_back(vec![press(pos, button, false)]);
+                    frame(vec![Event::PointerMoved(pos)]);
+                    frame(vec![press(pos, button, true)]);
+                    frame(vec![press(pos, button, false)]);
                 }
                 Step::Double(pos) => {
-                    self.frames.push_back(vec![Event::PointerMoved(pos)]);
+                    frame(vec![Event::PointerMoved(pos)]);
                     for _ in 0..2 {
-                        self.frames
-                            .push_back(vec![press(pos, PointerButton::Primary, true)]);
-                        self.frames
-                            .push_back(vec![press(pos, PointerButton::Primary, false)]);
+                        frame(vec![press(pos, PointerButton::Primary, true)]);
+                        frame(vec![press(pos, PointerButton::Primary, false)]);
                     }
                 }
-                Step::Key(key, modifiers) => {
-                    let event = |pressed| Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers,
-                    };
-                    self.frames.push_back(vec![event(true)]);
-                    self.frames.push_back(vec![event(false)]);
+                Step::Key(pressed) => {
+                    self.frames.push_back(Frame::Key(pressed, true));
+                    self.frames.push_back(Frame::Key(pressed, false));
                 }
-                Step::KeyHalf(key, modifiers, pressed) => self.frames.push_back(vec![Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers,
-                }]),
-                Step::Text(text) => self.frames.push_back(vec![Event::Text(text)]),
-                Step::Move(pos) => self.frames.push_back(vec![Event::PointerMoved(pos)]),
+                Step::KeyHalf(pressed, down) => self.frames.push_back(Frame::Key(pressed, down)),
+                Step::Message(key) => {
+                    self.frames.push_back(Frame::Message(key, true));
+                    self.frames.push_back(Frame::Message(key, false));
+                }
+                Step::Text(text) => frame(vec![Event::Text(text)]),
+                Step::Move(pos) => frame(vec![Event::PointerMoved(pos)]),
                 Step::Drag(from, to, release) => {
-                    self.frames.push_back(vec![Event::PointerMoved(from)]);
-                    self.frames
-                        .push_back(vec![press(from, PointerButton::Primary, true)]);
+                    frame(vec![Event::PointerMoved(from)]);
+                    frame(vec![press(from, PointerButton::Primary, true)]);
                     // Aos poucos, como a mão: o arrasto só começa depois de alguns pixels.
                     const STEPS: u8 = 12;
                     for i in 1..=STEPS {
                         let pos = from + (to - from) * (f32::from(i) / f32::from(STEPS));
-                        self.frames.push_back(vec![Event::PointerMoved(pos)]);
+                        frame(vec![Event::PointerMoved(pos)]);
                     }
                     if release {
-                        self.frames
-                            .push_back(vec![press(to, PointerButton::Primary, false)]);
+                        frame(vec![press(to, PointerButton::Primary, false)]);
                     }
                 }
                 Step::Release(pos) => {
-                    self.frames.push_back(vec![Event::PointerMoved(pos)]);
-                    self.frames
-                        .push_back(vec![press(pos, PointerButton::Primary, false)]);
+                    frame(vec![Event::PointerMoved(pos)]);
+                    frame(vec![press(pos, PointerButton::Primary, false)]);
                 }
             }
         }
-        if let Some(events) = self.frames.pop_front() {
-            input.events.extend(events);
+        match self.frames.pop_front() {
+            Some(Frame::Events(events)) => input.events.extend(events),
+            Some(Frame::Key(pressed, down)) => {
+                // Gravando um atalho, a tecla é dele e não chega à interface, como a de verdade.
+                let taken = pressed.place.is_some_and(|key| {
+                    typed::push(Typed {
+                        key,
+                        down,
+                        mods: shortcuts::mods_of(pressed.modifiers),
+                        win: false,
+                    })
+                });
+                if !taken && let Some(key) = pressed.key {
+                    input.events.push(Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: down,
+                        repeat: false,
+                        modifiers: pressed.modifiers,
+                    });
+                }
+            }
+            Some(Frame::Message(key, down)) => {
+                typed::post_for_test(key, down);
+            }
+            None => {}
         }
     }
 }
@@ -220,11 +270,116 @@ mod tests {
         assert!(Script::parse("100:arrastar:1,2").is_none());
         let held = Script::parse("100:segurar-tecla:Ctrl+Shift+F9;200:soltar-tecla:F9")
             .expect("tecla segurada");
+        let f9 = listen::Key::named("F9");
         assert!(matches!(
             held.steps[0].1,
-            Step::KeyHalf(Key::F9, modifiers, true) if modifiers == Modifiers::CTRL | Modifiers::SHIFT
+            Step::KeyHalf(Pressed { key: Some(Key::F9), place, modifiers }, true)
+                if place == f9 && modifiers == Modifiers::CTRL | Modifiers::SHIFT
         ));
-        assert!(matches!(held.steps[1].1, Step::KeyHalf(Key::F9, _, false)));
+        assert!(matches!(
+            held.steps[1].1,
+            Step::KeyHalf(
+                Pressed {
+                    key: Some(Key::F9),
+                    ..
+                },
+                false
+            )
+        ));
         assert!(Script::parse("100:segurar-tecla:Hyper+F9").is_none());
+    }
+
+    #[test]
+    fn a_key_is_named_as_the_interface_or_as_the_shortcut_names_it() {
+        let place = |name| listen::Key::named(name);
+        // Pelo nome da interface: a posição no teclado vem junto.
+        assert_eq!(
+            keys("Ctrl+L"),
+            Some(Pressed {
+                key: Some(Key::L),
+                place: place("KeyL"),
+                modifiers: Modifiers::CTRL,
+            })
+        );
+        assert_eq!(keys("Escape").and_then(|key| key.place), place("Escape"));
+        // Pelo nome que o atalho guarda: a interface junta o 5 do teclado numérico com o da
+        // fileira, e a posição diz qual dos dois é.
+        assert_eq!(
+            keys("Shift+Numpad5"),
+            Some(Pressed {
+                key: Some(Key::Num5),
+                place: place("Numpad5"),
+                modifiers: Modifiers::SHIFT,
+            })
+        );
+        assert_ne!(place("Numpad5"), place("Digit5"));
+        assert_eq!(keys("NumLock").and_then(|key| key.place), place("NumLock"));
+        // Tecla que a interface não conhece (a barra a mais do ABNT2): só pela posição.
+        assert_eq!(
+            keys("IntlRo"),
+            Some(Pressed {
+                key: None,
+                place: place("IntlRo"),
+                modifiers: Modifiers::NONE,
+            })
+        );
+        assert_eq!(keys("Nada"), None);
+        let message = Script::parse("100:mensagem:NumLock").expect("mensagem");
+        assert!(matches!(message.steps[0].1, Step::Message(key) if Some(key) == place("NumLock")));
+        assert!(Script::parse("100:mensagem:Nada").is_none());
+    }
+
+    /// O único teste que mexe no que a janela está lendo do teclado (`typed::watch` é do programa
+    /// inteiro).
+    #[test]
+    fn while_a_shortcut_is_recorded_the_key_is_its_and_not_the_interfaces() {
+        let run = |text: &str| {
+            let mut script = Script::parse(text).expect("roteiro");
+            let mut events = Vec::new();
+            while !script.done() {
+                let mut input = RawInput::default();
+                script.feed(&mut input);
+                events.extend(input.events);
+            }
+            events
+        };
+        let key_events = |events: &[Event]| {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Key { key, pressed, .. } => Some((*key, *pressed)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Fora da gravação: a tecla vai para a interface (a que ela não conhece não vai a lugar
+        // nenhum).
+        let events = run("0:tecla:Ctrl+IntlRo;0:tecla:F9");
+        assert_eq!(key_events(&events), [(Key::F9, true), (Key::F9, false)]);
+        assert!(typed::take().is_empty());
+        // Gravando: tudo vai para a leitura do atalho, com os modificadores do passo.
+        typed::watch(typed::Watch::All);
+        let events = run("0:tecla:Ctrl+NumLock;0:segurar-tecla:F9");
+        let read = typed::take();
+        typed::watch(typed::Watch::Nothing);
+        assert!(events.is_empty());
+        let (num_lock, f9) = (
+            listen::Key::named("NumLock").expect("NumLock"),
+            listen::Key::named("F9").expect("F9"),
+        );
+        let typed = |key, down, mods| Typed {
+            key,
+            down,
+            mods,
+            win: false,
+        };
+        assert_eq!(
+            read,
+            [
+                typed(num_lock, true, listen::CTRL),
+                typed(num_lock, false, listen::CTRL),
+                typed(f9, true, 0),
+            ]
+        );
     }
 }

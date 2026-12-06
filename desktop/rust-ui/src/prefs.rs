@@ -327,17 +327,29 @@ mod tests {
     #[test]
     fn shortcuts_are_one_per_action_and_only_usable_ones_are_kept() {
         assert!(Prefs::default().shortcuts.is_empty());
-        // A tecla sozinha, a combinação de copiar e uma ação que não existe aqui não entram; a
-        // combinação repetida fica com a primeira ação.
+        // Uma ação que não existe aqui não entra, e a combinação repetida fica com a primeira ação.
+        // A tecla sozinha entra: qualquer tecla serve de atalho.
         let read = Prefs::parse(
             "{\"shortcuts\":{\"screen\":\"Alt+F9\",\"leave\":\"Alt+F9\",\"show\":\"KeyA\",\"camera\":\"Alt+F8\"}}",
         );
         assert_eq!(
             read.shortcuts,
-            BTreeMap::from([(Shortcut::Screen, "Alt+F9".to_owned())])
+            BTreeMap::from([
+                (Shortcut::Screen, "Alt+F9".to_owned()),
+                (Shortcut::Show, "KeyA".to_owned())
+            ])
         );
+        // A combinação de copiar também: o app só escuta, sem tirá-la de ninguém.
         let copy = Prefs::parse("{\"shortcuts\":{\"leave\":\"Ctrl+KeyC\"}}");
-        assert!(copy.shortcuts.is_empty());
+        assert_eq!(
+            copy.shortcuts,
+            BTreeMap::from([(Shortcut::Leave, "Ctrl+KeyC".to_owned())])
+        );
+        // A tecla Windows e o que não é tecla não entram.
+        let refused = Prefs::parse(
+            "{\"shortcuts\":{\"screen\":\"Ctrl+Super+KeyC\",\"leave\":\"Ctrl+Nada\",\"show\":\"Ctrl\"}}",
+        );
+        assert!(refused.shortcuts.is_empty());
 
         let mut prefs = Prefs::default();
         assert_eq!(

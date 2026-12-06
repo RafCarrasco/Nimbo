@@ -7,10 +7,11 @@ use std::sync::mpsc::{Receiver, channel};
 use egui::{Align2, CursorIcon, Sense, Ui, pos2, vec2};
 use lucide_icons::Icon;
 use nimbo_media::engine::{AudioSource, Quality, Source};
-use sources::{PickerSource, SourceKind, game_name, list_monitors, picker_sources, window_info};
+use sources::{PickerSource, SourceKind, game_name, picker_sources};
 
 use crate::live::Capture;
 use crate::prefs::StreamAudio;
+use crate::source::{monitor_of, primary_monitor};
 use crate::theme;
 use crate::widgets::icon;
 
@@ -21,8 +22,6 @@ struct Item {
     screen: bool,
     game: bool,
     capture: Capture,
-    /// Janela minimizada: volta para a tela ao ser escolhida.
-    restore: Option<isize>,
 }
 
 pub enum Choice {
@@ -38,13 +37,6 @@ pub struct Picker {
     audio: StreamAudio,
 }
 
-fn primary_monitor() -> usize {
-    list_monitors()
-        .into_iter()
-        .find(|monitor| monitor.primary)
-        .map_or(1, |monitor| monitor.index)
-}
-
 /// Jogo em tela cheia (ou sem janela listável) é transmitido pelo monitor dele: capturar a janela
 /// de um jogo em tela cheia costuma dar imagem preta ou congelada.
 fn source_for(source: &PickerSource) -> Source {
@@ -52,13 +44,7 @@ fn source_for(source: &PickerSource) -> Source {
         SourceKind::Screen => Source::Monitor(source.monitor),
         SourceKind::Game => Source::Monitor(primary_monitor()),
         SourceKind::Window if source.fullscreen && source.game => {
-            let monitor = window_info(source.hwnd).ok().and_then(|geometry| {
-                list_monitors()
-                    .into_iter()
-                    .find(|m| m.rect == geometry.monitor)
-                    .map(|m| m.index)
-            });
-            Source::Monitor(monitor.unwrap_or_else(primary_monitor))
+            Source::Monitor(monitor_of(source.hwnd).unwrap_or_else(primary_monitor))
         }
         SourceKind::Window => Source::Window(source.hwnd),
     }
@@ -91,6 +77,7 @@ fn capture_of(source: &PickerSource) -> Capture {
         } else {
             String::new()
         },
+        id: source.id.clone(),
     }
 }
 
@@ -173,23 +160,19 @@ pub enum Front {
 }
 
 /// Procura o que o atalho de transmitir põe no ar: a janela em que a pessoa está (a que estava na
-/// frente no toque) ou o jogo aberto. Um jogo minimizado volta para a tela, como na escolha.
+/// frente no toque) ou o jogo aberto. Só procura: a janela minimizada volta para a tela quando a
+/// captura começa (`source::ready`), não aqui (com a live no ar, o atalho pode só encerrar).
 /// `only`: nos testes, as únicas janelas que entram na conta (as que o teste indicou); as de
 /// verdade de quem usa o computador ficam de fora. Levanta a lista de janelas: chamar fora da
 /// thread que desenha.
 pub fn front_capture(front: Option<(isize, u32)>, only: Option<&[isize]>) -> Front {
     let sources = listed(only);
     match shortcut_source(&sources, front) {
-        Ok((source, open_game)) => {
-            if source.minimized && source.kind == SourceKind::Window {
-                sources::restore(source.hwnd);
-            }
-            Front::Live {
-                title: source.title.clone(),
-                capture: capture_of(source),
-                open_game,
-            }
-        }
+        Ok((source, open_game)) => Front::Live {
+            title: source.title.clone(),
+            capture: capture_of(source),
+            open_game,
+        },
         Err(games) => Front::Pick { games },
     }
 }
@@ -222,8 +205,6 @@ impl Picker {
                     screen: source.kind == SourceKind::Screen,
                     game: source.game,
                     capture: capture_of(source),
-                    restore: (source.minimized && source.kind == SourceKind::Window)
-                        .then_some(source.hwnd),
                 })
                 .collect();
             let _ = tx.send(items);
@@ -278,9 +259,8 @@ impl Picker {
                             ui.add_space(4.0);
                             for item in items.iter().filter(|item| item.screen == screens) {
                                 if row(ui, item) {
-                                    if let Some(window) = item.restore {
-                                        sources::restore(window);
-                                    }
+                                    // A janela minimizada volta para a tela quando a captura
+                                    // começa (`source::ready`).
                                     choice = Some(Choice::Start(item.capture.clone()));
                                 }
                             }

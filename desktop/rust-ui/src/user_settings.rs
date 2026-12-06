@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use egui::{Align2, Color32, CursorIcon, Key, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, Rect, Sense, Ui, pos2, vec2};
 use lucide_icons::Icon;
 use nimbo_core::community::{CustomStatus, Snapshot};
 use nimbo_core::presence::IDLE_MINUTES;
@@ -13,10 +13,12 @@ use nimbo_core::profile::{self, ABOUT_MAX, ACCENTS, NICKNAME_MAX};
 
 use crate::card;
 use crate::images::Images;
+use crate::listen::Key;
 use crate::ops::Op;
 use crate::prefs::{Prefs, StreamAudio, ZOOMS};
 use crate::shortcuts::{self, Shortcut};
 use crate::theme;
+use crate::typed;
 use crate::widgets::{
     Kind, button_at, button_width, icon, icon_button_at, photo, switch, text_field,
 };
@@ -72,7 +74,7 @@ pub struct Device<'a> {
     pub live: bool,
     /// Atalhos que não deu para pôr para valer, com o motivo.
     pub problems: &'a BTreeMap<Shortcut, &'static str>,
-    /// Atalhos que o app só escuta, porque outro programa também usa a tecla.
+    /// Atalhos que o app só escuta: a tecla continua valendo nos outros programas.
     pub shared: &'a BTreeSet<Shortcut>,
     /// A tecla de um atalho gravado agora, que ainda está apertada: quem chama segura os atalhos
     /// até ela ser solta.
@@ -767,52 +769,60 @@ impl UserSettings {
     }
 
     /// Atalhos globais: cada ação com a sua combinação. Clicar no botão começa a gravar; a próxima
-    /// combinação apertada vira o atalho (Esc ou clicar fora desiste). Vale na hora.
+    /// tecla apertada, sozinha ou com Ctrl, Alt e Shift, vira o atalho (Esc ou clicar fora
+    /// desiste). Vale na hora.
     fn shortcuts(&mut self, ui: &mut Ui, device: &mut Device<'_>, event: &mut Option<Event>) {
         const PAD: f32 = 14.0;
         const KEY: egui::Vec2 = vec2(168.0, 34.0);
         const CLEAR: f32 = 32.0;
+        const LISTENED: &str =
+            "O Nimbo só escuta essa tecla: ela continua valendo nos outros programas.";
+        const LISTENED_TYPING: &str = "O Nimbo só escuta essa tecla: ela continua valendo nos outros \
+             programas. É tecla de escrever: o atalho dispara também quando você digita.";
         let width = ui.available_width().min(COLUMN);
         ui.set_max_width(width);
         note(
             ui,
             "Valem com o Nimbo atrás de outro programa, até de um jogo em tela cheia. Clique no botão \
-             de uma ação e aperte a combinação: Ctrl ou Alt (com Shift, se quiser) e uma tecla, ou uma \
-             tecla de função sozinha.",
+             de uma ação e aperte a tecla que quiser, sozinha ou com Ctrl, Alt e Shift: qualquer tecla \
+             do teclado serve, menos a tecla Windows. Esc desiste.",
         );
         ui.add_space(12.0);
-        // Gravando: as teclas são do atalho, não da janela (Esc não fecha, Tab não muda o foco).
+        // Gravando: as teclas são do atalho, não da janela (Esc não fecha, Tab não muda o foco). Elas
+        // vêm da mensagem do Windows à janela (`typed.rs`), que conhece o teclado inteiro; Ctrl, Alt
+        // e Shift continuam chegando à interface, para o "Ctrl + …" do botão.
         let mut modifiers = egui::Modifiers::NONE;
         if let Some(action) = self.recording {
-            let (focused, pressed) = ui.input_mut(|input| {
-                let mut pressed = Vec::new();
-                input.events.retain(|event| match event {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: held,
-                        ..
-                    } => {
-                        pressed.push((*key, *held));
-                        false
-                    }
-                    egui::Event::Key { .. } => false,
-                    _ => true,
-                });
+            let focused = ui.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Key { .. }));
                 modifiers = input.modifiers;
-                (input.focused, pressed)
+                input.focused
             });
-            for (key, held) in pressed {
-                if key == Key::Escape {
+            let (escape, print_screen) = (Key::named("Escape"), Key::named("PrintScreen"));
+            let typed = typed::take();
+            for (at, pressed) in typed.iter().enumerate() {
+                // O Print Screen só chega à janela quando é solto: é aí que ele vira o atalho. As
+                // outras teclas valem ao apertar.
+                let on_release = Some(pressed.key) == print_screen;
+                if pressed.down == on_release {
+                    continue;
+                }
+                if Some(pressed.key) == escape {
                     self.recording = None;
                     break;
                 }
-                match shortcuts::read_key(key, held) {
+                match shortcuts::read_key(pressed) {
                     Ok(keys) => {
                         // A tecla ainda está no fundo: os atalhos só voltam quando ela for solta
                         // (senão o atalho novo dispararia pela repetição do teclado).
-                        *device.recorded = Some(key);
+                        let released = typed[at + 1..]
+                            .iter()
+                            .any(|later| later.key == pressed.key && !later.down);
+                        if pressed.down && !released {
+                            *device.recorded = Some(pressed.key);
+                        }
                         if let Some(other) = device.prefs.set_shortcut(action, Some(keys)) {
                             *event = Some(Event::Notice(format!(
                                 "{} ficou sem atalho: a combinação agora é de {}.",
@@ -855,12 +865,13 @@ impl UserSettings {
                 room,
             );
             let bad = !problem.is_empty();
-            // Embaixo da ação: por que o atalho não vale, ou que ele vale nos dois programas.
+            // Embaixo da ação: por que o atalho não vale, ou que o Nimbo só escuta a tecla.
             let (remark, tone) = if bad {
                 (problem, theme::DANGER)
             } else if !on && keys.is_some() && device.shared.contains(&action) {
+                let typing = keys.as_deref().is_some_and(shortcuts::fires_while_typing);
                 (
-                    "Outro programa também usa essa tecla: ela vale nos dois.",
+                    if typing { LISTENED_TYPING } else { LISTENED },
                     theme::MUTED,
                 )
             } else {
@@ -980,11 +991,13 @@ impl UserSettings {
         ui.add_space(4.0);
         note(
             ui,
-            "A combinação escolhida deixa de chegar aos outros programas enquanto o Nimbo estiver \
-             aberto: escolha uma que você não use no jogo. Quando o Windows não deixa o Nimbo ficar \
-             com ela (o F12, ou uma que outro programa já pegou), ela vale nos dois; nesse caso, com \
-             um programa aberto como administrador na frente, o Nimbo não recebe a tecla. Os atalhos \
-             ficam guardados neste aparelho.",
+            "Combinação com Ctrl ou Alt e tecla de função ficam só com o Nimbo enquanto ele estiver \
+             aberto, sem chegar aos outros programas: escolha uma que você não use no jogo. Tecla \
+             sozinha (uma letra, o Num Lock), combinação que quase todo programa usa (Ctrl+C, Alt+F4) \
+             e as que o Windows não deixa pegar (o F12, ou uma que outro programa já pegou) o Nimbo \
+             só escuta: valem nele e continuam valendo nos outros programas; com um programa aberto \
+             como administrador na frente, o Nimbo não recebe essas teclas. Os atalhos ficam \
+             guardados neste aparelho.",
         );
         ui.add_space(8.0);
     }
