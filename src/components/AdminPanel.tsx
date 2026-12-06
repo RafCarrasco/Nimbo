@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { NetworkSettings } from './NetworkSettings';
+import { ServerAdmin } from './ServerAdmin';
 import {
   approveMember,
   assignRole,
@@ -42,7 +43,9 @@ import {
   sortCategories,
   sortChannels,
 } from '../community';
+import { useAccount } from '../hooks/useAccount';
 import { useServer } from '../hooks/useServer';
+import { setCreator, watchCreators } from '../servers';
 import { usePeople, type CommunityData } from '../hooks/useCommunity';
 import type { SettingsTarget } from './ChannelSettings';
 import { RoleEditor } from './RoleEditor';
@@ -50,7 +53,7 @@ import { GroupAdmin } from './GroupAdmin';
 import { useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
 
-export type AdminTab = 'members' | 'requests' | 'roles' | 'channels' | 'network' | 'group';
+export type AdminTab = 'members' | 'requests' | 'roles' | 'channels' | 'network' | 'group' | 'server';
 type Tab = AdminTab;
 const nameRule = (v: string) =>
   v.trim().length < 2 || v.trim().length > 32 ? 'Use de 2 a 32 caracteres.' : '';
@@ -76,7 +79,14 @@ export function AdminPanel({
   const server = useServer();
   const owner = data.roles[uid] === 'owner';
   const staff = isStaff(data.roles[uid] || 'member');
-  const network = owner || Boolean(data.netAdmins[uid]);
+  // A rede (TURN) e quem pode criar servidores são do Nimbo inteiro: quem decide é a dona do Nimbo, não
+  // o dono de cada servidor.
+  const { nimboOwner } = useAccount();
+  const network = nimboOwner || Boolean(data.netAdmins[uid]);
+  const [creators, setCreators] = useState<Record<string, true>>({});
+  useEffect(() => {
+    if (nimboOwner) return watchCreators(setCreators);
+  }, [nimboOwner]);
   // Quem cuida de algum cargo sem ser o proprietário: vê só o painel dos grupos dele.
   const managed = owner ? [] : Object.keys(data.managers[uid] || {}).filter((roleId) => data.roleDefs[roleId]);
   const manager = managed.length > 0;
@@ -129,6 +139,7 @@ export function AdminPanel({
     ...(owner ? ([['roles', 'Cargos']] as Array<[Tab, string]>) : []),
     ...(staff ? ([['channels', 'Canais']] as Array<[Tab, string]>) : []),
     ...(network ? ([['network', 'Rede']] as Array<[Tab, string]>) : []),
+    ...(owner ? ([['server', 'Servidor']] as Array<[Tab, string]>) : []),
   ];
   const roleEntries = Object.entries(data.roleDefs).sort((a, b) => a[1].createdAt - b[1].createdAt);
   const nameOfMember = (id: string) =>
@@ -353,7 +364,24 @@ export function AdminPanel({
                     </button>
                   </>
                 )}
-                {id !== uid && data.avatars[id] && (
+                {nimboOwner && id !== uid && (
+                  <label className="creator-toggle" title="Deixa esta pessoa criar até 3 servidores próprios">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(creators[id])}
+                      disabled={busy !== ''}
+                      onChange={(e) =>
+                        void run(
+                          'creator:' + id,
+                          () => setCreator(id, e.target.checked),
+                          e.target.checked ? `${name} pode criar servidores` : `${name} não pode mais criar servidores`,
+                        )
+                      }
+                    />
+                    Cria servidores
+                  </label>
+                )}
+                {nimboOwner && id !== uid && data.avatars[id] && (
                   <button
                     className="icon-button"
                     title="Remover foto"
@@ -396,7 +424,9 @@ export function AdminPanel({
         </div>
       )}
 
-      {tab === 'network' && network && <NetworkSettings uid={uid} owner={owner} data={data} />}
+      {tab === 'network' && network && <NetworkSettings uid={uid} owner={nimboOwner} data={data} />}
+
+      {tab === 'server' && owner && <ServerAdmin uid={uid} />}
 
       {tab === 'roles' && owner && (
         <RoleEditor
