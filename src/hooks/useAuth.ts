@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { completeGoogleRedirect, observeUser, signInDevUser } from '../session';
-import { rememberInvite, requestAccessWith, watchApproval, watchOne } from '../community';
+import { proveMembership, rememberInvite, requestAccessWith, watchApproval, watchOne } from '../community';
 import { errorMessage } from '../lib/errors';
 import type { Server } from '../lib/paths';
 import { reloadIfOutdated } from '../lib/version';
@@ -49,10 +49,20 @@ export function useAuth(server: Server): AuthState {
   useEffect(() => {
     if (!uid) return;
     let requested = false;
-    return watchApproval(
+    let live = true;
+    const stop = watchApproval(
       server,
       uid,
       (value) => {
+        if (value) {
+          // Aprovada: antes de abrir a comunidade, a conta aponta o servidor que prova que ela é membro do
+          // Nimbo. Sem isso o banco recusa perfis, fotos e presença.
+          void proveMembership(server, uid).then(
+            () => live && setApproval({ uid, value }),
+            (e) => live && setError(errorMessage(e)),
+          );
+          return;
+        }
         setApproval({ uid, value });
         // Só registra a solicitação quando ainda não aprovado, para não recriá-la a cada login.
         if (!value && !requested && email) {
@@ -67,6 +77,10 @@ export function useAuth(server: Server): AuthState {
       // aberta: havendo versão nova publicada, recarrega para pegá-la em vez de mostrar o erro.
       (e) => void reloadIfOutdated().then((reloaded) => reloaded || setError(errorMessage(e))),
     );
+    return () => {
+      live = false;
+      stop();
+    };
   }, [server, uid, email, name, invite]);
 
   return {

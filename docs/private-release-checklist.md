@@ -5,7 +5,7 @@ O código de login e autorização está na branch `feat/private-community-live-
 Para abrir a comunidade com segurança:
 1. Ativar Email/Password no Firebase Authentication.
 2. Cadastrar a conta de proprietário no app de testes.
-3. Usando o console administrativo Firebase, marcar `community/approved/<UID>` como `true` e `community/roles/<UID>` como `owner`.
+3. Usando o console administrativo Firebase, crie, no servidor `nimbo`, `servers/nimbo/meta` (`name`, `createdBy: <UID>`, `createdAt`), `servers/nimbo/approved/<UID> = true` e `servers/nimbo/roles/<UID> = "owner"`; e, fora dele, `platform/owner/<UID> = true`, `userServers/<UID>/nimbo` (um número) e `memberOf/<UID> = "nimbo"`.
 4. Aplicar as regras da branch ao Realtime Database **somente junto de uma atualização do aplicativo**. As regras bloqueiam o app público antigo, que ainda usa autenticação anônima.
 5. Testar usuário desconhecido, usuário aguardando aprovação, membro aprovado, administrador e proprietário.
 6. Validar remoção de aprovação, entrada nos canais e leitura direta do RTDB via SDK.
