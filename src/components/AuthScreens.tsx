@@ -1,13 +1,10 @@
 import { useState } from 'react';
-import { Clock, LoaderCircle, Plus } from 'lucide-react';
+import { Clock, LoaderCircle } from 'lucide-react';
 import { googleCredentialForDesktop, signInGoogle, signOutAccount } from '../session';
-import { parseInvite, type Invite } from '../community';
 import { desktop } from '../desktop';
-import { useAccount } from '../hooks/useAccount';
 import { errorMessage } from '../lib/errors';
 import { NicknameForm } from './Modals';
 import { DownloadApp } from './DownloadApp';
-import { CreateServer } from './ServerRail';
 
 function Gate({ children }: { children: React.ReactNode }) {
   return (
@@ -82,7 +79,7 @@ export function LoginScreen({ error }: { error: string }) {
           </button>
         </small>
       )}
-      <small className="muted">Para entrar em um servidor você precisa de um link de convite.</small>
+      <small className="muted">Conta nova passa pela aprovação de um administrador do Nimbo.</small>
       {(message || error) && <p className="field-error">{message || error}</p>}
       <DownloadApp />
     </Gate>
@@ -90,83 +87,34 @@ export function LoginScreen({ error }: { error: string }) {
 }
 
 /**
- * Quem entrou com o Google e não está em nenhum servidor: entra por um convite (o do link que abriu, ou
- * um colado aqui) e espera a aprovação; quem o dono do Nimbo liberou também pode criar o próprio servidor.
- * `state`: o que aconteceu com o convite em mãos.
+ * Quem entrou com o Google e ainda não é do Nimbo: o pedido de entrada já foi feito e a conta espera um
+ * administrador do Nimbo aprovar. Até lá não usa o app. `invited`: abriu um link de convite de servidor.
  */
-export function JoinScreen({
-  uid,
-  email,
-  state,
-  onInvite,
-}: {
-  uid: string;
-  email: string;
-  state: 'none' | 'sending' | 'sent' | 'refused';
-  onInvite: (invite: Invite) => void;
-}) {
-  const account = useAccount();
-  const [text, setText] = useState('');
-  const [message, setMessage] = useState('');
-  const [creating, setCreating] = useState(false);
+export function WaitingScreen({ email, refused, invited }: { email: string; refused: boolean; invited: boolean }) {
   return (
     <Gate>
-      <h1>{state === 'sent' ? 'Quase lá' : 'Entre em um servidor'}</h1>
-      {state === 'sent' || state === 'sending' ? (
+      <h1>{refused ? 'Entrada recusada' : 'Quase lá'}</h1>
+      {refused ? (
+        <p className="muted">
+          Um administrador do Nimbo recusou a entrada desta conta. Se foi engano, fale com quem te chamou para o Nimbo.
+        </p>
+      ) : (
         <div className="pending">
-          {state === 'sent' ? <Clock size={20} /> : <LoaderCircle size={20} className="spin" />}
+          <Clock size={20} />
           <div>
-            <strong>{state === 'sent' ? 'Aguardando aprovação' : 'Enviando o pedido…'}</strong>
+            <strong>Aguardando aprovação</strong>
             <span className="muted">
-              {state === 'sent'
-                ? 'Seu pedido foi enviado para quem cuida do servidor do convite. Esta tela atualiza sozinha quando aprovarem.'
-                : 'Conferindo o convite.'}
+              Seu pedido para entrar no Nimbo foi enviado. Esta tela atualiza sozinha quando um administrador aprovar.
+              {invited ? ' O convite que você abriu fica guardado: aprovada, você já entra no servidor.' : ''}
             </span>
           </div>
         </div>
-      ) : (
-        <p className="muted">
-          {state === 'refused'
-            ? 'Este convite não vale mais, ou esta conta não pode entrar por ele. Peça um link novo a quem cuida do servidor.'
-            : 'No Nimbo se entra por convite. Cole aqui o link que você recebeu de quem cuida do servidor.'}
-        </p>
-      )}
-      <form
-        className="join-form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const invite = parseInvite(text);
-          if (!invite) return setMessage('Não parece um link de convite do Nimbo. Confira e cole de novo.');
-          setMessage('');
-          setText('');
-          onInvite(invite);
-        }}
-      >
-        <input
-          value={text}
-          placeholder={state === 'sent' ? 'Tem outro convite? Cole o link' : 'Cole o link do convite'}
-          aria-label="Link do convite"
-          onChange={(e) => {
-            setText(e.target.value);
-            setMessage('');
-          }}
-        />
-        <button className="button primary" disabled={!text.trim()}>
-          Entrar
-        </button>
-      </form>
-      {message && <p className="field-error">{message}</p>}
-      {account.creator && account.createLeft > 0 && (
-        <button className="button ghost" onClick={() => setCreating(true)}>
-          <Plus size={16} /> Criar meu servidor
-        </button>
       )}
       <small className="muted">{email}</small>
       <button className="button ghost" onClick={() => void signOutAccount()}>
         Usar outra conta
       </button>
       <DownloadApp />
-      {creating && <CreateServer uid={uid} onClose={() => setCreating(false)} onCreated={account.open} />}
     </Gate>
   );
 }

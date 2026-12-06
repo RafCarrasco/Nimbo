@@ -39,6 +39,12 @@ const letIn = (uid, extra = {}) => nimbo({ ['approved/' + uid]: true, ['/userSer
 const putOut = (uid, extra = {}) =>
   nimbo({ ['approved/' + uid]: null, ['/userServers/' + uid + '/nimbo']: null, ...extra });
 
+// Põe contas no Nimbo (platform/members), como um administrador do Nimbo faria ao aprovar o pedido delas.
+const enroll = (...uids) =>
+  env.withSecurityRulesDisabled((ctx) =>
+    update(ref(ctx.database(), 'platform/members'), Object.fromEntries(uids.map((uid) => [uid, true]))),
+  );
+
 before(async () => {
   const [host, port] = (process.env.FIREBASE_DATABASE_EMULATOR_HOST || '127.0.0.1:9000').split(':');
   env = await initializeTestEnvironment({
@@ -182,7 +188,15 @@ beforeEach(async () => {
       },
       // O dono do Nimbo (a plataforma) é o `owner`, que também é o dono do servidor `nimbo`.
       // `dona` e `criador` podem criar servidores; a `dona` já ocupa uma das 3 posições dela.
-      platform: { owner: { owner: true }, creators: { dona: true, criador: true } },
+      // Membros do Nimbo: quem está em algum servidor, e `criador` e `solto` (em nenhum). `pending` e
+      // `novato` não são; `zelador` é administrador do Nimbo.
+      platform: {
+        owner: { owner: true },
+        creators: { dona: true, criador: true },
+        admins: { zelador: true },
+        members: Object.fromEntries([...NIMBO, 'dona', 'viz', 'criador', 'solto', 'zelador'].map((uid) => [uid, true])),
+        requests: { novato: { email: 'novato@example.com', createdAt: 1, name: 'Novato' } },
+      },
       ownedServers: { dona: { 0: VIZINHO } },
       serverIndex: {
         nimbo: { name: 'Nimbo', createdBy: 'owner', createdAt: 1 },
@@ -228,6 +242,7 @@ describe('autenticação e aprovação', () => {
     await assertSucceeds(update(ref(owner()), letIn('pending')));
   });
   test('aprovar exige o pedido da pessoa: ninguém é posto num servidor sem pedir', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     await assertFails(update(ref(owner()), letIn('novo')));
     await assertSucceeds(
       set(ref(as('novo'), 'servers/nimbo/requests/novo'), { email: 'novo@example.com', createdAt: 2, invite: 'convite-nimbo-00001' }),
@@ -265,6 +280,7 @@ describe('autenticação e aprovação', () => {
 
 describe('solicitações', () => {
   test('usuário cria a própria solicitação com o próprio e-mail e um convite do servidor', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     const mine = { email: 'pending@example.com', createdAt: 2, invite: 'convite-nimbo-00001' };
     await assertSucceeds(set(ref(pending(), 'servers/nimbo/requests/pending'), mine));
     await assertFails(set(ref(pending(), 'servers/nimbo/requests/pending'), { ...mine, email: 'outro@example.com' }));
@@ -272,6 +288,7 @@ describe('solicitações', () => {
     await assertFails(set(ref(pending(), 'servers/nimbo/requests/pending'), { ...mine, role: 'owner' }));
   });
   test('sem convite não há pedido; o convite tem de existir neste servidor', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     const base = { email: 'pending@example.com', createdAt: 2 };
     const at = 'servers/nimbo/requests/pending';
     await assertFails(set(ref(pending(), at), base));
@@ -1166,6 +1183,7 @@ describe('convites e pedidos por cargo', () => {
     await assertFails(get(ref(as('porteiro'), 'servers/nimbo/roleInvites/faculdade')));
   });
   test('pedido com convite entra na fila do cargo; o cargo tem de ser o do convite', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     await assertSucceeds(ask('novo'));
     // Cargo diferente do convite, convite inexistente ou fila de outro cargo: recusado.
     await assertFails(set(ref(as('nova2'), 'servers/nimbo/requests/nova2'), request('nova2', { ...invited, roleId: 'faculdade' })));
@@ -1186,6 +1204,7 @@ describe('convites e pedidos por cargo', () => {
     await assertSucceeds(set(ref(as('nova2'), 'servers/nimbo/requests/nova2'), request('nova2', { invite: 'convite-nimbo-00001' })));
   });
   test('a fila de um cargo é lida só por quem aceita pedidos dele', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     await ask('novo');
     await assertSucceeds(get(ref(as('porteiro'), 'servers/nimbo/roleRequests/trampo')));
     await assertSucceeds(get(ref(as('gerente'), 'servers/nimbo/roleRequests/trampo')));
@@ -1200,6 +1219,7 @@ describe('convites e pedidos por cargo', () => {
     await assertFails(get(ref(as('nova2'), 'servers/nimbo/requests/novo')));
   });
   test('quem aceita pedidos aprova a pessoa só no cargo que ela pediu', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     await ask('novo');
     const approve = (extra = {}) =>
       letIn('novo', {
@@ -1238,6 +1258,7 @@ describe('convites e pedidos por cargo', () => {
     await assertFails(remove(ref(as('porteiro'), 'servers/nimbo/requests/pending')));
   });
   test('recusar: quem aceita pedidos do cargo apaga o pedido; a pessoa pode desistir', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     await ask('novo');
     const reject = { 'roleRequests/trampo/novo': null, 'requests/novo': null };
     await assertFails(update(ref(member(), 'servers/nimbo'), reject));
@@ -1267,6 +1288,7 @@ describe('convites e pedidos por cargo', () => {
 
 describe('banimento', () => {
   test('só o proprietário bane; banido não pede acesso nem é aprovado', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     await assertFails(set(ref(as('gerente'), 'servers/nimbo/banned/outro'), { at: 1 }));
     await assertFails(set(ref(admin(), 'servers/nimbo/banned/outro'), { at: 1 }));
     await assertFails(set(ref(owner(), 'servers/nimbo/banned/owner'), { at: 1 }));
@@ -1592,6 +1614,7 @@ describe('servidores', () => {
     await assertFails(get(ref(dona(), 'servers/nimbo/rooms/geral/streams')));
   });
   test('pedido de entrada: só em servidor que existe, e só com convite daquele servidor', async () => {
+    await enroll('pending', 'novo', 'nova', 'nova2', 'nova3', 'banido');
     const fantasma = 'servers/-Nfantasma0000000000';
     await assertFails(set(ref(as('novo'), fantasma + '/requests/novo'), request('novo')));
     await assertFails(set(ref(as('novo'), fantasma + '/approved/novo'), true));
@@ -1682,31 +1705,34 @@ describe('membro do Nimbo (memberOf) e o que é da plataforma', () => {
     await assertFails(get(ref(pending(), 'platform/turn')));
     await assertFails(set(ref(pending(), 'presence/pending/sessions/s1'), true));
   });
-  test('aprovada, a conta só vira membro do Nimbo depois de apontar o servidor', async () => {
-    await assertSucceeds(update(ref(owner()), letIn('pending')));
+  test('estar aprovada num servidor, ou apontar para ele, não torna a conta membro do Nimbo', async () => {
+    await env.withSecurityRulesDisabled((ctx) => update(ref(ctx.database()), letIn('pending')));
+    await assertSucceeds(set(ref(pending(), 'memberOf/pending'), 'nimbo'));
     await assertFails(get(ref(pending(), 'profiles/member')));
     await assertFails(set(ref(pending(), 'profiles/pending'), profile));
-    await assertSucceeds(set(ref(pending(), 'memberOf/pending'), 'nimbo'));
+    await assertFails(set(ref(pending(), 'presence/pending/sessions/s1'), true));
+    await assertFails(get(ref(pending(), 'platform/turn')));
+    await assertFails(get(ref(pending(), 'platform/members')));
+    await enroll('pending');
     await assertSucceeds(get(ref(pending(), 'profiles/member')));
     await assertSucceeds(set(ref(pending(), 'profiles/pending'), profile));
     await assertSucceeds(set(ref(pending(), 'presence/pending/sessions/s1'), true));
     await assertSucceeds(get(ref(pending(), 'platform/turn')));
   });
-  test('quem sai do servidor que apontava deixa de ser membro do Nimbo na hora', async () => {
-    await assertSucceeds(get(ref(as('outro'), 'profiles/member')));
+  test('sair de um servidor não tira do Nimbo; tirado do Nimbo pelo dono, perde o que é da plataforma', async () => {
     await assertSucceeds(update(ref(owner()), putOut('outro')));
-    // memberOf/outro continua dizendo `nimbo`, mas a aprovação é conferida a cada leitura.
+    await assertSucceeds(get(ref(as('outro'), 'profiles/member')));
+    await assertSucceeds(get(ref(as('outro'), 'platform/members')));
+    await assertFails(remove(ref(as('zelador'), 'platform/members/outro')));
+    await assertFails(remove(ref(as('outro'), 'platform/members/outro')));
+    await assertFails(remove(ref(owner(), 'platform/members/owner')));
+    await assertSucceeds(remove(ref(owner(), 'platform/members/outro')));
     await assertFails(get(ref(as('outro'), 'profiles/member')));
     await assertFails(get(ref(as('outro'), 'avatars/member')));
     await assertFails(get(ref(as('outro'), 'presence/member')));
     await assertFails(get(ref(as('outro'), 'platform/turn')));
     await assertFails(set(ref(as('outro'), 'profiles/outro'), profile));
     await assertFails(set(ref(as('outro'), 'presence/outro/sessions/s1'), true));
-    // Quem está em dois servidores e sai de um continua membro pelo outro, depois de apontar para ele.
-    await assertSucceeds(update(ref(owner()), putOut('member')));
-    await assertFails(get(ref(member(), 'profiles/outro')));
-    await assertSucceeds(set(ref(member(), 'memberOf/member'), VIZINHO));
-    await assertSucceeds(get(ref(member(), 'profiles/outro')));
   });
   test('membro de qualquer servidor lê perfil, foto e presença de um id conhecido', async () => {
     await assertSucceeds(get(ref(as('viz'), 'profiles/member')));
@@ -1900,8 +1926,8 @@ describe('criar, renomear, apagar e sair de um servidor', () => {
     await assertFails(update(ref(owner()), deletion('nimbo')));
     await assertFails(remove(ref(owner(), 'servers/nimbo')));
     await assertSucceeds(update(ref(dona()), deletion(VIZINHO, { 'ownedServers/dona/0': null })));
-    // Quem só estava nele deixa de ser membro do Nimbo; quem estava em outro continua.
-    await assertFails(get(ref(as('viz'), 'profiles/member')));
+    // Quem só estava nele continua membro do Nimbo: isso não depende de servidor.
+    await assertSucceeds(get(ref(as('viz'), 'profiles/member')));
     await assertSucceeds(get(ref(member(), 'profiles/outro')));
     // A entrada que sobrou na lista de cada conta, a própria conta limpa.
     await assertSucceeds(remove(ref(member(), 'userServers/member/' + VIZINHO)));
@@ -1939,9 +1965,6 @@ describe('criar, renomear, apagar e sair de um servidor', () => {
   test('servidor novo funciona como os outros, e só para quem está nele', async () => {
     await assertSucceeds(create('criador'));
     const N = 'servers/' + NOVO;
-    // Criar o servidor é o que torna a conta membro do Nimbo: ela aponta para ele.
-    await assertFails(get(ref(as('criador'), 'profiles/member')));
-    await assertSucceeds(set(ref(as('criador'), 'memberOf/criador'), NOVO));
     await assertSucceeds(get(ref(as('criador'), 'profiles/member')));
     await assertSucceeds(set(ref(as('criador'), 'profiles/criador'), { displayName: 'Criador', createdAt: 1, updatedAt: 1 }));
     // O dono faz o que um dono faz; os canais que já vêm com o Nimbo existem.
@@ -1956,5 +1979,125 @@ describe('criar, renomear, apagar e sair de um servidor', () => {
     }
     // Quem pede a entrada precisa de convite (fora do nimbo), e quem aprova é o dono do servidor.
     await assertFails(set(ref(member(), N + '/requests/member'), { email: 'member@example.com', createdAt: 2 }));
+  });
+});
+
+// Entrar no Nimbo: a conta pede, um administrador do Nimbo aprova ou recusa. Só membro do Nimbo usa o app.
+describe('entrar no Nimbo: pedido, aprovação e administradores do Nimbo', () => {
+  const zelador = () => as('zelador');
+  const novato = () => as('novato');
+  const pedido = (uid, extra = {}) => ({ email: uid + '@example.com', createdAt: 5, ...extra });
+  const aprovar = (uid) => ({ ['platform/members/' + uid]: true, ['platform/requests/' + uid]: null });
+  const recusar = (uid) => ({ ['platform/refused/' + uid]: true, ['platform/requests/' + uid]: null });
+  test('a conta faz o próprio pedido, com o próprio e-mail; só administrador do Nimbo lê a fila', async () => {
+    await assertSucceeds(set(ref(as('chegou'), 'platform/requests/chegou'), pedido('chegou', { name: 'Chegou' })));
+    await assertSucceeds(get(ref(as('chegou'), 'platform/requests/chegou')));
+    await assertFails(set(ref(as('chegou'), 'platform/requests/chegou'), pedido('outra')));
+    await assertFails(set(ref(as('chegou'), 'platform/requests/outra'), pedido('outra')));
+    await assertFails(set(ref(as('chegou'), 'platform/requests/chegou'), pedido('chegou', { admin: true })));
+    await assertFails(set(ref(as('chegou'), 'platform/requests/chegou'), pedido('chegou', { createdAt: Date.now() + 9e6 })));
+    await assertFails(set(ref(as('chegou'), 'platform/requests/chegou'), { email: 'chegou@example.com' }));
+    await assertFails(set(ref(as('chegou', 'password'), 'platform/requests/chegou'), pedido('chegou')));
+    // Quem já é membro não pede de novo.
+    await assertFails(set(ref(member(), 'platform/requests/member'), pedido('member')));
+    await assertFails(get(ref(as('chegou'), 'platform/requests')));
+    await assertFails(get(ref(as('chegou'), 'platform/requests/novato')));
+    await assertFails(get(ref(member(), 'platform/requests')));
+    await assertFails(get(ref(dona(), 'platform/requests')));
+    await assertSucceeds(get(ref(zelador(), 'platform/requests')));
+    await assertSucceeds(get(ref(owner(), 'platform/requests')));
+    // Desistir: a própria conta apaga o pedido.
+    await assertSucceeds(remove(ref(as('chegou'), 'platform/requests/chegou')));
+  });
+  test('ninguém se põe no Nimbo; administrador do Nimbo aprova só quem pediu', async () => {
+    await assertFails(set(ref(novato(), 'platform/members/novato'), true));
+    await assertFails(update(ref(novato()), aprovar('novato')));
+    await assertFails(update(ref(member()), aprovar('novato')));
+    await assertFails(update(ref(admin()), aprovar('novato')));
+    await assertFails(update(ref(dona()), aprovar('novato')));
+    await assertFails(set(ref(zelador(), 'platform/members/semPedido'), true));
+    await assertFails(set(ref(owner(), 'platform/members/semPedido'), true));
+    await assertFails(set(ref(zelador(), 'platform/members/novato'), 'sim'));
+    await assertFails(get(ref(novato(), 'profiles/member')));
+    await assertSucceeds(update(ref(zelador()), aprovar('novato')));
+    await assertSucceeds(get(ref(novato(), 'platform/members/novato')));
+    await assertSucceeds(get(ref(novato(), 'profiles/member')));
+    await assertSucceeds(get(ref(novato(), 'platform/members')));
+    // O dono do Nimbo também aprova.
+    await assertSucceeds(set(ref(as('chegou'), 'platform/requests/chegou'), pedido('chegou')));
+    await assertSucceeds(update(ref(owner()), aprovar('chegou')));
+  });
+  test('recusado não pede de novo até um administrador do Nimbo desfazer', async () => {
+    await assertFails(update(ref(member()), recusar('novato')));
+    await assertFails(set(ref(novato(), 'platform/refused/novato'), true));
+    await assertSucceeds(update(ref(zelador()), recusar('novato')));
+    await assertSucceeds(get(ref(novato(), 'platform/refused/novato')));
+    await assertFails(get(ref(novato(), 'platform/refused')));
+    await assertFails(set(ref(novato(), 'platform/requests/novato'), pedido('novato')));
+    await assertFails(remove(ref(novato(), 'platform/refused/novato')));
+    await assertSucceeds(get(ref(zelador(), 'platform/refused')));
+    await assertSucceeds(remove(ref(zelador(), 'platform/refused/novato')));
+    await assertSucceeds(set(ref(novato(), 'platform/requests/novato'), pedido('novato')));
+  });
+  test('só o dono do Nimbo nomeia administradores; eles não enxergam os servidores dos outros', async () => {
+    await assertFails(set(ref(zelador(), 'platform/admins/member'), true));
+    await assertFails(set(ref(member(), 'platform/admins/member'), true));
+    await assertFails(get(ref(zelador(), 'platform/admins')));
+    await assertSucceeds(get(ref(zelador(), 'platform/admins/zelador')));
+    await assertFails(get(ref(member(), 'platform/admins/zelador')));
+    await assertSucceeds(get(ref(owner(), 'platform/admins')));
+    await assertSucceeds(set(ref(owner(), 'platform/admins/member'), true));
+    await assertSucceeds(get(ref(member(), 'platform/requests')));
+    await assertSucceeds(remove(ref(owner(), 'platform/admins/member')));
+    await assertFails(get(ref(member(), 'platform/requests')));
+    await assertFails(get(ref(zelador(), 'serverIndex')));
+    await assertFails(get(ref(zelador(), VIZINHO_ROOT + '/approved')));
+    await assertFails(get(ref(zelador(), VIZINHO_ROOT + '/channels')));
+    await assertFails(get(ref(zelador(), 'servers/nimbo/roles')));
+    await assertFails(set(ref(zelador(), 'platform/owner/zelador'), true));
+    await assertFails(set(ref(zelador(), 'platform/creators/zelador'), true));
+  });
+});
+
+// Convite do servidor: membro do Nimbo entra direto, sem aprovação. Convite de cargo continua com pedido.
+describe('convite do servidor entra direto', () => {
+  const CODE = 'convite-nimbo-00001';
+  const entrar = (uid, code = CODE, extra = {}) =>
+    nimbo({ ['approved/' + uid]: true, ['joinedBy/' + uid]: code, ['/userServers/' + uid + '/nimbo']: 1, ...extra });
+  test('membro do Nimbo entra com o convite do servidor; sem convite válido, não', async () => {
+    const solto = as('solto');
+    await assertFails(update(ref(solto), letIn('solto')));
+    await assertFails(update(ref(solto), entrar('solto', 'nao-existe-00000')));
+    await assertFails(update(ref(solto), entrar('solto', 'convite-trampo-0001')));
+    await assertFails(update(ref(solto), entrar('solto', 'convite-viz-serv-001')));
+    await assertFails(update(ref(solto), entrar('solto', 'nimbo/../x')));
+    await assertFails(update(ref(solto), entrar('solto', CODE, { 'roles/solto': 'admin' })));
+    await assertFails(update(ref(solto), entrar('solto', CODE, { 'roles/solto': 'owner' })));
+    await assertFails(update(ref(solto), nimbo({ 'approved/solto': true, 'joinedBy/solto': CODE })));
+    await assertFails(update(ref(solto), entrar('criador')));
+    await assertFails(update(ref(member()), entrar('solto')));
+    await assertFails(get(ref(solto, 'servers/nimbo/rooms/geral/members')));
+    await assertSucceeds(update(ref(solto), entrar('solto')));
+    await assertSucceeds(get(ref(solto, 'servers/nimbo/rooms/geral/members')));
+    await assertFails(get(ref(solto, 'servers/nimbo/joinedBy')));
+    await assertFails(get(ref(admin(), 'servers/nimbo/joinedBy')));
+    await assertSucceeds(get(ref(owner(), 'servers/nimbo/joinedBy')));
+  });
+  test('quem não é membro do Nimbo não entra nem pede entrada em servidor, mesmo com o link', async () => {
+    await assertFails(update(ref(as('novato')), entrar('novato')));
+    await assertFails(update(ref(pending()), entrar('pending')));
+    await assertFails(
+      set(ref(as('novato'), 'servers/nimbo/requests/novato'), { email: 'novato@example.com', createdAt: 2, invite: CODE }),
+    );
+    await assertFails(get(ref(as('novato'), 'servers/nimbo/rooms/geral/members')));
+  });
+  test('banido do servidor não entra pelo convite; convite apagado deixa de valer', async () => {
+    await env.withSecurityRulesDisabled((ctx) => set(ref(ctx.database(), 'servers/nimbo/banned/solto'), { at: 1 }));
+    await assertFails(update(ref(as('solto')), entrar('solto')));
+    await assertSucceeds(update(ref(as('criador')), entrar('criador')));
+    await env.withSecurityRulesDisabled((ctx) =>
+      update(ref(ctx.database(), 'servers/nimbo'), { 'banned/solto': null, ['invites/' + CODE]: null, serverInvite: null }),
+    );
+    await assertFails(update(ref(as('solto')), entrar('solto')));
   });
 });

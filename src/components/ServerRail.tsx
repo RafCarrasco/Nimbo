@@ -175,6 +175,9 @@ export function ServerRail({ uid }: { uid: string }) {
   const dialogs = useDialogs();
   const [creating, setCreating] = useState(false);
   const [menu, setMenu] = useState<{ at: MenuAt; target: ServerInfo } | null>(null);
+  // O servidor na tela (nenhum, com o Início aberto) e quantos pedidos de entrada no Nimbo esperam.
+  const shown = account.home ? '' : server.id;
+  const pending = account.nimboAdmin ? Object.keys(account.requests).filter((id) => !account.refusals[id]).length : 0;
 
   const leave = async (target: ServerInfo) => {
     const ok = await dialogs.confirm({
@@ -233,16 +236,27 @@ export function ServerRail({ uid }: { uid: string }) {
 
   return (
     <div className="server-rail" aria-label="Servidores">
+      <button
+        className={'server-button server-home' + (account.home ? ' active' : '')}
+        title="Início"
+        aria-label="Início"
+        aria-current={account.home}
+        onClick={account.goHome}
+      >
+        <img className="server-icon" src="/nimbo-icon-128.png" alt="" />
+        {pending > 0 && <span className="count-badge">{pending}</span>}
+      </button>
+      <span className="rail-divider" />
       {account.servers.map((item) => (
         <button
           key={item.id}
           className={
-            'server-button' + (item.id === server.id ? ' active' : '') + (item.id === account.call?.server ? ' in-call' : '')
+            'server-button' + (item.id === shown ? ' active' : '') + (item.id === account.call?.server ? ' in-call' : '')
           }
           title={item.id === account.call?.server ? `${item.name} · você está em ${account.call.name}` : item.name}
           aria-label={item.name}
-          aria-current={item.id === server.id}
-          onClick={() => item.id !== server.id && account.open(item.id)}
+          aria-current={item.id === shown}
+          onClick={() => item.id !== shown && account.open(item.id)}
           onContextMenu={(e) => setMenu({ at: menuAt(e), target: item })}
         >
           <ServerIcon id={item.id} name={item.name} icon={item.icon} />

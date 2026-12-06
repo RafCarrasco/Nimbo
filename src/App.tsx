@@ -29,7 +29,7 @@ import {
   type Status,
 } from './community';
 import { ServerProvider, useServer } from './hooks/useServer';
-import { useAccess, useAuth } from './hooks/useAuth';
+import { useAuth } from './hooks/useAuth';
 import {
   AccountProvider,
   useAccount,
@@ -43,7 +43,9 @@ import {
 } from './hooks/useAccount';
 import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
 import { LoaderCircle, Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
+import { Home } from './components/Home';
 import { useAutoIdle } from './hooks/useAutoIdle';
+import { useNimboAdmin, useNimboEntry } from './hooks/useNimbo';
 import { useLiveRoom } from './hooks/useLiveRoom';
 import { useRoomSounds } from './hooks/useRoomSounds';
 import { loadCaptureSettings, saveCaptureSettings, type StreamKind } from './live/capture';
@@ -65,7 +67,7 @@ import {
 } from './lib/liveAlerts';
 import { startShortcuts, whyPicker, type ShortcutAction } from './lib/shortcuts';
 import { playSound } from './lib/sounds';
-import { JoinScreen, LoadingScreen, LoginScreen, NicknameScreen } from './components/AuthScreens';
+import { WaitingScreen, LoadingScreen, LoginScreen, NicknameScreen } from './components/AuthScreens';
 import { Sidebar } from './components/Sidebar';
 import { ServerRail } from './components/ServerRail';
 import { DownloadApp } from './components/DownloadApp';
@@ -118,7 +120,13 @@ const NO_ROOM: Guard = async () => true;
 function Account({ uid, email, name }: { uid: string; email: string; name: string }) {
   const mine = useMyServers(uid);
   const rights = useAccountRights(uid);
+  // A conta no Nimbo: só membro (aprovado por um administrador do Nimbo) usa o app.
+  const nimbo = useNimboEntry(uid, email, name);
+  const member = nimbo.member === true;
+  const staffing = useNimboAdmin(uid, rights.nimboOwner, member);
   const [chosen, setChosen] = useState(startServer);
+  // Início aberto em vez de um servidor (quem não está em nenhum servidor também cai nele).
+  const [home, setHome] = useState(false);
   // O escolhido, se a conta está nele; senão o que já estava aberto (o escolhido acabou de ser criado e
   // ainda não chegou à lista); senão a comunidade do Nimbo; senão o primeiro da lista. Sem servidor
   // nenhum, o que aparece é a tela de entrar por convite.
@@ -130,13 +138,6 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
     mine.servers[0];
   opened.current = current?.id || '';
   const server = serverOf(current?.id || MAIN_SERVER);
-  const access = useAccess(server, uid, mine.loaded);
-  // Membro do Nimbo: aprovada em algum servidor. Enquanto a aprovação do servidor seguinte é consultada
-  // vale a última resposta, para a marca de online não piscar a cada troca.
-  const [member, setMember] = useState(false);
-  useEffect(() => {
-    if (access.approved !== null) setMember(access.approved);
-  }, [access.approved]);
   const own = useOwnPresence(uid, member);
   // O endereço acompanha o servidor aberto. O primeiro fica como veio: pode trazer um canal (?room=).
   const shown = useRef('');
@@ -157,81 +158,92 @@ function Account({ uid, email, name }: { uid: string; email: string; name: strin
     if (shown.current) history.replaceState(null, '', addressOf(server.id, callRoom));
     shown.current = server.id;
   }, [mine.loaded, server, callRoom]);
-  // Convite aberto (pelo link, ou colado na tela de entrada) para um servidor em que a conta ainda não
-  // está: o pedido de entrada vai para lá. Convite de cargo de um servidor em que ela já está é com a
-  // comunidade aberta (mais abaixo). `asked`: o que aconteceu com o pedido deste convite.
+  // Convite aberto (pelo link, ou colado no Início) para um servidor em que a conta ainda não está: com o
+  // convite do servidor ela entra direto; com o de um cargo, o pedido vai para quem cuida dele. Só membro
+  // do Nimbo usa convite: o de quem ainda espera aprovação fica guardado até lá. Convite de cargo de um
+  // servidor em que ela já está é com a comunidade aberta (mais abaixo).
   const toast = useToast();
   const [invite, setInvite] = useState(rememberInvite);
-  const [asked, setAsked] = useState<{ code: string; sent: boolean } | null>(null);
   const inside = mine.servers.some((s) => s.id === invite.server);
-  const alone = mine.servers.length === 0;
   useEffect(() => {
-    if (!mine.loaded || !invite.code || inside || !email) return;
+    if (!mine.loaded || !member || !invite.code || inside || !email) return;
     let live = true;
     void requestByInvite(serverOf(invite.server), uid, email, name, invite.code).then((kind) => {
       if (!live) return;
-      setAsked({ code: invite.code, sent: kind !== '' });
-      // Quem já está em algum servidor não vê a tela de entrada: o aviso vai por cima do que está aberto.
-      if (alone) return;
-      if (kind) toast.success('Pedido de entrada enviado. O servidor aparece na barra quando aprovarem.');
-      else toast.info('Este convite não vale mais, ou não está disponível para a sua conta.');
+      if (kind === 'joined') {
+        // O servidor entra na barra num instante; ele já fica escolhido para abrir.
+        rememberServer(invite.server);
+        setChosen(invite.server);
+        setHome(false);
+        toast.success('Você entrou no servidor');
+      } else if (kind) toast.success('Pedido de entrada no grupo enviado. O servidor aparece na barra quando aprovarem.');
+      else {
+        forgetInvite();
+        toast.info('Este convite não vale mais, ou não está disponível para a sua conta.');
+      }
     });
     return () => {
       live = false;
     };
-  }, [mine.loaded, invite, inside, alone, uid, email, name, toast]);
+  }, [mine.loaded, member, invite, inside, uid, email, name, toast]);
   const guard = useRef<Guard>(NO_ROOM);
   // Painel pedido pelo menu de um servidor: quem abre é a comunidade daquele servidor, quando estiver na tela.
   const [wanted, setWanted] = useState<{ server: string; tab: PanelTab } | null>(null);
-  const openId = server.id;
+  const showHome = home || !current;
   const account = useMemo<AccountData>(() => {
     // Trocar de servidor não tira a conta do canal: a comunidade do canal continua viva por trás.
     const open = (id: string, then?: () => void) => {
       rememberServer(id);
       setChosen(id);
+      setHome(false);
       then?.();
     };
     return {
       servers: mine.servers,
       ...rights,
+      ...staffing,
+      home: showHome,
+      goHome: () => setHome(true),
       open: (id) => open(id),
       quit: (force) => guard.current(force),
       call,
-      manage: (id, tab) => (id === openId ? setWanted({ server: id, tab }) : open(id, () => setWanted({ server: id, tab }))),
+      manage: (id, tab) => open(id, () => setWanted({ server: id, tab })),
       wanted,
       managed: () => setWanted(null),
     };
-  }, [mine.servers, rights, openId, wanted, call]);
+  }, [mine.servers, rights, staffing, showHome, wanted, call]);
 
   // Servidor da lista em que a aprovação ainda não chegou (acabou de ser aberto, criado ou apagado): é
   // questão de um instante, não um pedido pendente. Quem já foi confirmado como membro nesta sessão nem
   // espera: a lista de servidores só tem servidor em que a conta está aprovada, e a comunidade abre direto
   // (sem a tela de carregando piscar a cada troca).
-  if (!mine.loaded || (current ? !access.approved && !member : access.approved === null)) return <LoadingScreen />;
-  const elsewhere = call && call.server !== server.id && mine.servers.some((s) => s.id === call.server) ? call.server : '';
-  const views = elsewhere ? [elsewhere, server.id] : [server.id];
-  if (!current)
-    return (
-      <AccountProvider value={account}>
-        <JoinScreen
-          uid={uid}
-          email={email}
-          state={!invite.code ? 'none' : asked?.code !== invite.code ? 'sending' : asked.sent ? 'sent' : 'refused'}
-          onInvite={(next) => {
-            saveInvite(next);
-            setInvite(next);
-          }}
-        />
-      </AccountProvider>
-    );
+  if (nimbo.member === null || !mine.loaded) return <LoadingScreen />;
+  if (!member) return <WaitingScreen email={email} refused={nimbo.refused} invited={Boolean(invite.code)} />;
+  // Na tela: o Início ou um servidor. A comunidade do servidor em que a conta está num canal continua
+  // montada mesmo fora da tela.
+  const visible = showHome ? '' : server.id;
+  const inCall = call && mine.servers.some((s) => s.id === call.server) ? call.server : '';
+  const views = [...new Set([inCall, visible].filter(Boolean))];
   return (
     <AccountProvider value={account}>
+      {showHome && (
+        <ServerProvider value={server}>
+          <Home
+            uid={uid}
+            own={own}
+            onInvite={(next) => {
+              saveInvite(next);
+              setInvite(next);
+            }}
+          />
+        </ServerProvider>
+      )}
       {/* Uma comunidade por servidor (key), sem herdar canal, cargos ou pessoas de outro. A do servidor
           em que a conta está num canal continua montada, escondida, enquanto ela navega por outro. */}
       {views.map((id) => (
         <ServerProvider key={id} value={serverOf(id)}>
-          <div className="server-view" hidden={id !== server.id}>
-            <Community uid={uid} email={email} own={own} guard={guard} background={id !== server.id} onCall={onCall} />
+          <div className="server-view" hidden={id !== visible}>
+            <Community uid={uid} email={email} own={own} guard={guard} background={id !== visible} onCall={onCall} />
           </div>
         </ServerProvider>
       ))}

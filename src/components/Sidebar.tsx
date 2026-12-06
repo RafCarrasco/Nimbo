@@ -76,6 +76,33 @@ function LivePeek({ channelId, memberId, name, anchor }: { channelId: string; me
   );
 }
 
+/**
+ * A conta está num canal de um servidor que não é o que está na tela (`here`; vazio no Início): a faixa
+ * leva de volta para lá, ou desconecta.
+ */
+export function CallStrip({ here }: { here: string }) {
+  const account = useAccount();
+  const away = account.call && account.call.server !== here ? account.call : null;
+  if (!away) return null;
+  const name = account.servers.find((s) => s.id === away.server)?.name || '';
+  return (
+    <div className="call-away">
+      <button className="call-back" title="Voltar para o canal" onClick={() => account.open(away.server)}>
+        <span className={'connection ' + (away.onAir ? 'live' : 'ok')}>
+          <Radio size={16} />
+        </span>
+        <span className="connection-text">
+          <strong>{away.onAir ? 'Ao vivo' : 'Conectado'}</strong>
+          <small>{[away.name, name].filter(Boolean).join(' · ')}</small>
+        </span>
+      </button>
+      <button className="icon-button danger" title="Sair do canal" aria-label="Sair do canal" onClick={() => void account.quit()}>
+        <PhoneOff size={16} />
+      </button>
+    </div>
+  );
+}
+
 export function Sidebar({
   uid,
   data,
@@ -114,9 +141,6 @@ export function Sidebar({
   const server = useServer();
   const account = useAccount();
   const here = account.servers.find((s) => s.id === server.id);
-  // A conta está num canal de outro servidor: a faixa leva de volta para lá, ou desconecta.
-  const away = account.call && account.call.server !== server.id ? account.call : null;
-  const awayServer = away ? account.servers.find((s) => s.id === away.server)?.name || '' : '';
   const role = data.roles[uid] || 'member';
   const staff = isStaff(role);
   const owner = role === 'owner';
@@ -528,22 +552,7 @@ export function Sidebar({
           );
         })}
       </div>
-      {away && (
-        <div className="call-away">
-          <button className="call-back" title="Voltar para o canal" onClick={() => account.open(away.server)}>
-            <span className={'connection ' + (away.onAir ? 'live' : 'ok')}>
-              <Radio size={16} />
-            </span>
-            <span className="connection-text">
-              <strong>{away.onAir ? 'Ao vivo' : 'Conectado'}</strong>
-              <small>{[away.name, awayServer].filter(Boolean).join(' · ')}</small>
-            </span>
-          </button>
-          <button className="icon-button danger" title="Sair do canal" aria-label="Sair do canal" onClick={() => void account.quit()}>
-            <PhoneOff size={16} />
-          </button>
-        </div>
-      )}
+      <CallStrip here={server.id} />
       {footer}
       </div>
       {peek && !drag && <LivePeek {...peek} />}

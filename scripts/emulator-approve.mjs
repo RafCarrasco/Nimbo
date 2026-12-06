@@ -24,7 +24,9 @@ for (const { localId: uid, email = '' } of users) {
   patch[`servers/${SERVER}/requests/${uid}`] = null;
   // A lista de servidores da conta e a prova de que ela é membro do Nimbo andam junto com a aprovação.
   patch[`userServers/${uid}/${SERVER}`] = now;
-  patch[`memberOf/${uid}`] = SERVER;
+  // Membro do Nimbo: sem isso a conta fica na tela de espera (é o que um administrador do Nimbo aprova).
+  patch[`platform/members/${uid}`] = true;
+  patch[`platform/requests/${uid}`] = null;
   if (owner) {
     patch[`servers/${SERVER}/meta`] = { name: 'Nimbo', createdBy: uid, createdAt: now };
     // A lista que a dona do Nimbo vê (o nome fica nos dois lugares; renomear exige os dois).

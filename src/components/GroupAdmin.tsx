@@ -101,7 +101,7 @@ export function InviteBox({ roleId = '', uid }: { roleId?: string; uid: string }
           <small className="muted">
             {roleId
               ? 'Sem convite ligado. Com o link, as pessoas pedem para entrar direto neste grupo.'
-              : 'Sem convite ligado. Só entra no servidor quem pede por um link de convite.'}
+              : 'Sem convite ligado. Com o link, quem já é do Nimbo entra direto no servidor, sem aprovação.'}
           </small>
           <button
             className="button primary align-start"

@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { setStatus, startPresence, watchStatus, type Status } from '../community';
+import type { NimboRequest } from '../nimbo';
 import {
   forgetServer,
   watchCreator,
@@ -21,6 +22,13 @@ export type Account = {
   /** Pode criar servidores (o dono do Nimbo liberou), e quantos ainda cabem. */
   creator: boolean;
   createLeft: number;
+  /** Administrador do Nimbo: aprova e recusa quem pede para entrar. `requests`: a fila que ele vê (os recusados continuam nela, marcados em `refusals`). */
+  nimboAdmin: boolean;
+  requests: Record<string, NimboRequest>;
+  refusals: Record<string, true>;
+  /** A tela Início está aberta (em vez de um servidor). */
+  home: boolean;
+  goHome: () => void;
   /** Troca o servidor aberto na tela. Sai do canal antes (e confirma, se houver live no ar). */
   open: (id: string) => void;
   /** Sai do canal em que a conta está (antes de sair de um servidor ou apagá-lo). false: a pessoa desistiu. */
@@ -42,6 +50,11 @@ const AccountContext = createContext<Account>({
   nimboOwner: false,
   creator: false,
   createLeft: 0,
+  nimboAdmin: false,
+  requests: {},
+  refusals: {},
+  home: false,
+  goHome: () => {},
   open: () => {},
   quit: async () => true,
   call: null,
