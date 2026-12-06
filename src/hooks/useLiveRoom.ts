@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { gameWatchOf, type NativeSource } from '../desktop';
 import { db, useEmulators } from '../firebase';
 import { LiveRoom, testTurn, type LiveSnapshot, type RoomOrder } from '../live/room';
+import type { Server } from '../lib/paths';
 import { isNativeLive, stopNative } from '../live/native';
 import {
   captureCamera,
@@ -32,7 +33,7 @@ type Handlers = {
 };
 
 // Liga o LiveRoom ao React e garante uma única sala ativa por vez (e por usuário entre abas).
-export function useLiveRoom(uid: string, handlers: Handlers) {
+export function useLiveRoom(server: Server, uid: string, handlers: Handlers) {
   const [snapshot, setSnapshot] = useState<LiveSnapshot>(EMPTY);
   const [busy, setBusy] = useState<'' | 'joining' | 'starting'>('');
   const current = useRef<LiveRoom | null>(null);
@@ -58,6 +59,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
         const room: LiveRoom = new LiveRoom(
           db,
           uid,
+          server.rooms,
           roomId,
           (s) => current.current === room && setSnapshot(s),
           (message, fatal) => {
@@ -84,7 +86,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
         setBusy('');
       }
     },
-    [uid, leave, tabId],
+    [server, uid, leave, tabId],
   );
 
   // replace = trocar a tela/janela de uma live que já está no ar, sem encerrá-la.
@@ -164,7 +166,7 @@ export function useLiveRoom(uid: string, handlers: Handlers) {
       void current.current?.leave();
       current.current = null;
     };
-  }, [uid]);
+  }, [server, uid]);
 
   return { snapshot, busy, join, leave, start, stop, retry, watch, previews };
 }

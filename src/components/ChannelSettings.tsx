@@ -22,6 +22,7 @@ import {
   ROLE_SLOTS,
   type AccessLevel,
 } from '../community';
+import { useServer } from '../hooks/useServer';
 import type { CommunityData } from '../hooks/useCommunity';
 import { useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
@@ -59,6 +60,7 @@ export function ChannelSettings({
   target: SettingsTarget;
   onClose: () => void;
 }) {
+  const server = useServer();
   const toast = useToast();
   const dialogs = useDialogs();
   const owner = data.roles[uid] === 'owner';
@@ -87,7 +89,7 @@ export function ChannelSettings({
 
   // Quem está aprovado, para mostrar quem vê com o rascunho aplicado (só o proprietário lê a lista).
   const [approved, setApproved] = useState<Record<string, boolean>>({});
-  useEffect(() => (owner ? watchApprovedMembers(setApproved, () => {}) : undefined), [owner]);
+  useEffect(() => (owner ? watchApprovedMembers(server, setApproved, () => {}) : undefined), [owner]);
 
   const roles = Object.entries(data.roleDefs).sort((a, b) => a[1].createdAt - b[1].createdAt);
   const draftRoles = draft.private ? draft.roles : [];
@@ -146,21 +148,21 @@ export function ChannelSettings({
     try {
       const name = draft.name.trim();
       if (kind === 'channel' && !fixed) {
-        const fields: Parameters<typeof editChannel>[1] = {};
+        const fields: Parameters<typeof editChannel>[2] = {};
         if (name !== saved.name) fields.name = name;
         if (draft.description.trim() !== saved.description) fields.description = draft.description.trim().slice(0, 160);
-        if (Object.keys(fields).length) await editChannel(id, fields);
+        if (Object.keys(fields).length) await editChannel(server, id, fields);
         if (draft.categoryId !== saved.categoryId)
-          await moveChannel(id, saved.categoryId, draft.categoryId, saved.roles.length > 0);
+          await moveChannel(server, id, saved.categoryId, draft.categoryId, saved.roles.length > 0);
       }
-      if (kind === 'category' && !fixed && name !== saved.name) await renameCategory(id, name);
-      if (draft.icon !== saved.icon) await setIcon(kind, id, draft.icon);
+      if (kind === 'category' && !fixed && name !== saved.name) await renameCategory(server, id, name);
+      if (draft.icon !== saved.icon) await setIcon(server, kind, id, draft.icon);
       if (draft.level !== saved.level)
-        await (kind === 'channel' ? setChannelAccess(id, draft.level) : setCategoryAccess(id, draft.level));
+        await (kind === 'channel' ? setChannelAccess(server, id, draft.level) : setCategoryAccess(server, id, draft.level));
       if (owner && draftRoles.join('|') !== saved.roles.join('|'))
         await (kind === 'channel'
-          ? setChannelRoles(id, draftRoles, saved.roles, draft.categoryId)
-          : setCategoryRoles(id, draftRoles, saved.roles, category?.order ?? 0));
+          ? setChannelRoles(server, id, draftRoles, saved.roles, draft.categoryId)
+          : setCategoryRoles(server, id, draftRoles, saved.roles, category?.order ?? 0));
       toast.success('Alterações salvas');
     } catch (e) {
       toast.error(e);
@@ -192,7 +194,7 @@ export function ChannelSettings({
     });
     if (!ok) return;
     try {
-      await (kind === 'channel' ? deleteChannel(id, saved.categoryId, saved.roles) : deleteCategory(id, saved.roles));
+      await (kind === 'channel' ? deleteChannel(server, id, saved.categoryId, saved.roles) : deleteCategory(server, id, saved.roles));
       toast.success(kind === 'channel' ? 'Canal excluído' : 'Categoria excluída');
       onClose();
     } catch (e) {

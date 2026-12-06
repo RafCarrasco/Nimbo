@@ -15,19 +15,16 @@ import {
   watchChannelAccess,
   watchIndex,
   watchOne,
-  watchProfiles,
   watchRoles,
   watchCategoryRoles,
   watchChannelRoles,
   watchMemberRoles,
-  watchAvatars,
   watchNetAdmins,
   watchRoleDefs,
   watchRoleMembers,
   watchApprovedMembers,
   watchManagers,
   watchNicks,
-  watchPresenceList,
   toPresence,
   type AccessData,
   type ManagerPerms,
@@ -43,6 +40,7 @@ import {
   type RoleLists,
 } from '../community';
 import { parseBroadcasts, type Broadcasts } from '../live/room';
+import { accountPath, platformPath, type Server } from '../lib/paths';
 
 export type CommunityData = AccessData & {
   loaded: boolean;
@@ -63,6 +61,7 @@ export type CommunityData = AccessData & {
   roleMembers: Record<string, Record<string, true>>;
   // Quem aparece na barra de pessoas: todos os aprovados (proprietário) ou os colegas dos cargos dela.
   directory: string[];
+  // Presença de cada pessoa. Vem de usePeople, como os perfis e as fotos dos outros (o App junta).
   presenceOf: Record<string, Presence>;
 };
 
@@ -103,6 +102,7 @@ function useWatchMany<T>(keys: string[], pathOf: (key: string) => string) {
 type Flags = Record<string, true>;
 const NOBODY: Flags = {};
 const NO_MANAGERS: Record<string, ManagerPerms> = {};
+const NO_PRESENCE: Record<string, Presence> = {};
 
 // O que o servidor respondeu a um pedido: o valor (null quando não existe) ou a recusa. Um pedido ainda
 // sem resposta não aparece.
@@ -172,7 +172,7 @@ function withIcons<T extends { icon?: string }>(items: Record<string, T>, icons:
   return next;
 }
 
-export function useCommunity(uid: string): CommunityData {
+export function useCommunity(server: Server, uid: string): CommunityData {
   // Nível da própria conta: decide se o resto é lido em lista (proprietário) ou item a item.
   const [level, setLevel] = useState<CommunityRole | undefined>(undefined);
   const owner = level === 'owner';
@@ -200,61 +200,63 @@ export function useCommunity(uid: string): CommunityData {
   const ownManagers = ownManagersRead || NO_MANAGERS;
   const [allManagers, setAllManagers] = useState<Managers>({});
   const [allNicks, setAllNicks] = useState<Record<string, string>>({});
-  const [allPresence, setAllPresence] = useState<Record<string, Presence>>({});
   const [approvedAll, setApprovedAll] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     const unsubs = [
-      watchOne<CommunityRole>(`community/roles/${uid}`, (v) => setLevel(v || 'member')),
-      watchAccessRev(setAccessRev),
-      watchSystemIcons(setSystemIcons),
+      watchOne<CommunityRole>(`${server.root}/roles/${uid}`, (v) => setLevel(v || 'member')),
+      watchAccessRev(server, setAccessRev),
+      watchSystemIcons(server, setSystemIcons),
     ];
     return () => unsubs.forEach((u) => u());
-  }, [uid]);
+  }, [server, uid]);
 
   useEffect(() => {
     if (level === undefined) return;
     const index = <K extends keyof Indexes>(key: K) =>
-      watchIndex(key, (value) => setIndexes((old) => ({ ...old, [key]: value })));
+      watchIndex(server, key, (value) => setIndexes((old) => ({ ...old, [key]: value })));
+    // Perfil e foto da própria conta. Os das outras pessoas são lidos um a um (usePeople), também pelo
+    // proprietário: perfis, fotos e presença são das contas, não do servidor.
+    const own = [
+      watchOne<Profile>(accountPath(`profiles/${uid}`), (v) => setProfiles(v ? { [uid]: v } : {})),
+      watchOne<string>(accountPath(`avatars/${uid}`), (v) => setAvatars(v ? { [uid]: v } : {})),
+    ];
     const unsubs = owner
       ? [
-          watchProfiles(setProfiles),
-          watchRoles(setAllRoles),
-          watchAvatars(setAvatars),
+          ...own,
+          watchRoles(server, setAllRoles),
           watchNetAdmins(setNetAdmins),
-          watchRoleDefs(setAllDefs),
-          watchMemberRoles(setAllMemberRoles),
-          watchRoleMembers(setRoleMembers),
-          watchManagers(setAllManagers),
-          watchNicks(setAllNicks),
-          watchPresenceList(setAllPresence),
-          watchApprovedMembers(setApprovedAll, () => setApprovedAll({})),
-          watchAllCategories(setAllCategories),
-          watchAllChannels(setAllChannels),
-          watchCategoryAccess(setAllCategoryAccess),
-          watchChannelAccess(setAllChannelAccess),
-          watchCategoryRoles(setAllCategoryRoles),
-          watchChannelRoles(setAllChannelRoles),
+          watchRoleDefs(server, setAllDefs),
+          watchMemberRoles(server, setAllMemberRoles),
+          watchRoleMembers(server, setRoleMembers),
+          watchManagers(server, setAllManagers),
+          watchNicks(server, setAllNicks),
+          watchApprovedMembers(server, setApprovedAll, () => setApprovedAll({})),
+          watchAllCategories(server, setAllCategories),
+          watchAllChannels(server, setAllChannels),
+          watchCategoryAccess(server, setAllCategoryAccess),
+          watchChannelAccess(server, setAllChannelAccess),
+          watchCategoryRoles(server, setAllCategoryRoles),
+          watchChannelRoles(server, setAllChannelRoles),
           index('categoryIds'),
           index('roleCategories'),
           index('categoryChannels'),
           index('roleChannels'),
         ]
       : [
-          watchOne<Profile>(`community/profiles/${uid}`, (v) => setProfiles(v ? { [uid]: v } : {})),
-          watchOne<string>(`community/avatars/${uid}`, (v) => setAvatars(v ? { [uid]: v } : {})),
-          watchOne<true>(`community/netAdmins/${uid}`, (v) => setNetAdmins(v ? { [uid]: true } : {})),
-          watchOne<Flags>(`community/memberRoles/${uid}`, (v) => setOwnRoles(v || {})),
-          watchOne<Record<string, ManagerPerms>>(`community/managers/${uid}`, (v) => setOwnManagers(v || {})),
+          ...own,
+          watchOne<true>(platformPath(`netAdmins/${uid}`), (v) => setNetAdmins(v ? { [uid]: true } : {})),
+          watchOne<Flags>(`${server.root}/memberRoles/${uid}`, (v) => setOwnRoles(v || {})),
+          watchOne<Record<string, ManagerPerms>>(`${server.root}/managers/${uid}`, (v) => setOwnManagers(v || {})),
         ];
     return () => unsubs.forEach((u) => u());
-  }, [uid, level, owner]);
+  }, [server, uid, level, owner]);
 
   // Proprietário: mantém o índice cargo → pessoas igual aos cargos de cada um.
   useEffect(() => {
     if (owner && allMemberRoles && roleMembers)
-      void repairRoleMembers(allMemberRoles, roleMembers).catch(() => {});
-  }, [owner, allMemberRoles, roleMembers]);
+      void repairRoleMembers(server, allMemberRoles, roleMembers).catch(() => {});
+  }, [server, owner, allMemberRoles, roleMembers]);
   // E os índices de categorias e canais iguais ao que existe. Só com tudo lido, e um instante depois da
   // última mudança: no meio de uma gravação em duas etapas os dados ainda não fecham.
   useEffect(() => {
@@ -263,7 +265,7 @@ export function useCommunity(uid: string): CommunityData {
     if (!categoryIds || !roleCategories || !categoryChannels || !roleChannels) return;
     const timer = setTimeout(
       () =>
-        void repairIndexes(allCategories, allChannels, allCategoryRoles, allChannelRoles, {
+        void repairIndexes(server, allCategories, allChannels, allCategoryRoles, allChannelRoles, {
           categoryIds,
           roleCategories,
           categoryChannels,
@@ -272,7 +274,7 @@ export function useCommunity(uid: string): CommunityData {
       1500,
     );
     return () => clearTimeout(timer);
-  }, [owner, allCategories, allChannels, allCategoryRoles, allChannelRoles, indexes]);
+  }, [server, owner, allCategories, allChannels, allCategoryRoles, allChannelRoles, indexes]);
 
   const roles = useMemo(
     () => (owner ? allRoles : level ? { [uid]: level } : {}),
@@ -287,8 +289,8 @@ export function useCommunity(uid: string): CommunityData {
     () => (owner ? [] : [...new Set([...Object.keys(ownRoles), ...managedIds])]),
     [owner, ownRoles, managedIds],
   );
-  const circle = useWatchMany<Flags>(circleIds, (roleId) => `community/roleMembers/${roleId}`);
-  const managedDefs = useWatchMany<RoleDef>(managedIds, (roleId) => `community/roleDefs/${roleId}`);
+  const circle = useWatchMany<Flags>(circleIds, (roleId) => `${server.root}/roleMembers/${roleId}`);
+  const managedDefs = useWatchMany<RoleDef>(managedIds, (roleId) => `${server.root}/roleDefs/${roleId}`);
   const roleDefs = useMemo(() => {
     if (owner) return allDefs;
     const defs: Record<string, RoleDef> = {};
@@ -327,16 +329,16 @@ export function useCommunity(uid: string): CommunityData {
   // por eles direto. Só existe para a pessoa o que o servidor entregou.
   const others = level !== undefined && !owner && ownRolesRead !== null && ownManagersRead !== null && accessRev !== null;
   const again = JSON.stringify([level, Object.keys(ownRoles).sort(), [...managedIds].sort(), accessRev]);
-  const openIndex = useServed<Record<string, number>>(others ? OPEN : NONE, () => 'community/categoryIds', again);
-  const roleCategories = useServed<Flags>(others ? circleIds : NONE, (id) => `community/roleCategories/${id}`, again);
-  const roleChannels = useServed<Flags>(others ? circleIds : NONE, (id) => `community/roleChannels/${id}`, again);
+  const openIndex = useServed<Record<string, number>>(others ? OPEN : NONE, () => `${server.root}/categoryIds`, again);
+  const roleCategories = useServed<Flags>(others ? circleIds : NONE, (id) => `${server.root}/roleCategories/${id}`, again);
+  const roleChannels = useServed<Flags>(others ? circleIds : NONE, (id) => `${server.root}/roleChannels/${id}`, again);
   const categoryKeys = useMemo(() => {
     if (!others) return NONE;
     const ids = new Set([DEFAULT_CATEGORY_ID, ...Object.keys(valueOf(openIndex.open) || {})]);
     for (const roleId of circleIds) for (const id of Object.keys(valueOf(roleCategories[roleId]) || {})) ids.add(id);
     return [...ids];
   }, [others, openIndex, roleCategories, circleIds]);
-  const categoryItems = useServed<Category>(categoryKeys, (id) => `community/categories/${id}`, again);
+  const categoryItems = useServed<Category>(categoryKeys, (id) => `${server.root}/categories/${id}`, again);
   const servedCategories = useMemo(() => {
     const seen: Record<string, Category> = {};
     for (const id of categoryKeys) {
@@ -348,7 +350,7 @@ export function useCommunity(uid: string): CommunityData {
     return seen;
   }, [categoryKeys, categoryItems]);
   const seenCategoryIds = useMemo(() => Object.keys(servedCategories), [servedCategories]);
-  const categoryChannels = useServed<Flags>(seenCategoryIds, (id) => `community/categoryChannels/${id}`, again);
+  const categoryChannels = useServed<Flags>(seenCategoryIds, (id) => `${server.root}/categoryChannels/${id}`, again);
   const channelKeys = useMemo(() => {
     if (!others) return NONE;
     const ids = new Set(Object.keys(SYSTEM_CHANNELS));
@@ -356,7 +358,7 @@ export function useCommunity(uid: string): CommunityData {
     for (const roleId of circleIds) for (const channel of Object.keys(valueOf(roleChannels[roleId]) || {})) ids.add(channel);
     return [...ids];
   }, [others, seenCategoryIds, categoryChannels, circleIds, roleChannels]);
-  const channelItems = useServed<Channel>(channelKeys, (id) => `community/channels/${id}`, again);
+  const channelItems = useServed<Channel>(channelKeys, (id) => `${server.root}/channels/${id}`, again);
   const servedChannels = useMemo(() => {
     const seen: Record<string, Channel> = {};
     for (const id of channelKeys) {
@@ -370,8 +372,8 @@ export function useCommunity(uid: string): CommunityData {
   const seenChannelIds = useMemo(() => Object.keys(servedChannels), [servedChannels]);
   // Nível de cada lugar: só a equipe precisa (é o que aparece nas configurações do canal).
   const staffOnly = others && level === 'admin';
-  const categoryLevels = useServed<AccessLevel>(staffOnly ? seenCategoryIds : NONE, (id) => `community/categoryAccess/${id}`, again);
-  const channelLevels = useServed<AccessLevel>(staffOnly ? seenChannelIds : NONE, (id) => `community/channelAccess/${id}`, again);
+  const categoryLevels = useServed<AccessLevel>(staffOnly ? seenCategoryIds : NONE, (id) => `${server.root}/categoryAccess/${id}`, again);
+  const channelLevels = useServed<AccessLevel>(staffOnly ? seenChannelIds : NONE, (id) => `${server.root}/channelAccess/${id}`, again);
 
   const categories = useMemo(
     () => withIcons(owner ? { ...DEFAULT_CATEGORIES, ...allCategories } : servedCategories, systemIcons),
@@ -440,7 +442,7 @@ export function useCommunity(uid: string): CommunityData {
       nicks: allNicks,
       roleMembers: readableRoleMembers,
       directory,
-      presenceOf: allPresence,
+      presenceOf: NO_PRESENCE,
     }),
     [
       loaded,
@@ -461,7 +463,6 @@ export function useCommunity(uid: string): CommunityData {
       allNicks,
       readableRoleMembers,
       directory,
-      allPresence,
     ],
   );
 }
@@ -485,7 +486,7 @@ function listsOf(roleIds: string[], served: Record<string, Served<Flags>>) {
 
 // Perfis e fotos de quem aparece nos canais visíveis, um pedido por pessoa. Fora o proprietário,
 // ninguém consegue listar a comunidade: só dá para ler quem a pessoa já encontra num canal.
-export function usePeople(ids: string[], enabled: boolean) {
+export function usePeople(server: Server, ids: string[], enabled: boolean) {
   const [profiles, setProfiles] = useState<Record<string, Profile | null>>({});
   const [avatars, setAvatars] = useState<Record<string, string>>({});
   const [nicks, setNicks] = useState<Record<string, string>>({});
@@ -502,16 +503,16 @@ export function usePeople(ids: string[], enabled: boolean) {
     for (const id of wanted) {
       if (subs.current.has(id)) continue;
       const offs = [
-        watchOne<Profile>(`community/profiles/${id}`, (v) => setProfiles((old) => ({ ...old, [id]: v }))),
-        watchOne<string>(`community/avatars/${id}`, (v) => setAvatars((old) => patch(old, id, v))),
-        watchOne<string>(`community/nicks/${id}`, (v) => setNicks((old) => patch(old, id, v))),
-        watchOne<Parameters<typeof toPresence>[0]>(`community/presence/${id}`, (v) =>
+        watchOne<Profile>(accountPath(`profiles/${id}`), (v) => setProfiles((old) => ({ ...old, [id]: v }))),
+        watchOne<string>(accountPath(`avatars/${id}`), (v) => setAvatars((old) => patch(old, id, v))),
+        watchOne<string>(`${server.root}/nicks/${id}`, (v) => setNicks((old) => patch(old, id, v))),
+        watchOne<Parameters<typeof toPresence>[0]>(accountPath(`presence/${id}`), (v) =>
           setPresence((old) => ({ ...old, [id]: toPresence(v) })),
         ),
       ];
       subs.current.set(id, () => offs.forEach((off) => off()));
     }
-  }, [key]);
+  }, [server, key]);
   useEffect(() => {
     const active = subs.current;
     return () => {
@@ -543,7 +544,7 @@ export type RoomPresence = { members: string[]; streams: Broadcasts; known?: boo
 
 // Presença de cada canal visível na barra lateral. Escuta apenas members e streams (nunca a sala
 // inteira, que incluiria a sinalização). Canais sem permissão são recusados pelas regras e ficam vazios.
-export function useRoomsPresence(channelIds: string[]) {
+export function useRoomsPresence(server: Server, channelIds: string[]) {
   const [presence, setPresence] = useState<Record<string, RoomPresence>>({});
   const key = [...channelIds].sort().join('|');
   useEffect(() => {
@@ -555,18 +556,18 @@ export function useRoomsPresence(channelIds: string[]) {
       }));
     const unsubs = ids.flatMap((id) => [
       onValue(
-        ref(db, `rooms/${id}/members`),
+        ref(db, `${server.rooms}/${id}/members`),
         (s) => patch(id, { members: Object.keys(s.val() || {}) }),
         () => patch(id, { members: [] }),
       ),
       onValue(
-        ref(db, `rooms/${id}/streams`),
+        ref(db, `${server.rooms}/${id}/streams`),
         (s) => patch(id, { streams: parseBroadcasts(s.val()), known: true }),
         // Leitura recusada (acesso retirado): se o canal voltar, o que estiver no ar não é novidade.
         () => patch(id, { streams: {}, known: false }),
       ),
     ]);
     return () => unsubs.forEach((u) => u());
-  }, [key]);
+  }, [server, key]);
   return presence;
 }

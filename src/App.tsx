@@ -30,6 +30,7 @@ import {
   DEFAULT_CATEGORY_ID,
   type Status,
 } from './community';
+import { ServerProvider, useServer } from './hooks/useServer';
 import { useAuth } from './hooks/useAuth';
 import { useCommunity, usePeople, useRoomsPresence } from './hooks/useCommunity';
 import { Menu, PanelLeftClose, PanelLeftOpen, Users } from 'lucide-react';
@@ -41,6 +42,7 @@ import { frontSource, nativeSource, switchesTo } from './live/native';
 import { liveKey, parseLiveKey, type RoomOrder } from './live/room';
 import { signOutAccount } from './session';
 import { CaptureCancelled } from './lib/errors';
+import { MAIN_SERVER, serverOf } from './lib/paths';
 import {
   BELL_LABEL,
   bellOn,
@@ -88,17 +90,24 @@ const writeFlag = (key: string) => {
 };
 
 export default function App() {
-  const auth = useAuth();
+  // Por enquanto existe um servidor só: a comunidade do Nimbo.
+  const server = serverOf(MAIN_SERVER);
+  const auth = useAuth(server);
   if (!auth.ready) return <LoadingScreen />;
   if (!auth.uid) return <LoginScreen error={auth.error} />;
   if (auth.approved === null) return <LoadingScreen />;
   if (!auth.approved) return <PendingScreen email={auth.email} invited={auth.invited} banned={auth.banned} />;
   // key: trocar de conta remonta tudo, sem herdar sala, perfis ou cargos da conta anterior.
-  return <Community key={auth.uid} uid={auth.uid} email={auth.email} />;
+  return (
+    <ServerProvider value={server}>
+      <Community key={auth.uid} uid={auth.uid} email={auth.email} />
+    </ServerProvider>
+  );
 }
 
 function Community({ uid, email }: { uid: string; email: string }) {
-  const community = useCommunity(uid);
+  const server = useServer();
+  const community = useCommunity(server, uid);
   const toast = useToast();
   const dialogs = useDialogs();
   const role = community.roles[uid] || 'member';
@@ -141,21 +150,21 @@ function Community({ uid, email }: { uid: string; email: string }) {
     const code = rememberInvite();
     if (!code) return;
     forgetInvite();
-    void inviteRole(code)
+    void inviteRole(server, code)
       .then(async (roleId) => {
         // Convite que não vale mais, ou de um grupo em que a pessoa já está: nada a pedir. O cargo é
         // conferido no banco: a lista que a tela monta pode ainda não ter chegado neste instante.
-        if (!roleId || (await hasRoleNow(uid, roleId))) return;
-        const sent = await requestAccessWith(uid, email, nickname, code, false);
+        if (!roleId || (await hasRoleNow(server, uid, roleId))) return;
+        const sent = await requestAccessWith(server, uid, email, nickname, code, false);
         if (sent) toast.success('Pedido de entrada no grupo enviado. Você entra quando aprovarem.');
         else toast.info('Este convite não está disponível para a sua conta.');
       })
       .catch(() => {});
-  }, [community.loaded, uid, email, nickname, toast]);
+  }, [server, community.loaded, uid, email, nickname, toast]);
 
   // O que fazer quando a equipe desconecta ou move esta conta (definido mais abaixo, depois de `join`).
   const obey = useRef<(order: RoomOrder) => void>(() => {});
-  const live = useLiveRoom(uid, {
+  const live = useLiveRoom(server, uid, {
     onIssue: (message) => toast.info(message),
     onKicked: (message) => toast.error(message),
     onOrder: (order) => obey.current(order),
@@ -246,27 +255,27 @@ function Community({ uid, email }: { uid: string; email: string }) {
     () => Object.keys(community.channels).filter((id) => channelAllowed(id, uid, community)),
     [community, uid],
   );
-  const presence = useRoomsPresence(community.loaded ? allowedChannels : []);
-  // Só o proprietário recebe a lista de perfis. Os demais buscam, um a um, quem aparece nos canais
-  // que enxergam: é o que impede um grupo de listar o outro.
+  const presence = useRoomsPresence(server, community.loaded ? allowedChannels : []);
+  // Ninguém recebe a lista de perfis: cada conta busca, um a um, quem aparece nos canais que enxerga.
+  // É o que impede um grupo de listar o outro.
   const seen = useMemo(
     () => [...new Set(Object.values(presence).flatMap((p) => [...p.members, ...Object.keys(p.streams)]))],
     [presence],
   );
-  // Além de quem está nos canais, os colegas dos cargos desta conta (a barra de pessoas).
+  // Além de quem está nos canais, os colegas dos cargos desta conta (a barra de pessoas). Para o
+  // proprietário são todos os aprovados.
   const wanted = useMemo(() => [...new Set([...seen, ...community.directory])], [seen, community.directory]);
-  const people = usePeople(wanted, community.loaded && !community.owner);
+  const people = usePeople(server, wanted, community.loaded);
   const data = useMemo(() => {
-    const base = community.owner
-      ? community
-      : {
-          ...community,
-          profiles: { ...people.profiles, ...community.profiles },
-          avatars: { ...people.avatars, ...community.avatars },
-          resolving: people.resolving,
-          nicks: people.nicks,
-          presenceOf: people.presence,
-        };
+    const base = {
+      ...community,
+      profiles: { ...people.profiles, ...community.profiles },
+      avatars: { ...people.avatars, ...community.avatars },
+      resolving: people.resolving,
+      // O proprietário lê a lista inteira de apelidos (é ele quem os dá); os demais, o de cada pessoa.
+      nicks: community.owner ? community.nicks : people.nicks,
+      presenceOf: people.presence,
+    };
     // Apelido dado pelo proprietário: aparece no lugar do nome, em toda a interface.
     if (!Object.keys(base.nicks).length) return base;
     const profiles = { ...base.profiles };
@@ -585,7 +594,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
     });
     if (!name) return;
     try {
-      await createChannel(uid, name, '', categoryId);
+      await createChannel(server, uid, name, '', categoryId);
       toast.success('Canal criado');
     } catch (e) {
       toast.error(e);
@@ -623,7 +632,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
     },
     removeSession: (channelId, memberId) => {
       setMenu(null);
-      void removeRoomSession(channelId, memberId).then(
+      void removeRoomSession(server, channelId, memberId).then(
         () => toast.success('Sessão removida'),
         (e) => toast.error(e),
       );
@@ -631,7 +640,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
     disconnect: (channelId, memberId) => {
       setMenu(null);
       const name = data.profiles[memberId]?.displayName || 'A pessoa';
-      void disconnectMember(channelId, memberId, uid).then(
+      void disconnectMember(server, channelId, memberId, uid).then(
         () => toast.success(`Você desconectou ${name} do canal`),
         (e) => toast.error(e),
       );
@@ -639,7 +648,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
     move: (channelId, memberId, to) => {
       setMenu(null);
       const name = data.profiles[memberId]?.displayName || 'A pessoa';
-      void orderMember(channelId, memberId, uid, to).then(
+      void orderMember(server, channelId, memberId, uid, to).then(
         () => toast.info(`Movendo ${name} para ${data.channels[to]?.name || 'o outro canal'}`),
         (e) => toast.error(e),
       );
@@ -654,7 +663,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
         danger: true,
       });
       if (ok)
-        await revokeMember(memberId, data.memberRoles[memberId]).then(
+        await revokeMember(server, memberId, data.memberRoles[memberId]).then(
           () => toast.success('Acesso revogado'),
           (e) => toast.error(e),
         );
@@ -676,7 +685,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
         validate: (v) => (v.trim() ? nicknameError(v) : ''),
       });
       if (name === null) return;
-      await setNick(memberId, name.trim() || null).then(
+      await setNick(server, memberId, name.trim() || null).then(
         () => toast.success(name.trim() ? 'Apelido salvo' : 'Apelido removido'),
         (e) => toast.error(e),
       );
@@ -691,7 +700,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
         danger: true,
       });
       if (ok)
-        await banMember(memberId, name, data.memberRoles[memberId]).then(
+        await banMember(server, memberId, name, data.memberRoles[memberId]).then(
           () => toast.success(`${name} foi banido`),
           (e) => toast.error(e),
         );
@@ -707,7 +716,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
         danger: true,
       });
       if (ok)
-        await setMemberRole(memberId, roleId, false).then(
+        await setMemberRole(server, memberId, roleId, false).then(
           () => toast.success(`${name} saiu de ${role}`),
           (e) => toast.error(e),
         );
@@ -723,7 +732,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
         danger: true,
       });
       if (ok)
-        await blockFromRole(memberId, roleId).then(
+        await blockFromRole(server, memberId, roleId).then(
           () => toast.success(`${name} foi bloqueado em ${role}`),
           (e) => toast.error(e),
         );
@@ -741,7 +750,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
       : null;
   const cardMore =
     cardTarget !== null &&
-    menuItems(cardTarget, uid, data, actions).some(
+    menuItems(server, cardTarget, uid, data, actions).some(
       (item) =>
         item.kind !== 'separator' &&
         item.kind !== 'label' &&
@@ -785,7 +794,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
         onMenu={(event, target) => setMenu({ at: menuAt(event), target })}
         onCreateChannel={(id) => void createChannelIn(id)}
         onRemoveSession={(id, member) =>
-          void removeRoomSession(id, member).then(
+          void removeRoomSession(server, id, member).then(
             () => toast.success('Sessão removida'),
             (e) => toast.error(e),
           )
@@ -797,8 +806,8 @@ function Community({ uid, email }: { uid: string; email: string }) {
             ownRoles: Boolean(data.channelRoles[id]?.length),
           };
           void (placement.kind === 'channel'
-            ? placeChannel(id, placement.categoryId, others, index, from)
-            : placeCategory(id, others, index, data.categoryRoles)
+            ? placeChannel(server, id, placement.categoryId, others, index, from)
+            : placeCategory(server, id, others, index, data.categoryRoles)
           ).catch((e) => toast.error(e));
         }}
         footer={
@@ -965,7 +974,7 @@ function Community({ uid, email }: { uid: string; email: string }) {
         <ContextMenu
           {...menu.at}
           onClose={() => setMenu(null)}
-          items={menuItems(menu.target, uid, data, {
+          items={menuItems(server, menu.target, uid, data, {
             ...actions,
             // "Ver perfil" abre o cartão onde o menu estava.
             profile: (memberId) => {

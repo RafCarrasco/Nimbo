@@ -16,6 +16,7 @@ import {
   sortCategories,
   sortChannels,
 } from '../community';
+import { useServer } from '../hooks/useServer';
 import type { CommunityData } from '../hooks/useCommunity';
 import { useDialogs } from '../ui/Modal';
 import { useToast } from '../ui/Toast';
@@ -40,6 +41,7 @@ export function RoleEditor({
   nameOf: (id: string) => string;
   initial?: string;
 }) {
+  const server = useServer();
   const toast = useToast();
   const dialogs = useDialogs();
   const roles = Object.entries(data.roleDefs).sort((a, b) => a[1].createdAt - b[1].createdAt);
@@ -74,7 +76,7 @@ export function RoleEditor({
     });
     if (!name) return;
     await run('create', async () => {
-      const id = await createRole(name, PALETTE[roles.length % PALETTE.length]);
+      const id = await createRole(server, name, PALETTE[roles.length % PALETTE.length]);
       setSelected(id);
       setTab('members');
     }, 'Cargo criado. Agora coloque as pessoas.');
@@ -159,6 +161,7 @@ export function RoleEditor({
                     'delete',
                     () =>
                       deleteRole(
+                        server,
                         current,
                         data.memberRoles,
                         data.categoryRoles,
@@ -185,6 +188,7 @@ export function RoleEditor({
 }
 
 function DisplayTab({ roleId, name, color }: { roleId: string; name: string; color: string }) {
+  const server = useServer();
   const toast = useToast();
   const [draft, setDraft] = useState({ name, color });
   const [saving, setSaving] = useState(false);
@@ -237,7 +241,7 @@ function DisplayTab({ roleId, name, color }: { roleId: string; name: string; col
             disabled={saving || Boolean(error) || !valid}
             onClick={() => {
               setSaving(true);
-              void updateRole(roleId, { name: draft.name.trim(), color: draft.color.toLowerCase() })
+              void updateRole(server, roleId, { name: draft.name.trim(), color: draft.color.toLowerCase() })
                 .then(() => toast.success('Cargo atualizado'), (e) => toast.error(e))
                 .finally(() => setSaving(false));
             }}
@@ -263,6 +267,7 @@ function AccessTab({
   busy: string;
   run: (key: string, action: () => Promise<unknown>, done?: string) => Promise<void>;
 }) {
+  const server = useServer();
   const toggle = (kind: 'category' | 'channel', id: string) => {
     const lists = kind === 'category' ? data.categoryRoles : data.channelRoles;
     const list = lists[id] || [];
@@ -273,8 +278,8 @@ function AccessTab({
       kind + id,
       () =>
         kind === 'category'
-          ? setCategoryRoles(id, next, list, data.categories[id]?.order ?? 0)
-          : setChannelRoles(id, next, list, data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID),
+          ? setCategoryRoles(server, id, next, list, data.categories[id]?.order ?? 0)
+          : setChannelRoles(server, id, next, list, data.channels[id]?.categoryId || DEFAULT_CATEGORY_ID),
       on ? 'Acesso removido' : 'Acesso liberado',
     );
   };
@@ -319,6 +324,7 @@ function AccessTab({
                   'lock',
                   () =>
                     lockIntoRole(
+                      server,
                       roleId,
                       outside,
                       categories.map(([id]) => id),
@@ -391,6 +397,7 @@ function MembersTab({
   busy: string;
   run: (key: string, action: () => Promise<unknown>, done?: string) => Promise<void>;
 }) {
+  const server = useServer();
   const [query, setQuery] = useState('');
   const inside = members.filter((m) => data.memberRoles[m]?.[roleId]);
   const fold = (text: string) => text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
@@ -413,7 +420,7 @@ function MembersTab({
               key={m}
               className="member-row"
               disabled={busy !== ''}
-              onClick={() => void run('add' + m, () => setMemberRole(m, roleId, true), `${nameOf(m)} agora é ${role?.name}`)}
+              onClick={() => void run('add' + m, () => setMemberRole(server, m, roleId, true), `${nameOf(m)} agora é ${role?.name}`)}
             >
               <Avatar photo={data.avatars[m]} name={nameOf(m)} small />
               <span>{nameOf(m)}</span>
@@ -435,7 +442,7 @@ function MembersTab({
               title={'Tirar ' + nameOf(m)}
               aria-label={'Tirar ' + nameOf(m) + ' do cargo'}
               disabled={busy !== ''}
-              onClick={() => void run('rm' + m, () => setMemberRole(m, roleId, false), `${nameOf(m)} saiu de ${role?.name}`)}
+              onClick={() => void run('rm' + m, () => setMemberRole(server, m, roleId, false), `${nameOf(m)} saiu de ${role?.name}`)}
             >
               {busy === 'rm' + m ? <LoaderCircle size={14} className="spin" /> : <X size={14} />}
             </button>

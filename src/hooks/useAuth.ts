@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { completeGoogleRedirect, observeUser, signInDevUser } from '../session';
 import { rememberInvite, requestAccessWith, watchApproval, watchOne } from '../community';
 import { errorMessage } from '../lib/errors';
+import type { Server } from '../lib/paths';
+import { reloadIfOutdated } from '../lib/version';
 
 export type AuthState = {
   ready: boolean;
@@ -16,7 +18,7 @@ export type AuthState = {
   error: string;
 };
 
-export function useAuth(): AuthState {
+export function useAuth(server: Server): AuthState {
   const [user, setUser] = useState<{ uid: string; email: string; name: string } | null>(null);
   const [banned, setBanned] = useState(false);
   const [invited, setInvited] = useState(false);
@@ -42,27 +44,30 @@ export function useAuth(): AuthState {
   useEffect(() => {
     if (!uid) return;
     setBanned(false);
-    return watchOne<unknown>(`community/banned/${uid}`, (value) => setBanned(value !== null));
-  }, [uid]);
+    return watchOne<unknown>(`${server.root}/banned/${uid}`, (value) => setBanned(value !== null));
+  }, [server, uid]);
   useEffect(() => {
     if (!uid) return;
     let requested = false;
     return watchApproval(
+      server,
       uid,
       (value) => {
         setApproval({ uid, value });
         // Só registra a solicitação quando ainda não aprovado, para não recriá-la a cada login.
         if (!value && !requested && email) {
           requested = true;
-          void requestAccessWith(uid, email, name, invite).then(
+          void requestAccessWith(server, uid, email, name, invite).then(
             (roleId) => setInvited(Boolean(roleId)),
             () => {},
           );
         }
       },
-      (e) => setError(errorMessage(e)),
+      // Leitura da própria aprovação recusada. Pode ser o banco que mudou de formato com esta página
+      // aberta: havendo versão nova publicada, recarrega para pegá-la em vez de mostrar o erro.
+      (e) => void reloadIfOutdated().then((reloaded) => reloaded || setError(errorMessage(e))),
     );
-  }, [uid, email, name, invite]);
+  }, [server, uid, email, name, invite]);
 
   return {
     ready,
