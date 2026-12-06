@@ -11,6 +11,7 @@ import {
   Video,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
+import { ServerIcon, ServerRail } from './ServerRail';
 import {
   categoryAllowed,
   channelAllowed,
@@ -24,14 +25,17 @@ import {
   type AccessLevel,
   type Slot,
 } from '../community';
+import { useAccount } from '../hooks/useAccount';
 import { useServer } from '../hooks/useServer';
+import { MAIN_SERVER } from '../lib/paths';
 import { px, uiZoom } from '../lib/appearance';
 import { validPreview } from '../live/preview';
 import type { CommunityData, RoomPresence } from '../hooks/useCommunity';
 import type { SettingsTarget } from './ChannelSettings';
 import type { MenuTarget } from './Menus';
 
-const COLLAPSE_KEY = 'nimbo.collapsed';
+// Categorias recolhidas, por servidor (a comunidade do Nimbo ficou com a chave que já existia).
+const collapseKey = (serverId: string) => (serverId === MAIN_SERVER ? 'nimbo.collapsed' : `nimbo.collapsed.${serverId}`);
 
 /** Onde um canal ou uma categoria foi solto: os vizinhos (sem ele), na ordem, e a posição entre eles. */
 export type Placement =
@@ -106,12 +110,14 @@ export function Sidebar({
   onPlace: (placement: Placement) => void;
   footer: React.ReactNode;
 }) {
+  const server = useServer();
+  const here = useAccount().servers.find((s) => s.id === server.id);
   const role = data.roles[uid] || 'member';
   const staff = isStaff(role);
   const owner = role === 'owner';
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
     try {
-      return JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '{}');
+      return JSON.parse(localStorage.getItem(collapseKey(server.id)) || '{}');
     } catch {
       return {};
     }
@@ -129,7 +135,7 @@ export function Sidebar({
     setCollapsed((old) => {
       const next = { ...old, [id]: !old[id] };
       try {
-        localStorage.setItem(COLLAPSE_KEY, JSON.stringify(next));
+        localStorage.setItem(collapseKey(server.id), JSON.stringify(next));
       } catch {
         // Preferência apenas local.
       }
@@ -299,9 +305,15 @@ export function Sidebar({
 
   return (
     <nav className="sidebar" aria-label="Comunidade">
+      <ServerRail uid={uid} />
+      <div className="sidebar-main">
       <header className="sidebar-head">
-        <img className="brand-mark" src="/nimbo-icon-128.png" alt="" />
-        <strong>Nimbo</strong>
+        {here && (here.icon || here.id !== MAIN_SERVER) ? (
+          <ServerIcon id={here.id} name={here.name} icon={here.icon} />
+        ) : (
+          <img className="brand-mark" src="/nimbo-icon-128.png" alt="" />
+        )}
+        <strong title={here?.name}>{here?.name || 'Nimbo'}</strong>
         {(staff || data.netAdmins[uid] || Object.keys(data.managers[uid] || {}).length > 0) && (
           <button
             className={'icon-button' + (adminOpen ? ' on' : '')}
@@ -512,6 +524,7 @@ export function Sidebar({
         })}
       </div>
       {footer}
+      </div>
       {peek && !drag && <LivePeek {...peek} />}
       {drop && <div className="drop-line" style={{ top: px(drop.top), left: px(drop.left), width: px(drop.width) }} />}
       {drag && (

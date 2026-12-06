@@ -11,7 +11,7 @@ import {
   update,
 } from 'firebase/database';
 import { db } from './firebase';
-import { accountPath, platformPath, type Server } from './lib/paths';
+import { accountPath, MAIN_SERVER, memberOfPath, platformPath, userServerPath, type Server } from './lib/paths';
 export type Category = { name: string; createdAt: number; createdBy: string; order: number; icon?: string };
 export const DEFAULT_CATEGORY_ID = 'lives';
 export const DEFAULT_CATEGORIES: Record<string, Category> = {
@@ -628,6 +628,17 @@ export function visibleChannelNames(memberId: string, data: AccessData) {
 export type AccessRequest = { email: string; createdAt: number; name?: string; invite?: string; roleId?: string };
 export const watchApproval = (server: Server, uid: string, cb: (approved: boolean) => void, onError: (e: Error) => void) =>
   onValue(ref(db, `${server.root}/approved/` + uid), (s) => cb(s.val() === true), onError);
+// "Membro do Nimbo" é quem aponta, em memberOf/{uid}, para um servidor em que está aprovado: é o que abre
+// perfis, fotos, presença e o servidor de retransmissão, que são do Nimbo inteiro. A própria conta grava,
+// depois de aprovada, e as regras conferem a aprovação a cada leitura.
+export async function proveMembership(server: Server, uid: string) {
+  const at = ref(db, memberOfPath(uid));
+  const current: unknown = await get(at).then(
+    (s) => s.val(),
+    () => null,
+  );
+  if (current !== server.id) await set(at, server.id);
+}
 export const requestAccess = (server: Server, uid: string, email: string) =>
   set(ref(db, `${server.root}/requests/` + uid), { email, createdAt: Date.now() });
 export const watchRequests = (server: Server, cb: (v: Record<string, AccessRequest>) => void, onError: (e: Error) => void) =>
@@ -644,7 +655,9 @@ export async function approveMember(server: Server, uid: string, roleIds: string
   };
   for (const id of roleIds) changes[`roleMembers/${id}/${uid}`] = true;
   if (requestedRole) changes[`roleRequests/${requestedRole}/${uid}`] = null;
-  await update(ref(db, server.root), changes);
+  // O servidor entra na lista da pessoa na mesma gravação (as regras exigem), e o pedido dela ainda tem
+  // de existir neste momento: por isso ele é apagado depois.
+  await update(ref(db), { ...inServer(server, changes), [userServerPath(uid, server.id)]: Date.now() });
   await remove(ref(db, `${server.root}/requests/` + uid)).catch(() => {});
 }
 export const rejectRequest = (server: Server, uid: string, requestedRole = '') =>
@@ -652,6 +665,10 @@ export const rejectRequest = (server: Server, uid: string, requestedRole = '') =
     [`requests/${uid}`]: null,
     ...(requestedRole ? { [`roleRequests/${requestedRole}/${uid}`]: null } : {}),
   });
+// A permissão de rede é do Nimbo, não de um servidor: só o dono do Nimbo a tira, e ele é o dono da
+// comunidade que já existia. Vai numa gravação à parte: junto, o dono de outro servidor teria tudo negado.
+const dropNetAdmin = (server: Server, uid: string) =>
+  server.id === MAIN_SERVER ? remove(ref(db, platformPath(`netAdmins/${uid}`))).catch(() => {}) : Promise.resolve();
 // Revogar tira tudo o que dava acesso: aprovação, nível, cargos e a permissão de rede. Nome e foto ficam.
 export const revokeMember = (server: Server, uid: string, roles: Record<string, true> = {}) =>
   update(ref(db), {
@@ -662,8 +679,29 @@ export const revokeMember = (server: Server, uid: string, roles: Record<string, 
       [`memberRoles/${uid}`]: null,
       ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
     }),
-    [platformPath(`netAdmins/${uid}`)]: null,
+    [userServerPath(uid, server.id)]: null,
+  }).then(() => dropNetAdmin(server, uid));
+/**
+ * A própria conta sai do servidor, levando nível, cargos e gerência (o banco só aceita tudo junto). O
+ * dono não sai: apaga o servidor. `roles`: os cargos que a conta tem.
+ */
+export async function leaveServer(server: Server, uid: string) {
+  // Os cargos da conta neste servidor: cada um tem a conta numa lista, que precisa sair junto.
+  const roles: Record<string, true> = await get(ref(db, `${server.root}/memberRoles/${uid}`)).then(
+    (s) => s.val() || {},
+    () => ({}),
+  );
+  await update(ref(db), {
+    ...inServer(server, {
+      [`approved/${uid}`]: null,
+      [`roles/${uid}`]: null,
+      [`managers/${uid}`]: null,
+      [`memberRoles/${uid}`]: null,
+      ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
+    }),
+    [userServerPath(uid, server.id)]: null,
   });
+}
 // Prévias das lives de uma pessoa num canal (uma leitura só, quando o mouse passa em cima dela).
 export const loadPreviews = (server: Server, roomId: string, uid: string) =>
   get(ref(db, `${server.rooms}/${roomId}/previews/${uid}`)).then(
@@ -850,8 +888,8 @@ export const banMember = (server: Server, uid: string, name: string, roles: Reco
       [`requests/${uid}`]: null,
       ...Object.fromEntries(Object.keys(roles).map((id) => [`roleMembers/${id}/${uid}`, null])),
     }),
-    [platformPath(`netAdmins/${uid}`)]: null,
-  });
+    [userServerPath(uid, server.id)]: null,
+  }).then(() => dropNetAdmin(server, uid));
 export const unbanMember = (server: Server, uid: string) => remove(ref(db, `${server.root}/banned/${uid}`));
 /** Tira a pessoa de um cargo e impede que ela peça para entrar nele de novo (gerente do cargo ou proprietário). */
 export const blockFromRole = (server: Server, uid: string, roleId: string) =>
@@ -869,39 +907,76 @@ export const watchRoleBlocks = (server: Server, roleId: string, cb: (v: Record<s
     () => cb({}),
   );
 
-/** Convite de um cargo: o código vai no link; o pedido de quem entra por ele cai na fila do cargo. */
+/**
+ * Convite: o código vai no link, com o servidor (`s`) quando não é a comunidade do Nimbo. O convite do
+ * servidor leva o pedido ao proprietário; o de um cargo, também à fila daquele cargo.
+ */
 const INVITE_KEY = 'nimbo.invite';
-export const inviteLink = (code: string) => `${location.origin}/?convite=${encodeURIComponent(code)}`;
+const INVITE_CODE = /^[a-z0-9-]{12,40}$/i;
+const INVITE_SERVER = /^(nimbo|-[A-Za-z0-9_-]{19})$/;
+export type Invite = { server: string; code: string };
+const NO_INVITE: Invite = { server: MAIN_SERVER, code: '' };
+export const inviteLink = (server: Server, code: string) =>
+  `${location.origin}/?convite=${encodeURIComponent(code)}` + (server.id === MAIN_SERVER ? '' : `&s=${server.id}`);
+/** Lê um convite de um link colado (ou do código sozinho, que vale para a comunidade do Nimbo). */
+export function parseInvite(text: string): Invite | null {
+  const typed = text.trim();
+  let params = new URLSearchParams();
+  try {
+    params = new URL(typed).searchParams;
+  } catch {
+    // Não é um link: pode ser só o código.
+  }
+  const code = params.get('convite') || typed;
+  const server = params.get('s') || MAIN_SERVER;
+  return INVITE_CODE.test(code) && INVITE_SERVER.test(server) ? { server, code } : null;
+}
 const newInviteCode = () => {
   const bytes = crypto.getRandomValues(new Uint8Array(12));
   return Array.from(bytes, (b) => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
 };
+// Onde fica o código em vigor: o de um cargo, ou (sem cargo) o do servidor.
+const invitePath = (roleId: string) => (roleId ? `roleInvites/${roleId}` : 'serverInvite');
 export const watchRoleInvite = (server: Server, roleId: string, cb: (code: string) => void) =>
   onValue(
-    ref(db, `${server.root}/roleInvites/${roleId}`),
+    ref(db, `${server.root}/${invitePath(roleId)}`),
     (s) => cb(typeof s.val() === 'string' ? s.val() : ''),
     () => cb(''),
   );
-// Gera um convite novo para o cargo; o anterior (se houver) deixa de valer na mesma gravação.
+// Gera um convite novo para o cargo (ou, sem cargo, para o servidor); o anterior (se houver) deixa de
+// valer na mesma gravação.
 export async function renewInvite(server: Server, roleId: string, uid: string, previous = '') {
   const code = newInviteCode();
   await update(ref(db, server.root), {
-    [`invites/${code}`]: { roleId, createdBy: uid, createdAt: Date.now() },
-    [`roleInvites/${roleId}`]: code,
+    [`invites/${code}`]: { ...(roleId ? { roleId } : {}), createdBy: uid, createdAt: Date.now() },
+    [invitePath(roleId)]: code,
     ...(previous ? { [`invites/${previous}`]: null } : {}),
   });
   return code;
 }
 export const revokeInvite = (server: Server, roleId: string, code: string) =>
-  update(ref(db, server.root), { [`invites/${code}`]: null, [`roleInvites/${roleId}`]: null });
+  update(ref(db, server.root), { [`invites/${code}`]: null, [invitePath(roleId)]: null });
 // O convite que a pessoa abriu fica guardado até o pedido ser enviado (o login passa por outra página).
-export function rememberInvite() {
+export function rememberInvite(): Invite {
   try {
-    const code = new URLSearchParams(location.search).get('convite');
-    if (code && /^[a-z0-9-]{12,40}$/i.test(code)) localStorage.setItem(INVITE_KEY, code);
-    return localStorage.getItem(INVITE_KEY) || '';
+    const fromLink = parseInvite(location.href);
+    if (fromLink && new URLSearchParams(location.search).has('convite')) saveInvite(fromLink);
+    const saved = localStorage.getItem(INVITE_KEY) || '';
+    // Guardado antes de haver servidores: só o código, da comunidade do Nimbo.
+    if (INVITE_CODE.test(saved)) return { server: MAIN_SERVER, code: saved };
+    const invite = JSON.parse(saved || 'null') as Partial<Invite> | null;
+    return invite && INVITE_CODE.test(invite.code || '') && INVITE_SERVER.test(invite.server || '')
+      ? { server: invite.server!, code: invite.code! }
+      : NO_INVITE;
   } catch {
-    return '';
+    return NO_INVITE;
+  }
+}
+export function saveInvite(invite: Invite) {
+  try {
+    localStorage.setItem(INVITE_KEY, JSON.stringify(invite));
+  } catch {
+    // Sem armazenamento: o convite vale só nesta página.
   }
 }
 export function forgetInvite() {
@@ -926,44 +1001,28 @@ export const hasRoleNow = (server: Server, uid: string, roleId: string) =>
     () => false,
   );
 
-/** Pedido de entrada: sem convite só o proprietário vê; com convite, também a fila do cargo. */
 export type RoleRequest = { email: string; createdAt: number; name?: string };
-// plain: sem convite válido, o pedido vai só para o proprietário. Quem já é membro passa false: um
-// convite recusado (grupo que bloqueou a pessoa, código velho) não vira pedido solto na fila do dono.
-export async function requestAccessWith(
-  server: Server,
-  uid: string,
-  email: string,
-  name: string,
-  invite: string,
-  plain = true,
-) {
-  const base = { email, createdAt: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) };
-  if (invite) {
-    const roleId = await inviteRole(server, invite);
-    if (roleId) {
-      // Convite válido: o pedido vai para o proprietário e para a fila do cargo, de uma vez.
-      const sent = await update(ref(db, server.root), {
-        [`requests/${uid}`]: { ...base, invite, roleId },
-        [`roleRequests/${roleId}/${uid}`]: base,
-      }).then(
-        () => true,
-        () => false,
-      );
-      if (sent) return roleId;
-    }
-  }
-  if (!plain) return '';
-  // Sem convite nesta sessão: um pedido que já existe fica como está. O convite pode ter sido aberto
-  // em outro lugar (no navegador, e agora a pessoa entrou pelo app): regravar apagaria o cargo pedido,
-  // e quem cuida do grupo não conseguiria mais aprovar.
-  const current = await get(ref(db, `${server.root}/requests/` + uid)).then(
+/**
+ * Pedido de entrada por um convite. Devolve para onde ele foi: 'server' (convite do servidor: só o
+ * proprietário vê), 'role' (convite de um cargo: também a fila do cargo) ou '' quando o convite não vale
+ * mais ou o banco recusou (conta banida do servidor ou bloqueada no cargo).
+ */
+export async function requestByInvite(server: Server, uid: string, email: string, name: string, code: string) {
+  const invite = await get(ref(db, `${server.root}/invites/${code}`)).then(
     (s) => s.val() as { roleId?: unknown } | null,
     () => null,
   );
-  if (current) return typeof current.roleId === 'string' ? current.roleId : '';
-  await set(ref(db, `${server.root}/requests/` + uid), base);
-  return '';
+  if (!invite) return '';
+  const base = { email, createdAt: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) };
+  const roleId = typeof invite.roleId === 'string' ? invite.roleId : '';
+  // Com cargo, o pedido vai para o proprietário e para a fila do cargo, de uma vez.
+  return update(ref(db, server.root), {
+    [`requests/${uid}`]: { ...base, invite: code, ...(roleId ? { roleId } : {}) },
+    ...(roleId ? { [`roleRequests/${roleId}/${uid}`]: base } : {}),
+  }).then(
+    () => (roleId ? ('role' as const) : ('server' as const)),
+    () => '' as const,
+  );
 }
 export const watchRoleRequests = (server: Server, roleId: string, cb: (v: Record<string, RoleRequest>) => void) =>
   onValue(
@@ -973,12 +1032,15 @@ export const watchRoleRequests = (server: Server, roleId: string, cb: (v: Record
   );
 // Aprovação por quem aceita pedidos de um cargo: a pessoa entra só naquele cargo.
 export const approveIntoRole = (server: Server, uid: string, roleId: string) =>
-  update(ref(db, server.root), {
-    [`approved/${uid}`]: true,
-    [`memberRoles/${uid}/${roleId}`]: true,
-    [`roleMembers/${roleId}/${uid}`]: true,
-    [`roleRequests/${roleId}/${uid}`]: null,
-    [`requests/${uid}`]: null,
+  update(ref(db), {
+    ...inServer(server, {
+      [`approved/${uid}`]: true,
+      [`memberRoles/${uid}/${roleId}`]: true,
+      [`roleMembers/${roleId}/${uid}`]: true,
+      [`roleRequests/${roleId}/${uid}`]: null,
+      [`requests/${uid}`]: null,
+    }),
+    [userServerPath(uid, server.id)]: Date.now(),
   });
 export const rejectRoleRequest = (server: Server, uid: string, roleId: string) =>
   update(ref(db, server.root), { [`roleRequests/${roleId}/${uid}`]: null, [`requests/${uid}`]: null });

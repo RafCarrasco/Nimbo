@@ -4,26 +4,71 @@
 Um Discord particular focado em lives, com experiência consistente Windows e Web.
 O mesmo React deve renderizar os canais e perfis no Electron e no navegador.
 
+## Servidores
+Cada pessoa liberada pela dona do Nimbo cria a própria comunidade (um **servidor**), com categorias, canais,
+cargos, convites e membros separados dos outros. A comunidade original é o servidor `nimbo` (id fixo, nunca
+apagado). Os caminhos do banco saem todos de `src/lib/paths.ts`; o que é de vários servidores (lista, criar,
+apagar) fica em `src/servers.ts`, e o que é de dentro de um, em `src/community.ts`.
+
+```
+servers/{s}/                 tudo de um servidor: meta {name, createdBy, createdAt}, icon, approved, requests,
+                             roles, cargos, convites (invites, roleInvites, serverInvite), categorias, canais,
+                             índices e as salas de live (rooms/{canal}/...)
+profiles, avatars, presence, prefs/{uid}    da conta: um perfil só, igual em todos os servidores
+platform/owner/{uid}         a dona do Nimbo (nenhuma regra deixa gravar: só console ou CLI)
+platform/creators/{uid}      quem pode criar servidores (só a dona do Nimbo grava)
+platform/netAdmins, turn, turnUsage         o servidor de retransmissão, um só para todos
+userServers/{uid}/{s}        os servidores da conta (a barra da esquerda); muda na mesma gravação que approved
+memberOf/{uid}               um servidor em que a conta está aprovada: a prova de "membro do Nimbo"
+ownedServers/{uid}/{0|1|2}   os servidores de que a conta é dona (o limite de 3, em posições fixas)
+serverIndex/{s}              nome e dono de cada servidor, para a dona do Nimbo; guarda os apagados (deletedAt)
+```
+
+- **Isolamento**: toda regra de `servers/{s}` consulta só o próprio `{s}`. Dono, administrador, cargo ou
+  convite de um servidor não valem em outro, e a dona do Nimbo não lê dentro do servidor dos outros: ela vê a
+  lista (`serverIndex`), apaga um servidor e decide quem pode criar.
+- **Um dono por servidor**: quem criou (`meta.createdBy`). Não pode ser rebaixado, removido nem sair; o
+  proprietário não promove outro proprietário.
+- **Criar** é uma gravação só, que as regras só aceitam inteira: `meta`, a aprovação e o nível de dono de quem
+  cria, uma posição livre de `ownedServers`, `serverIndex` e `userServers`. O id tem o formato dos ids gerados
+  pelo banco, e id de servidor apagado não volta a ser usado.
+- **Entrar** é só por convite, com aprovação: o convite do servidor (sem cargo, pedido vai ao proprietário) ou o
+  de um cargo (vai também à fila do cargo). O link leva o servidor: `/?convite=CODIGO&s=SERVIDOR` (sem `s`, é o
+  `nimbo`). Sem convite válido as regras recusam o pedido. Quem não está em nenhum servidor vê a tela de colar
+  o convite (`JoinScreen`).
+- **Sair** é da própria conta (menos o dono): aprovação, nível, cargos e gerência saem na mesma gravação.
+  **Apagar** é do dono do servidor ou da dona do Nimbo; fica a marca em `serverIndex`, e a entrada que sobra em
+  `userServers` dos membros é limpa pelo site de cada um ao abrir.
+- **Membro do Nimbo** (lê perfil, foto e presença de um id conhecido, marca presença, lê o TURN) é quem aponta,
+  em `memberOf/{uid}`, para um servidor em que está aprovado agora. A conta grava isso ao abrir um servidor.
+- **Na tela**: `App.tsx` tem o nível da conta (`Account`: servidores, status, presença, convite em mãos) acima
+  da comunidade aberta (`Community`, remontada a cada troca de servidor). O endereço leva `?s=` e `?room=`.
+  Trocar de servidor tira a conta do canal (com live no ar, pergunta antes).
+- **Banimento** vale por servidor. **Tamanho das regras**: o arquivo gerado tem cerca de 236 KB e o gerador
+  falha acima de 245 KiB (o teto documentado é 256 KiB); por isso há uma árvore de regras só, com `$s`.
+- **Migração** do formato antigo (`community/...` e `rooms/...`): `scripts/migrate-servers.mjs`, uma vez, no
+  corte. Nos caminhos citados abaixo, `{s}` é o id do servidor.
+
 ## Modelo
-- `community/profiles/{uid}`: nome e metadados de perfil, mais os opcionais cor do cartão, "sobre mim" e status personalizado.
-- `community/channels/{channelId}`: metadados dos canais gerenciáveis.
-- `community/roles/{uid}`: owner/admin/member. Apenas owner concede admin.
-- `rooms/{channelId}`: presença de sessão, ofertas, ICE e lives WebRTC.
+- `profiles/{uid}`: nome e metadados de perfil, mais os opcionais cor do cartão, "sobre mim" e status personalizado.
+- `servers/{s}/channels/{channelId}`: metadados dos canais gerenciáveis.
+- `servers/{s}/roles/{uid}`: owner/admin/member. Apenas owner concede admin.
+- `servers/{s}/rooms/{channelId}`: presença de sessão, ofertas, ICE e lives WebRTC.
   - `streams/{uid}/{screen|camera}`: a live anunciada. `startedAt` é na hora do servidor (o tempo no ar sai
     certo mesmo com o relógio de alguém errado); `game` é o nome do jogo, só quando a fonte é um jogo.
   - `watching/{quem assiste}/{quem transmite}/{screen|camera}`: a plateia de cada live. Cada pessoa escreve só
     a própria e ela some quando a conexão cai.
-- `community/access/{channelId}/{uid}`: futura lista de acesso por canal.
+- `servers/{s}/access/{channelId}/{uid}`: futura lista de acesso por canal.
 - Canais padrão: geral e competitivo.
 
 ## Quem vê o quê (níveis e cargos)
 Vale o que está em `scripts/build-rules.mjs` (gera `database.rules.json`); a interface só espelha.
 
-- **Nível** (`community/roles/{uid}`): `owner`, `admin` ou `member`. Só o proprietário vê tudo.
+- **Nível** (`servers/{s}/roles/{uid}`): `owner`, `admin` ou `member`. Só o proprietário vê tudo.
   Administrador cria e organiza categorias e canais **que enxerga** e remove sessões abandonadas
   desses canais; não aprova pessoas, não mexe em cargos e não entra em grupo do qual não faz parte.
-- **Cargos** (grupos de amigos): `community/roleDefs/{id}` (nome e cor), `community/memberRoles/{uid}/{id}`
-  (o que as regras consultam) e `community/roleMembers/{id}/{uid}` (o mesmo dado ao contrário, gravado
+- **Cargos** (grupos de amigos): `servers/{s}/roleDefs/{id}` (nome e cor), `servers/{s}/memberRoles/{uid}/{id}`
+  (o que as regras consultam) e `servers/{s}/roleMembers/{id}/{uid}` (o mesmo dado ao contrário, gravado
   junto por `setMemberRole`). Uma categoria ou canal pode exigir até 5 cargos
   (`categoryRoles`, `channelRoles`): só quem tem um deles lê os metadados e a sala. Sem cargo marcado,
   vale só o nível mínimo (`categoryAccess`, `channelAccess`).
@@ -60,7 +105,7 @@ Vale o que está em `scripts/build-rules.mjs` (gera `database.rules.json`); a in
 - **Quem mantém os índices**: toda função que cria, move, apaga ou muda os cargos de um lugar grava o índice junto
   (`src/community.ts`). O app do proprietário confere e acerta o que sair do lugar (`repairIndexes`, como já fazia
   o `repairRoleMembers`): só mexe nos quatro índices, nunca em `categoryRoles`, `channelRoles` ou nos níveis.
-- **Carimbo de permissões** (`community/accessRev`, um número): mudança de nível, ou de cargo da categoria padrão
+- **Carimbo de permissões** (`servers/{s}/accessRev`, um número): mudança de nível, ou de cargo da categoria padrão
   e dos canais do sistema, não mexe em índice nenhum; quem grava carimba, e os apps abertos conferem de novo o que
   podem ver. Todo aprovado lê o número; ele não diz o que mudou.
 
@@ -69,18 +114,18 @@ Um cargo funciona como um **ambiente**: pessoas, canais e quem cuida dele. Serve
 dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é regra do banco; a tela só espelha.
 
 - **Barra de pessoas** (`MemberList.tsx`, à direita): online e offline. Cada um vê quem divide um cargo com ele; o
-  proprietário vê todos os aprovados. Presença em `community/presence/{uid}` (`sessions/{sid}` enquanto a conexão
+  proprietário vê todos os aprovados. Presença em `presence/{uid}` (`sessions/{sid}` enquanto a conexão
   durar, `seen` na saída): só a própria conta grava, um aprovado lê uma pessoa por vez, o proprietário lista.
-- **Quem cuida de um grupo** (`community/managers/{uid}/{roleId}`, só o proprietário grava): `accept` aprova os
+- **Quem cuida de um grupo** (`servers/{s}/managers/{uid}/{roleId}`, só o proprietário grava): `accept` aprova os
   pedidos do grupo; `members` tira gente do grupo e bloqueia a volta. Não vê outros cargos, outras pessoas nem
   outros canais, não muda nível e não bane da comunidade. Quem recebe um grupo para cuidar entra nele junto.
-- **Convite** (`community/invites/{code}` → cargo; `roleInvites/{roleId}` guarda o código atual): o link é
+- **Convite** (`servers/{s}/invites/{code}` → cargo; `roleInvites/{roleId}` guarda o código atual): o link é
   `/?convite=CODE`. Quem entra por ele deixa o pedido em `requests/{uid}` (o dono vê) e em
   `roleRequests/{roleId}/{uid}` (quem cuida vê). Aprovar pelo grupo libera a conta **e** dá só aquele cargo, na
   mesma gravação. Gerar um convite novo invalida o anterior.
-- **Banir** (`community/banned/{uid}`, só o proprietário): tira aprovação, nível e cargos e recusa pedidos novos.
+- **Banir** (`servers/{s}/banned/{uid}`, só o proprietário): tira aprovação, nível e cargos e recusa pedidos novos.
   **Bloquear num grupo** (`roleBans/{roleId}/{uid}`): tira do cargo e recusa pedido para aquele cargo.
-- **Apelido** (`community/nicks/{uid}`, só o proprietário): aparece no lugar do nome que a pessoa escolheu.
+- **Apelido** (`servers/{s}/nicks/{uid}`, só o proprietário): aparece no lugar do nome que a pessoa escolheu.
 - **Fechar o que já existe**: categoria sem cargo marcado continua aberta a todo aprovado. Em Cargos → Acesso, a
   caixa "Fechar o que está aberto neste cargo" põe os membros de hoje no cargo e prende a ele as categorias abertas
   (`lockIntoRole`). A aba Canais mostra "só X" ou "aberta a todos" em cada categoria.
@@ -88,8 +133,8 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   categoria que enxerga.
 - **Baixar o app**: `DownloadApp.tsx` aponta para o instalador do Release mais recente; só aparece no navegador.
 - **Status** (04/12/2026; cartão de perfil em `ProfileCard.tsx`, abre ao clicar na própria foto no rodapé): online,
-  ausente, não perturbe ou invisível. A escolha fica em `community/prefs/{uid}/status`, que só a própria conta lê.
-  Ausente e não perturbe viram também a marca pública `community/presence/{uid}/status` (as duas gravadas juntas,
+  ausente, não perturbe ou invisível. A escolha fica em `prefs/{uid}/status`, que só a própria conta lê.
+  Ausente e não perturbe viram também a marca pública `presence/{uid}/status` (as duas gravadas juntas,
   `setStatus`). **Invisível não tem marca pública**: quem escolhe não grava sessão em `presence`, a marca de
   ausente / não perturbe fica como estava (como quando se fecha o Nimbo) e o que estava combinado para a queda da
   conexão é desfeito, para o "visto há…" não entregar quando a pessoa fechou o Nimbo de verdade. Para os outros é
@@ -110,7 +155,7 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   "membro desde". Cargos só aparecem para o proprietário (todos os da pessoa) e para quem cuida de um cargo (só os
   que cuida); o selo de nível (proprietário, administrador) só para quem recebe o nível: o proprietário vê o de
   todos, cada um vê o seu. Nada disso é escondido só na tela: são dados que as regras já não entregam aos demais.
-- **Cor, "sobre mim" e status personalizado**: campos opcionais de `community/profiles/{uid}` (`accent`, `about`,
+- **Cor, "sobre mim" e status personalizado**: campos opcionais de `profiles/{uid}` (`accent`, `about`,
   `custom: { text, emoji, until }`), que só a própria conta grava (`saveProfile`, `setCustomStatus`) e que lê quem
   já lia o perfil. O prazo do status é um instante (`until`): quem mostra confere (`activeCustom`) e o app da
   própria pessoa apaga quando vence; nada roda no servidor. A frase só é mostrada enquanto a pessoa está online.
@@ -123,7 +168,7 @@ dono não conhece sem que ela veja os canais e as pessoas dele. Tudo abaixo é r
   não recebe ordem. Ao desconectar, se o app da pessoa não sair em 3 s, a sessão dela é removida.
 - **Emoji de canais e categorias**: campo opcional `icon` em `channels/{id}` e `categories/{id}`, gravado por quem
   já edita o lugar (Configurações → Visão geral). Os lugares que vêm com o Nimbo (Lives, Geral, Competitivo) não
-  têm nó próprio: o emoji deles fica em `community/systemIcons/{id}`, que todo aprovado lê e só o proprietário
+  têm nó próprio: o emoji deles fica em `servers/{s}/systemIcons/{id}`, que todo aprovado lê e só o proprietário
   grava.
 - **Ordem (arrastar)**: a equipe arrasta canais (dentro da categoria ou para outra) e categorias na barra lateral.
   Canal: `order` opcional (sem ele vale `createdAt`); categoria: `order`, repetido em `categoryIds` quando ela é

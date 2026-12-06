@@ -55,8 +55,8 @@ npm run rules:build
 npm run test:rules
 ```
 
-Publique as regras **junto** com o Hosting: o cliente atual lê `rooms/{id}/members|streams|signals/{uid}`
-separadamente e depende das regras novas.
+Publique as regras **junto** com o Hosting: o cliente lê cada servidor em `servers/{id}/...` (as salas em
+`servers/{id}/rooms/{canal}/members|streams|signals/{uid}`) e depende das regras novas.
 
 ```powershell
 npm run build

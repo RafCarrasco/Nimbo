@@ -1,26 +1,42 @@
-// Somente para o emulador local: aprova todas as solicitações pendentes.
-// A conta owner@nimbo.test vira proprietária; as demais, membros.
+// Somente para o emulador local: põe no servidor `nimbo` todas as contas que já entraram no app.
+// A conta owner@nimbo.test vira a proprietária do servidor e a dona do Nimbo; as demais, membros.
 // Uso: entre no app com ?devUser=owner (e outros nomes) e depois rode `npm run emulator:approve`.
-const base = 'http://127.0.0.1:9000';
+// Emuladores em outras portas: FIREBASE_DATABASE_EMULATOR_HOST e FIREBASE_AUTH_EMULATOR_HOST.
+const db = 'http://' + (process.env.FIREBASE_DATABASE_EMULATOR_HOST || '127.0.0.1:9000');
+const auth = 'http://' + (process.env.FIREBASE_AUTH_EMULATOR_HOST || '127.0.0.1:9099');
 const ns = '?ns=demo-nimbo-default-rtdb';
 const headers = { Authorization: 'Bearer owner', 'Content-Type': 'application/json' };
+const SERVER = 'nimbo';
+const json = (url) => fetch(url, { headers }).then((res) => res.json());
 
-const res = await fetch(`${base}/community/requests.json${ns}`, { headers });
-const requests = (await res.json()) || {};
+// As contas vêm do emulador de login, não dos pedidos de entrada: enquanto o servidor não tem dono, as
+// regras recusam o pedido (o servidor ainda "não existe").
+const { users = [] } = await json(`${auth}/identitytoolkit.googleapis.com/v1/projects/demo-nimbo/accounts:batchGet`);
+const approved = (await json(`${db}/servers/${SERVER}/approved.json${ns}`)) || {};
+const now = Date.now();
 const patch = {};
-for (const [uid, request] of Object.entries(requests)) {
-  patch[`community/approved/${uid}`] = true;
-  patch[`community/roles/${uid}`] = request.email.startsWith('owner@') ? 'owner' : 'member';
-  patch[`community/requests/${uid}`] = null;
+const added = [];
+for (const { localId: uid, email = '' } of users) {
+  if (approved[uid] === true) continue;
+  const owner = email.startsWith('owner@');
+  patch[`servers/${SERVER}/approved/${uid}`] = true;
+  patch[`servers/${SERVER}/roles/${uid}`] = owner ? 'owner' : 'member';
+  patch[`servers/${SERVER}/requests/${uid}`] = null;
+  // A lista de servidores da conta e a prova de que ela é membro do Nimbo andam junto com a aprovação.
+  patch[`userServers/${uid}/${SERVER}`] = now;
+  patch[`memberOf/${uid}`] = SERVER;
+  if (owner) {
+    patch[`servers/${SERVER}/meta`] = { name: 'Nimbo', createdBy: uid, createdAt: now };
+    // A lista que a dona do Nimbo vê (o nome fica nos dois lugares; renomear exige os dois).
+    patch[`serverIndex/${SERVER}`] = { name: 'Nimbo', createdBy: uid, createdAt: now };
+    patch[`platform/owner/${uid}`] = true;
+  }
+  added.push(email || uid);
 }
-if (!Object.keys(patch).length) {
-  console.log('Nenhuma solicitação pendente no emulador.');
+if (!added.length) {
+  console.log('Nenhuma conta nova no emulador. Entre no app com ?devUser=nome e rode de novo.');
 } else {
-  await fetch(`${base}/.json${ns}`, { method: 'PATCH', headers, body: JSON.stringify(patch) });
-  console.log(
-    'Aprovados:',
-    Object.values(requests)
-      .map((r) => r.email)
-      .join(', '),
-  );
+  const res = await fetch(`${db}/.json${ns}`, { method: 'PATCH', headers, body: JSON.stringify(patch) });
+  if (!res.ok) throw new Error(`O emulador recusou a gravação: ${res.status}`);
+  console.log('Aprovados:', added.join(', '));
 }
