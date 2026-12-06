@@ -32,4 +32,3 @@ export const platformPath = (sub: string) => `platform/${sub}`;
 /** Os servidores de uma conta (`userServers/{uid}/{servidor}`): entra e sai junto com a aprovação. */
 export const userServerPath = (uid: string, serverId: string) => `userServers/${uid}/${serverId}`;
 /** O servidor que prova que a conta é membro do Nimbo: um em que ela está aprovada. */
-export const memberOfPath = (uid: string) => `memberOf/${uid}`;

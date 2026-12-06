@@ -29,15 +29,22 @@
           ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner')",
           "$uid": {
             ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
-            ".write": "(((((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner') && ($uid !== auth.uid || newData.val() === true) && (newData.val() !== true || (root.child('servers/'+$s+'/requests').child($uid).exists() && !root.child('servers/'+$s+'/banned').child($uid).exists()))) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && newData.val() === true && (root.child('servers/'+$s+'/requests').child($uid).child('roleId').exists() && root.child('servers/'+$s+'/managers').child(auth.uid).child(root.child('servers/'+$s+'/requests').child($uid).child('roleId').val()).child('accept').val() === true) && !root.child('servers/'+$s+'/banned').child($uid).exists()) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && !root.child('servers/'+$s+'/meta').exists() && newData.parent().parent().child('meta/createdBy').val() === auth.uid) && $uid === auth.uid && newData.val() === true) || (((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && $uid === auth.uid && !newData.exists() && root.child('servers/'+$s+'/roles').child(auth.uid).val() !== 'owner' && !newData.parent().parent().child('approved').child($uid).exists()) && !newData.parent().parent().child('roles').child($uid).exists() && !newData.parent().parent().child('memberRoles').child($uid).exists() && !newData.parent().parent().child('managers').child($uid).exists())) && (newData.val() === true) === newData.parent().parent().parent().parent().child('userServers/'+$uid+'/'+$s).exists())",
+            ".write": "(((((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner') && ($uid !== auth.uid || newData.val() === true) && (newData.val() !== true || (root.child('servers/'+$s+'/requests').child($uid).exists() && !root.child('servers/'+$s+'/banned').child($uid).exists()))) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && newData.val() === true && (root.child('servers/'+$s+'/requests').child($uid).child('roleId').exists() && root.child('servers/'+$s+'/managers').child(auth.uid).child(root.child('servers/'+$s+'/requests').child($uid).child('roleId').val()).child('accept').val() === true) && !root.child('servers/'+$s+'/banned').child($uid).exists()) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && !root.child('servers/'+$s+'/meta').exists() && newData.parent().parent().child('meta/createdBy').val() === auth.uid) && $uid === auth.uid && newData.val() === true) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && $uid === auth.uid && newData.val() === true && root.child('servers/'+$s+'/meta').exists() && !root.child('servers/'+$s+'/banned').child($uid).exists() && !newData.parent().parent().child('roles').child($uid).exists() && newData.parent().parent().child('joinedBy').child($uid).isString() && newData.parent().parent().child('joinedBy').child($uid).val().matches(/^[A-Za-z0-9-]{12,40}$/) && root.child('servers/'+$s+'/invites').child(newData.parent().parent().child('joinedBy').child($uid).val()).exists() && !root.child('servers/'+$s+'/invites').child(newData.parent().parent().child('joinedBy').child($uid).val()).child('roleId').exists()) || (((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && $uid === auth.uid && !newData.exists() && root.child('servers/'+$s+'/roles').child(auth.uid).val() !== 'owner' && !newData.parent().parent().child('approved').child($uid).exists()) && !newData.parent().parent().child('roles').child($uid).exists() && !newData.parent().parent().child('memberRoles').child($uid).exists() && !newData.parent().parent().child('managers').child($uid).exists())) && (newData.val() === true) === newData.parent().parent().parent().parent().child('userServers/'+$uid+'/'+$s).exists())",
             ".validate": "newData.isBoolean()"
+          }
+        },
+        "joinedBy": {
+          ".read": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner')",
+          "$uid": {
+            ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
+            ".validate": "newData.isString() && newData.val().matches(/^[A-Za-z0-9-]{12,40}$/)"
           }
         },
         "requests": {
           ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner')",
           "$uid": {
             ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
-            ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && root.child('servers/'+$s+'/meta').exists() && auth.token.email === newData.child('email').val() && !root.child('servers/'+$s+'/banned').child(auth.uid).exists()) || (auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && !newData.exists()) || (((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner') && !newData.exists()) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && !newData.exists() && data.child('roleId').exists() && root.child('servers/'+$s+'/managers').child(auth.uid).child(data.child('roleId').val()).child('accept').val() === true))",
+            ".write": "(((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && auth.uid === $uid && root.child('servers/'+$s+'/meta').exists() && auth.token.email === newData.child('email').val() && !root.child('servers/'+$s+'/banned').child(auth.uid).exists()) || (auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && !newData.exists()) || (((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && root.child('servers/'+$s+'/roles').child(auth.uid).val() === 'owner') && !newData.exists()) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('servers/'+$s+'/approved').child(auth.uid).val() === true) && !newData.exists() && data.child('roleId').exists() && root.child('servers/'+$s+'/managers').child(auth.uid).child(data.child('roleId').val()).child('accept').val() === true))",
             ".validate": "(newData.hasChildren(['email','createdAt']) && newData.child('email').isString() && newData.child('createdAt').isNumber() && newData.child('invite').isString() && root.child('servers/'+$s+'/invites').child(newData.child('invite').val()).exists() && root.child('servers/'+$s+'/invites').child(newData.child('invite').val()).child('roleId').val() === newData.child('roleId').val() && (!newData.child('roleId').exists() || !root.child('servers/'+$s+'/roleBans').child(newData.child('roleId').val()).child($uid).exists()))",
             "email": {
               ".validate": "newData.isString() && newData.val().length <= 200"
@@ -428,19 +435,19 @@
     },
     "presence": {
       "$uid": {
-        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true)",
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true)",
         "sessions": {
           "$sid": {
-            ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && (!newData.exists() || (auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true)))",
+            ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && (!newData.exists() || (auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true)))",
             ".validate": "newData.val() === true && $sid.length <= 24"
           }
         },
         "seen": {
-          ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true) && auth.uid === $uid)",
+          ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && auth.uid === $uid)",
           ".validate": "newData.isNumber()"
         },
         "status": {
-          ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true) && auth.uid === $uid)",
+          ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && auth.uid === $uid)",
           ".validate": "newData.val() === 'idle' || newData.val() === 'dnd'"
         },
         "$other": {
@@ -451,7 +458,7 @@
     "prefs": {
       "$uid": {
         ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
-        ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true) && auth.uid === $uid)",
+        ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && auth.uid === $uid)",
         "status": {
           ".validate": "newData.val() === 'idle' || newData.val() === 'dnd' || newData.val() === 'invisible'"
         },
@@ -462,8 +469,8 @@
     },
     "profiles": {
       "$uid": {
-        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true)",
-        ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true) && auth.uid === $uid && newData.exists())",
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true)",
+        ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && auth.uid === $uid && newData.exists())",
         ".validate": "(newData.hasChildren(['displayName','createdAt','updatedAt']) && (newData.child('displayName').isString() && newData.child('displayName').val().length >= 3 && newData.child('displayName').val().length <= 24) && newData.child('createdAt').isNumber() && newData.child('updatedAt').isNumber())",
         "displayName": {
           ".validate": "newData.isString()"
@@ -502,8 +509,8 @@
     },
     "avatars": {
       "$uid": {
-        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true)",
-        ".write": "(((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true) && auth.uid === $uid) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true) && !newData.exists()))",
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true)",
+        ".write": "(((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && auth.uid === $uid) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true) && !newData.exists()))",
         ".validate": "(newData.isString() && (((newData.val().beginsWith('data:image/webp;base64,') || newData.val().beginsWith('data:image/jpeg;base64,') || newData.val().beginsWith('data:image/png;base64,')) && newData.val().length <= 24000) || (newData.val().beginsWith('https://lh3.googleusercontent.com/') && newData.val().length <= 400)))"
       }
     },
@@ -511,6 +518,50 @@
       "owner": {
         "$uid": {
           ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)"
+        }
+      },
+      "admins": {
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true)",
+        "$uid": {
+          ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
+          ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true)",
+          ".validate": "newData.val() === true"
+        }
+      },
+      "members": {
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true)",
+        "$uid": {
+          ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
+          ".write": "(((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && (root.child('platform/owner').child(auth.uid).val() === true || root.child('platform/admins').child(auth.uid).val() === true)) && newData.val() === true && root.child('platform/requests').child($uid).exists()) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true) && !newData.exists() && $uid !== auth.uid))",
+          ".validate": "newData.val() === true"
+        }
+      },
+      "requests": {
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && (root.child('platform/owner').child(auth.uid).val() === true || root.child('platform/admins').child(auth.uid).val() === true))",
+        "$uid": {
+          ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
+          ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && newData.exists() && auth.token.email === newData.child('email').val() && root.child('platform/members').child($uid).val() !== true && !root.child('platform/refused').child($uid).exists()) || (auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid && !newData.exists()) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && (root.child('platform/owner').child(auth.uid).val() === true || root.child('platform/admins').child(auth.uid).val() === true)) && !newData.exists()))",
+          ".validate": "newData.hasChildren(['email','createdAt'])",
+          "email": {
+            ".validate": "newData.isString() && newData.val().length <= 200"
+          },
+          "createdAt": {
+            ".validate": "newData.isNumber() && newData.val() <= now"
+          },
+          "name": {
+            ".validate": "newData.isString() && newData.val().length <= 60"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      },
+      "refused": {
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && (root.child('platform/owner').child(auth.uid).val() === true || root.child('platform/admins').child(auth.uid).val() === true))",
+        "$uid": {
+          ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && auth.uid === $uid)",
+          ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && (root.child('platform/owner').child(auth.uid).val() === true || root.child('platform/admins').child(auth.uid).val() === true))",
+          ".validate": "newData.val() === true"
         }
       },
       "creators": {
@@ -524,21 +575,21 @@
       "netAdmins": {
         ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true)",
         "$uid": {
-          ".read": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true) && auth.uid === $uid)",
+          ".read": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && auth.uid === $uid)",
           ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true)",
           ".validate": "newData.val() === true"
         }
       },
       "turnUsage": {
-        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true)",
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true)",
         "$month": {
-          ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true)",
+          ".write": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true)",
           ".validate": "(newData.isNumber() && $month.matches(/^[0-9]{4}-[0-9]{2}$/) && ((!data.exists() && newData.val() >= 0 && newData.val() <= 5000000000) || (data.exists() && newData.val() >= data.val() && newData.val() - data.val() <= 5000000000)))"
         }
       },
       "turn": {
-        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true)",
-        ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('memberOf').child(auth.uid).isString() && root.child('memberOf').child(auth.uid).val().matches(/^(nimbo|-[A-Za-z0-9_-]{19})$/) && root.child('servers/'+root.child('memberOf').child(auth.uid).val()+'/approved/'+auth.uid).val() === true) && root.child('platform/netAdmins').child(auth.uid).val() === true))",
+        ".read": "(auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true)",
+        ".write": "((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/owner').child(auth.uid).val() === true) || ((auth != null && auth.token.firebase.sign_in_provider === 'google.com' && root.child('platform/members').child(auth.uid).val() === true) && root.child('platform/netAdmins').child(auth.uid).val() === true))",
         ".validate": "newData.hasChildren(['urls','username','credential','updatedAt'])",
         "urls": {
           ".validate": "(newData.isString() && (newData.val().beginsWith('turn:') || newData.val().beginsWith('turns:')) && newData.val().length <= 600)"

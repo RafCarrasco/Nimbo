@@ -11,7 +11,7 @@ import {
   update,
 } from 'firebase/database';
 import { db } from './firebase';
-import { accountPath, MAIN_SERVER, memberOfPath, platformPath, userServerPath, type Server } from './lib/paths';
+import { accountPath, MAIN_SERVER, platformPath, userServerPath, type Server } from './lib/paths';
 export type Category = { name: string; createdAt: number; createdBy: string; order: number; icon?: string };
 export const DEFAULT_CATEGORY_ID = 'lives';
 export const DEFAULT_CATEGORIES: Record<string, Category> = {
@@ -628,17 +628,6 @@ export function visibleChannelNames(memberId: string, data: AccessData) {
 export type AccessRequest = { email: string; createdAt: number; name?: string; invite?: string; roleId?: string };
 export const watchApproval = (server: Server, uid: string, cb: (approved: boolean) => void, onError: (e: Error) => void) =>
   onValue(ref(db, `${server.root}/approved/` + uid), (s) => cb(s.val() === true), onError);
-// "Membro do Nimbo" é quem aponta, em memberOf/{uid}, para um servidor em que está aprovado: é o que abre
-// perfis, fotos, presença e o servidor de retransmissão, que são do Nimbo inteiro. A própria conta grava,
-// depois de aprovada, e as regras conferem a aprovação a cada leitura.
-export async function proveMembership(server: Server, uid: string) {
-  const at = ref(db, memberOfPath(uid));
-  const current: unknown = await get(at).then(
-    (s) => s.val(),
-    () => null,
-  );
-  if (current !== server.id) await set(at, server.id);
-}
 export const requestAccess = (server: Server, uid: string, email: string) =>
   set(ref(db, `${server.root}/requests/` + uid), { email, createdAt: Date.now() });
 export const watchRequests = (server: Server, cb: (v: Record<string, AccessRequest>) => void, onError: (e: Error) => void) =>
@@ -1003,9 +992,9 @@ export const hasRoleNow = (server: Server, uid: string, roleId: string) =>
 
 export type RoleRequest = { email: string; createdAt: number; name?: string };
 /**
- * Pedido de entrada por um convite. Devolve para onde ele foi: 'server' (convite do servidor: só o
- * proprietário vê), 'role' (convite de um cargo: também a fila do cargo) ou '' quando o convite não vale
- * mais ou o banco recusou (conta banida do servidor ou bloqueada no cargo).
+ * Usa um convite. Devolve o que aconteceu: 'joined' (convite do servidor: a conta entrou direto), 'role'
+ * (convite de um cargo: o pedido foi para o proprietário e para a fila do cargo) ou '' quando o convite não
+ * vale mais ou o banco recusou (conta que não é do Nimbo, banida do servidor ou bloqueada no cargo).
  */
 export async function requestByInvite(server: Server, uid: string, email: string, name: string, code: string) {
   const invite = await get(ref(db, `${server.root}/invites/${code}`)).then(
@@ -1015,12 +1004,22 @@ export async function requestByInvite(server: Server, uid: string, email: string
   if (!invite) return '';
   const base = { email, createdAt: Date.now(), ...(name ? { name: name.slice(0, 60) } : {}) };
   const roleId = typeof invite.roleId === 'string' ? invite.roleId : '';
+  // Convite do servidor (sem cargo): a conta entra direto, gravando o código que usou. As regras só
+  // aceitam de membro do Nimbo que não está banido do servidor, com um convite que vale agora.
+  if (!roleId)
+    return update(ref(db), {
+      ...inServer(server, { [`approved/${uid}`]: true, [`joinedBy/${uid}`]: code }),
+      [userServerPath(uid, server.id)]: Date.now(),
+    }).then(
+      () => 'joined' as const,
+      () => '' as const,
+    );
   // Com cargo, o pedido vai para o proprietário e para a fila do cargo, de uma vez.
   return update(ref(db, server.root), {
     [`requests/${uid}`]: { ...base, invite: code, ...(roleId ? { roleId } : {}) },
     ...(roleId ? { [`roleRequests/${roleId}/${uid}`]: base } : {}),
   }).then(
-    () => (roleId ? ('role' as const) : ('server' as const)),
+    () => 'role' as const,
     () => '' as const,
   );
 }

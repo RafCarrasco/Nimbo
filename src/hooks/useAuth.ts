@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { completeGoogleRedirect, observeUser, signInDevUser } from '../session';
-import { proveMembership, watchApproval } from '../community';
+import { watchApproval } from '../community';
 import { errorMessage } from '../lib/errors';
 import type { Server } from '../lib/paths';
 import { reloadIfOutdated } from '../lib/version';
@@ -56,17 +56,8 @@ export function useAccess(server: Server, uid: string, enabled: boolean): Access
       server,
       uid,
       (value) => {
-        if (value) {
-          // Aprovada: antes de abrir a comunidade, a conta aponta o servidor que prova que ela é membro do
-          // Nimbo. Sem isso o banco recusa perfis, fotos e presença.
-          void proveMembership(server, uid).then(
-            () => live && setApproval({ key, value }),
-            (e) => live && setError(errorMessage(e)),
-          );
-          return;
-        }
         // Sem aprovação não há pedido automático: entra-se num servidor por convite (ver Account, no App).
-        setApproval({ key, value });
+        if (live) setApproval({ key, value });
       },
       // Leitura da própria aprovação recusada. Pode ser o banco que mudou de formato com esta página
       // aberta: havendo versão nova publicada, recarrega para pegá-la em vez de mostrar o erro.

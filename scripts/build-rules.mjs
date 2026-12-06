@@ -26,17 +26,21 @@ const after = (n) => 'newData' + '.parent()'.repeat(n);
 const nimboOwner = and(google, "root.child('platform/owner').child(auth.uid).val() === true");
 // Id de servidor: `nimbo` (a comunidade que já existia) ou um id gerado pelo banco.
 const SERVER_ID = '/^(nimbo|-[A-Za-z0-9_-]{19})$/';
-// Membro do Nimbo: quem está aprovado em algum servidor. Cada conta aponta um deles em memberOf/{uid}, e a
-// aprovação é conferida lá a cada leitura: quem sai, ou tem o servidor apagado, deixa de ser na hora. O
-// valor entra no caminho, então só vale com formato de id: com uma barra no meio ele apontaria para
-// outro lugar do banco. O formato é conferido ao gravar (ver memberOf) e de novo aqui, ao usar.
-const proof = "root.child('memberOf').child(auth.uid)";
-const nimboMember = and(
+// Membro do Nimbo: quem um administrador do Nimbo aprovou (platform/members). Sem isso a conta não usa o
+// app: não lê perfis, fotos, presença nem o servidor de retransmissão, não pede entrada nem entra em
+// servidor. Estar num servidor não torna ninguém membro do Nimbo.
+const nimboMember = and(google, "root.child('platform/members').child(auth.uid).val() === true");
+// Administrador do Nimbo: o dono, ou quem ele nomeou (platform/admins). Aprova e recusa quem pede para
+// entrar no Nimbo. Não enxerga os servidores dos outros.
+const nimboAdmin = and(
   google,
-  `${proof}.isString()`,
-  `${proof}.val().matches(${SERVER_ID})`,
-  `root.child('servers/'+${proof}.val()+'/approved/'+auth.uid).val() === true`,
+  or(
+    "root.child('platform/owner').child(auth.uid).val() === true",
+    "root.child('platform/admins').child(auth.uid).val() === true",
+  ),
 );
+// Código de convite: entra num caminho das regras, então sem barra (apontaria para outro lugar do banco).
+const INVITE_CODE = '/^[A-Za-z0-9-]{12,40}$/';
 
 // Id de um servidor novo: sempre gerado pelo banco. `nimbo` não pode ser criado nem apagado.
 const NEW_SERVER_ID = '/^-[A-Za-z0-9_-]{19}$/';
@@ -419,6 +423,55 @@ const account = {
 const platform = {
   // Dono do Nimbo. Cada conta lê só a própria marca; nenhuma regra deixa gravar (só console ou CLI).
   owner: { $uid: { '.read': and(google, 'auth.uid === $uid') } },
+  // Administradores do Nimbo: só o dono nomeia. Cada conta lê a própria marca.
+  admins: {
+    '.read': nimboOwner,
+    $uid: { '.read': and(google, 'auth.uid === $uid'), '.write': nimboOwner, '.validate': 'newData.val() === true' },
+  },
+  // Membros do Nimbo. Os membros leem a lista (só os ids: nome e foto vêm dos perfis; e-mail, de lugar
+  // nenhum). Um administrador do Nimbo põe quem pediu; só o dono tira alguém, e nunca a si mesmo.
+  members: {
+    '.read': nimboMember,
+    $uid: {
+      '.read': and(google, 'auth.uid === $uid'),
+      '.write': or(
+        and(nimboAdmin, 'newData.val() === true', "root.child('platform/requests').child($uid).exists()"),
+        and(nimboOwner, '!newData.exists()', '$uid !== auth.uid'),
+      ),
+      '.validate': 'newData.val() === true',
+    },
+  },
+  // Pedido de entrada no Nimbo: a própria conta faz (com o e-mail dela), se ainda não é membro e não foi
+  // recusada. Os administradores do Nimbo leem a fila e apagam o pedido ao aprovar ou recusar.
+  requests: {
+    '.read': nimboAdmin,
+    $uid: {
+      '.read': and(google, 'auth.uid === $uid'),
+      '.write': or(
+        and(
+          google,
+          'auth.uid === $uid',
+          'newData.exists()',
+          "auth.token.email === newData.child('email').val()",
+          "root.child('platform/members').child($uid).val() !== true",
+          "!root.child('platform/refused').child($uid).exists()",
+        ),
+        and(google, 'auth.uid === $uid', '!newData.exists()'),
+        and(nimboAdmin, '!newData.exists()'),
+      ),
+      '.validate': "newData.hasChildren(['email','createdAt'])",
+      email: { '.validate': 'newData.isString() && newData.val().length <= 200' },
+      createdAt: { '.validate': 'newData.isNumber() && newData.val() <= now' },
+      // Nome da conta Google, para quem aprova reconhecer a pessoa.
+      name: { '.validate': 'newData.isString() && newData.val().length <= 60' },
+      $other: { '.validate': false },
+    },
+  },
+  // Quem teve o pedido recusado: não consegue pedir de novo até um administrador do Nimbo desfazer.
+  refused: {
+    '.read': nimboAdmin,
+    $uid: { '.read': and(google, 'auth.uid === $uid'), '.write': nimboAdmin, '.validate': 'newData.val() === true' },
+  },
   // Quem pode criar servidores: só o dono do Nimbo escolhe. Cada conta lê a própria marca.
   creators: {
     '.read': nimboOwner,
@@ -470,6 +523,7 @@ const platform = {
 };
 
 // Um servidor (comunidade): servers/{servidor}/...
+const joinCode = "newData.parent().parent().child('joinedBy').child($uid)";
 const server = {
   // Nome e dono do servidor. Qualquer conta lê pelo id (é o que o convite mostra).
   meta: {
@@ -553,6 +607,21 @@ const server = {
           and(approved, 'newData.val() === true', acceptsRequestOf('$uid'), `!${isBanned('$uid')}`),
           // Quem cria o servidor já entra aprovado nele.
           and(creating(2), '$uid === auth.uid', 'newData.val() === true'),
+          // Convite do servidor: um membro do Nimbo entra direto, sem aprovação, gravando junto o código
+          // que usou (joinedBy). O convite tem de existir agora e não ser de um cargo; quem está banido
+          // não entra, e ninguém entra já com nível.
+          and(
+            nimboMember,
+            '$uid === auth.uid',
+            'newData.val() === true',
+            serverExists,
+            `!${isBanned('$uid')}`,
+            "!newData.parent().parent().child('roles').child($uid).exists()",
+            `${joinCode}.isString()`,
+            `${joinCode}.val().matches(${INVITE_CODE})`,
+            `root.child('servers/'+$s+'/invites').child(${joinCode}.val()).exists()`,
+            `!root.child('servers/'+$s+'/invites').child(${joinCode}.val()).child('roleId').exists()`,
+          ),
           // Sair por conta própria: nível, cargos e gerência saem junto.
           and(
             leaving(2),
@@ -566,16 +635,24 @@ const server = {
       '.validate': 'newData.isBoolean()',
     },
   },
-  // Pedido de entrada: só com um convite deste servidor. O convite do servidor (sem cargo) leva o
-  // pedido ao proprietário; o de um cargo (invite + roleId) leva também à fila do cargo (roleRequests),
-  // para quem aceita por ele.
+  // O código de convite com que cada conta entrou direto (ver approved). Só o proprietário lê.
+  joinedBy: {
+    '.read': approvedOwner,
+    $uid: {
+      '.write': and(google, 'auth.uid === $uid'),
+      '.validate': `newData.isString() && newData.val().matches(${INVITE_CODE})`,
+    },
+  },
+  // Pedido de entrada: só de membro do Nimbo, com um convite deste servidor. O convite de um cargo
+  // (invite + roleId) leva o pedido ao proprietário e à fila do cargo (roleRequests), para quem aceita
+  // por ele. (O convite do servidor, sem cargo, entra direto: ver approved.)
   requests: {
     '.read': and(google, isOwner),
     $uid: {
       '.read': and(google, 'auth.uid === $uid'),
       '.write': or(
         and(
-          google,
+          nimboMember,
           'auth.uid === $uid',
           serverExists,
           "auth.token.email === newData.child('email').val()",
@@ -1054,7 +1131,8 @@ const userServers = {
     },
   },
 };
-// A prova de "membro do Nimbo": um servidor em que a conta está aprovada. Só a própria conta grava.
+// Antiga prova de "membro do Nimbo" (hoje é platform/members). Não dá acesso a nada; continua gravável
+// para as páginas abertas com a versão anterior do site não quebrarem.
 const memberOf = {
   $uid: {
     '.read': and(google, 'auth.uid === $uid'),

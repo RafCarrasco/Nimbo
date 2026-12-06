@@ -49,6 +49,31 @@ serverIndex/{s}              nome e dono de cada servidor, para a dona do Nimbo;
 - **Migração** do formato antigo (`community/...` e `rooms/...`): `scripts/migrate-servers.mjs`, uma vez, no
   corte. Nos caminhos citados abaixo, `{s}` é o id do servidor.
 
+### Entrar no Nimbo, Início e convite que entra direto (05/12/2026)
+
+Decisão do dono: são dois níveis. **Entrar no Nimbo** depende da aprovação de um administrador do Nimbo;
+**entrar num servidor** é pelo link de convite do servidor, direto, sem aprovação.
+
+- `platform/members/{uid}`: membro do Nimbo. Sem isso a conta não usa o app (não lê perfis, fotos, presença
+  nem o TURN, não entra nem pede entrada em servidor). Substitui `memberOf`, que ficou só para as páginas
+  abertas com a versão anterior não quebrarem e não dá mais acesso a nada.
+- `platform/requests/{uid}`: quem entra com o Google e não é membro tem o pedido feito sozinho e fica na tela
+  de espera. `platform/refused/{uid}`: recusado não pede de novo até desfazerem (o pedido continua na fila,
+  marcado).
+- `platform/admins/{uid}`: administradores do Nimbo, nomeados só pelo dono. Aprovam e recusam pedidos. Não
+  leem `serverIndex` nem nada de dentro dos servidores dos outros. Só o dono tira alguém do Nimbo (pelas
+  regras; ainda sem botão), e quem é tirado continua nos servidores em que estava: as regras dos
+  servidores não conferem `platform/members` (não cabe no limite de tamanho das regras).
+- **Início** (botão no topo da barra de servidores): todas as pessoas do Nimbo, com online e status, a
+  caixa para colar um convite e, para os administradores do Nimbo, os pedidos de entrada. É onde cai quem
+  foi aprovado e ainda não está em nenhum servidor. Os membros leem a lista de ids de `platform/members`;
+  e-mail só aparece para os administradores, no pedido.
+- Convite do servidor: o membro do Nimbo grava a própria aprovação junto com `servers/{s}/joinedBy/{uid}`
+  (o código usado) e a entrada em `userServers`; as regras conferem que o convite existe agora, não é de
+  cargo, e que a conta não está banida. Convite de cargo continua com pedido e aprovação de quem cuida
+  do cargo, e também só para membro do Nimbo.
+- O canal em que a conta está continua ligado ao navegar por outro servidor ou pelo Início.
+
 ## Modelo
 - `profiles/{uid}`: nome e metadados de perfil, mais os opcionais cor do cartão, "sobre mim" e status personalizado.
 - `servers/{s}/channels/{channelId}`: metadados dos canais gerenciáveis.
