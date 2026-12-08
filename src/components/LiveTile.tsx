@@ -181,8 +181,11 @@ export function LiveTile({
   }, []);
 
   const toggleFullscreen = () => {
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-    else void tile.current?.requestFullscreen().catch(() => {});
+    if (document.fullscreenElement) return void document.exitFullscreen().catch(() => {});
+    const whole = tile.current;
+    if (whole?.requestFullscreen) return void whole.requestFullscreen().catch(() => {});
+    // iPhone: o Safari não põe um elemento qualquer em tela cheia, só o vídeo, no player dele.
+    (video.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null)?.webkitEnterFullscreen?.();
   };
   // A faixa chegou (a conexão funciona), mas nenhum quadro: a captura de quem transmite está vazia,
   // típico de jogo em tela cheia exclusiva capturado como janela.
