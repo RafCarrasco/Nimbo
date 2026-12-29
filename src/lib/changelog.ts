@@ -4,6 +4,14 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.5',
+    date: '29/12/2026',
+    items: [
+      'Ao fechar o app, o Nimbo também envia a saída do canal para remover a pessoa da call; a limpeza automática da conexão continua como proteção.',
+      'Compartilhar uma janela funciona em versões do Windows que não deixam alterar a borda da captura.',
+    ],
+  },
+  {
     version: '0.6.4',
     date: '05/12/2026',
     items: [

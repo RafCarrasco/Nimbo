@@ -1299,7 +1299,9 @@ impl Engine {
         let settings = Settings::new(
             item,
             CursorCaptureSettings::Default,
-            DrawBorderSettings::WithoutBorder,
+            // Nem todas as versões do Windows permitem alterar o contorno da captura.
+            // O padrão do sistema evita falhar ao iniciar nesses sistemas.
+            DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
             // Metade do intervalo do teto: com o intervalo inteiro, o Windows descartava o quadro que
             // chegava um pouco antes da hora, e uma tela de 75 Hz saía a 37,5 quadros por segundo (144 Hz
