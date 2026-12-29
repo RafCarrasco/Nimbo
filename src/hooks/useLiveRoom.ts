@@ -160,9 +160,16 @@ export function useLiveRoom(server: Server, uid: string, handlers: Handlers) {
     return () => bc.close();
   }, [uid, tabId, leave]);
 
-  // Troca de conta ou desmontagem: sai do canal. No fechamento da aba o onDisconnect limpa o banco.
+  // Troca de conta ou fechamento: tenta remover a presença explicitamente. O onDisconnect continua
+  // registrado como proteção caso o processo feche antes de a gravação terminar.
   useEffect(() => {
-    const onUnload = () => current.current?.dispose();
+    const onUnload = () => {
+      const room = current.current;
+      current.current = null;
+      if (!room) return;
+      void room.leave();
+      room.dispose();
+    };
     window.addEventListener('pagehide', onUnload);
     return () => {
       window.removeEventListener('pagehide', onUnload);
