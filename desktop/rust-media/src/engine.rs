@@ -1359,8 +1359,8 @@ impl Engine {
         self.shared.target.store(quality.bitrate, Ordering::Relaxed);
         self.shared.ended.store(false, Ordering::Relaxed);
         let control = match source {
-            Source::PrimaryMonitor => self.launch_monitor(Monitor::primary()?)?,
-            Source::Monitor(index) => self.launch_monitor(Monitor::from_index(index)?)?,
+            Source::PrimaryMonitor => self.launch_monitor(Monitor::primary()?, quality)?,
+            Source::Monitor(index) => self.launch_monitor(Monitor::from_index(index)?, quality)?,
             Source::Window(hwnd) => {
                 let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
                 if !window.is_valid() {
@@ -1403,7 +1403,21 @@ impl Engine {
 
     /// Captura monitor com DXGI Desktop Duplication. Ao contrário do Windows Graphics Capture, esse
     /// caminho não desenha o contorno de privacidade sobre o monitor transmitido.
-    fn launch_monitor(&self, monitor: Monitor) -> Result<CaptureSession, AnyError> {
+    fn launch_monitor(
+        &self,
+        monitor: Monitor,
+        quality: Quality,
+    ) -> Result<CaptureSession, AnyError> {
+        match self.launch_monitor_duplication(monitor) {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                eprintln!("captura DirectX indisponível ({error}); usando captura compatível");
+                self.launch(monitor, quality).map(CaptureSession::Graphics)
+            }
+        }
+    }
+
+    fn launch_monitor_duplication(&self, monitor: Monitor) -> Result<CaptureSession, AnyError> {
         let shared = self.shared.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -1414,7 +1428,7 @@ impl Engine {
                 let mut duplication = match DxgiDuplicationApi::new(monitor) {
                     Ok(duplication) => {
                         let _ = ready_tx.send(Ok(()));
-                        duplication
+                        Some(duplication)
                     }
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.to_string()));
@@ -1422,7 +1436,16 @@ impl Engine {
                     }
                 };
                 while !worker_stop.load(Ordering::Relaxed) {
-                    match duplication.acquire_next_frame(100) {
+                    if duplication.is_none() {
+                        std::thread::sleep(Duration::from_millis(500));
+                        duplication = DxgiDuplicationApi::new(monitor).ok();
+                        continue;
+                    }
+                    let acquired = duplication
+                        .as_mut()
+                        .expect("duplication was just checked")
+                        .acquire_next_frame(100);
+                    match acquired {
                         Ok(mut frame) => {
                             if frame.width() >= 16 && frame.height() >= 16 {
                                 shared.feed(Some(&mut frame));
@@ -1430,12 +1453,17 @@ impl Engine {
                         }
                         Err(DuplicationError::Timeout) => {}
                         Err(DuplicationError::AccessLost) => {
-                            duplication = match duplication.recreate() {
-                                Ok(next) => next,
+                            let lost = duplication.take().expect("duplication was just checked");
+                            duplication = match lost
+                                .recreate()
+                                .or_else(|_| DxgiDuplicationApi::new(monitor))
+                            {
+                                Ok(next) => Some(next),
                                 Err(error) => {
-                                    eprintln!("captura DirectX perdeu acesso: {error}");
-                                    shared.ended.store(true, Ordering::Relaxed);
-                                    break;
+                                    eprintln!(
+                                        "captura DirectX perdeu acesso; tentando de novo: {error}"
+                                    );
+                                    None
                                 }
                             };
                         }

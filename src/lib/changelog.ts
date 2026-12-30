@@ -4,6 +4,13 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.7',
+    date: '30/12/2026',
+    items: [
+      'A live de tela se recupera quando o Windows reinicia a captura do monitor; em máquinas incompatíveis, o Nimbo volta ao capturador compatível.',
+    ],
+  },
+  {
     version: '0.6.6',
     date: '29/12/2026',
     items: [
