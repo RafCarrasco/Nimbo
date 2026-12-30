@@ -31,7 +31,7 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 use windows::core::Interface;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::dxgi_duplication_api::{
-    DxgiDuplicationApi, DxgiDuplicationFrame, Error as DuplicationError,
+    DxgiDuplicationApi, DxgiDuplicationFormat, DxgiDuplicationFrame, Error as DuplicationError,
 };
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -615,7 +615,12 @@ trait VideoFrame {
     fn device(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Device;
     fn device_context(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
     fn texture(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-    fn shrink(&mut self, small: &mut Vec<u8>, dims: &mut (usize, usize)) -> Result<(), AnyError>;
+    fn shrink(
+        &mut self,
+        max_height: u32,
+        small: &mut Vec<u8>,
+        dims: &mut (usize, usize),
+    ) -> Result<(), AnyError>;
 }
 
 fn shrink_pixels(
@@ -623,20 +628,32 @@ fn shrink_pixels(
     width: usize,
     height: usize,
     pitch: usize,
+    max_height: u32,
     small: &mut Vec<u8>,
     dims: &mut (usize, usize),
-) {
-    // Metade da resolução, com lados pares (exigência do H.264).
-    let (w, h) = ((width / 2) & !1, (height / 2) & !1);
-    small.resize(w * h * 4, 0);
+) -> Result<(), AnyError> {
+    // Mantém o caminho por software em até 720p e nunca amplia uma fonte pequena.
+    let h = (height / 2).min(max_height.max(2) as usize) & !1;
+    let w = ((width as u64 * h as u64 / height as u64) as usize) & !1;
+    let bytes = w
+        .checked_mul(h)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("tamanho da imagem excede a memória disponível")?;
+    small.clear();
+    small
+        .try_reserve_exact(bytes)
+        .map_err(|error| format!("sem memória para preparar a live: {error}"))?;
+    small.resize(bytes, 0);
     for y in 0..h {
-        let row = &raw[y * 2 * pitch..];
+        let row = (y * height / h) * pitch;
         let line = &mut small[y * w * 4..(y + 1) * w * 4];
         for x in 0..w {
-            line[x * 4..x * 4 + 4].copy_from_slice(&row[x * 8..x * 8 + 4]);
+            let source = row + (x * width / w) * 4;
+            line[x * 4..x * 4 + 4].copy_from_slice(&raw[source..source + 4]);
         }
     }
     *dims = (w, h);
+    Ok(())
 }
 
 impl VideoFrame for Frame<'_> {
@@ -655,15 +672,27 @@ impl VideoFrame for Frame<'_> {
     fn texture(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
         Frame::as_raw_texture(self)
     }
-    fn shrink(&mut self, small: &mut Vec<u8>, dims: &mut (usize, usize)) -> Result<(), AnyError> {
+    fn shrink(
+        &mut self,
+        max_height: u32,
+        small: &mut Vec<u8>,
+        dims: &mut (usize, usize),
+    ) -> Result<(), AnyError> {
         let mut buffer = self.buffer()?;
         let (width, height, pitch) = (
             buffer.width() as usize,
             buffer.height() as usize,
             buffer.row_pitch() as usize,
         );
-        shrink_pixels(buffer.as_raw_buffer(), width, height, pitch, small, dims);
-        Ok(())
+        shrink_pixels(
+            buffer.as_raw_buffer(),
+            width,
+            height,
+            pitch,
+            max_height,
+            small,
+            dims,
+        )
     }
 }
 
@@ -683,15 +712,27 @@ impl VideoFrame for DxgiDuplicationFrame<'_> {
     fn texture(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
         DxgiDuplicationFrame::texture(self)
     }
-    fn shrink(&mut self, small: &mut Vec<u8>, dims: &mut (usize, usize)) -> Result<(), AnyError> {
+    fn shrink(
+        &mut self,
+        max_height: u32,
+        small: &mut Vec<u8>,
+        dims: &mut (usize, usize),
+    ) -> Result<(), AnyError> {
         let mut buffer = self.buffer()?;
         let (width, height, pitch) = (
             buffer.width() as usize,
             buffer.height() as usize,
             buffer.row_pitch() as usize,
         );
-        shrink_pixels(buffer.as_raw_buffer(), width, height, pitch, small, dims);
-        Ok(())
+        shrink_pixels(
+            buffer.as_raw_buffer(),
+            width,
+            height,
+            pitch,
+            max_height,
+            small,
+            dims,
+        )
     }
 }
 
@@ -733,6 +774,13 @@ impl Shared {
         coder: &mut Coder,
         mut frame: Option<&mut F>,
     ) -> Result<(), AnyError> {
+        let software_height = self
+            .quality
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_height
+            .min(LADDER[coder.step].height)
+            .min(720);
         match frame.as_deref() {
             Some(frame) => self.codec_for(coder, frame)?,
             // Repetição sem codificador: ainda não chegou nenhum quadro desta captura.
@@ -761,7 +809,7 @@ impl Shared {
                     } => {
                         if last.elapsed() >= Duration::from_secs(1) {
                             *last = Instant::now();
-                            frame.shrink(small, dims)?;
+                            frame.shrink(software_height, small, dims)?;
                         }
                     }
                 }
@@ -808,7 +856,7 @@ impl Shared {
                     false
                 } else {
                     if let (true, Some(frame)) = (fresh, frame.as_mut()) {
-                        frame.shrink(small, dims)?;
+                        frame.shrink(software_height, small, dims)?;
                     }
                     if dims.0 == 0 || dims.1 == 0 {
                         false
@@ -1425,20 +1473,26 @@ impl Engine {
         let worker = std::thread::Builder::new()
             .name("nimbo-desktop-duplication".into())
             .spawn(move || {
-                let mut duplication = match DxgiDuplicationApi::new(monitor) {
-                    Ok(duplication) => {
-                        let _ = ready_tx.send(Ok(()));
-                        Some(duplication)
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error.to_string()));
-                        return;
-                    }
-                };
+                let mut duplication =
+                    match DxgiDuplicationApi::new_options(monitor, &[DxgiDuplicationFormat::Bgra8])
+                    {
+                        Ok(duplication) => {
+                            let _ = ready_tx.send(Ok(()));
+                            Some(duplication)
+                        }
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
                 while !worker_stop.load(Ordering::Relaxed) {
                     if duplication.is_none() {
                         std::thread::sleep(Duration::from_millis(500));
-                        duplication = DxgiDuplicationApi::new(monitor).ok();
+                        duplication = DxgiDuplicationApi::new_options(
+                            monitor,
+                            &[DxgiDuplicationFormat::Bgra8],
+                        )
+                        .ok();
                         continue;
                     }
                     let acquired = duplication
@@ -1455,9 +1509,13 @@ impl Engine {
                         Err(DuplicationError::AccessLost) => {
                             let lost = duplication.take().expect("duplication was just checked");
                             duplication = match lost
-                                .recreate()
-                                .or_else(|_| DxgiDuplicationApi::new(monitor))
-                            {
+                                .recreate_options(&[DxgiDuplicationFormat::Bgra8])
+                                .or_else(|_| {
+                                    DxgiDuplicationApi::new_options(
+                                        monitor,
+                                        &[DxgiDuplicationFormat::Bgra8],
+                                    )
+                                }) {
                                 Ok(next) => Some(next),
                                 Err(error) => {
                                     eprintln!(
