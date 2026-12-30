@@ -4,6 +4,13 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.6',
+    date: '29/12/2026',
+    items: [
+      'Compartilhar uma tela ou jogo em tela cheia não mostra mais o contorno de captura do Windows.',
+    ],
+  },
+  {
     version: '0.6.5',
     date: '29/12/2026',
     items: [

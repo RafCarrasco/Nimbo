@@ -14,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, Once};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use openh264::OpenH264API;
@@ -29,6 +30,9 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use windows::core::Interface;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+use windows_capture::dxgi_duplication_api::{
+    DxgiDuplicationApi, DxgiDuplicationFrame, Error as DuplicationError,
+};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
@@ -605,18 +609,23 @@ impl Coder {
 }
 
 /// Copia o quadro para a memória em metade da resolução (caminho por software).
-fn shrink(
-    frame: &mut Frame,
+trait VideoFrame {
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
+    fn device(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Device;
+    fn device_context(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
+    fn texture(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+    fn shrink(&mut self, small: &mut Vec<u8>, dims: &mut (usize, usize)) -> Result<(), AnyError>;
+}
+
+fn shrink_pixels(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
     small: &mut Vec<u8>,
     dims: &mut (usize, usize),
-) -> Result<(), AnyError> {
-    let mut buffer = frame.buffer()?;
-    let (width, height, pitch) = (
-        buffer.width() as usize,
-        buffer.height() as usize,
-        buffer.row_pitch() as usize,
-    );
-    let raw = buffer.as_raw_buffer();
+) {
     // Metade da resolução, com lados pares (exigência do H.264).
     let (w, h) = ((width / 2) & !1, (height / 2) & !1);
     small.resize(w * h * 4, 0);
@@ -628,7 +637,62 @@ fn shrink(
         }
     }
     *dims = (w, h);
-    Ok(())
+}
+
+impl VideoFrame for Frame<'_> {
+    fn width(&self) -> u32 {
+        Frame::width(self)
+    }
+    fn height(&self) -> u32 {
+        Frame::height(self)
+    }
+    fn device(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Device {
+        Frame::device(self)
+    }
+    fn device_context(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext {
+        Frame::device_context(self)
+    }
+    fn texture(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        Frame::as_raw_texture(self)
+    }
+    fn shrink(&mut self, small: &mut Vec<u8>, dims: &mut (usize, usize)) -> Result<(), AnyError> {
+        let mut buffer = self.buffer()?;
+        let (width, height, pitch) = (
+            buffer.width() as usize,
+            buffer.height() as usize,
+            buffer.row_pitch() as usize,
+        );
+        shrink_pixels(buffer.as_raw_buffer(), width, height, pitch, small, dims);
+        Ok(())
+    }
+}
+
+impl VideoFrame for DxgiDuplicationFrame<'_> {
+    fn width(&self) -> u32 {
+        DxgiDuplicationFrame::width(self)
+    }
+    fn height(&self) -> u32 {
+        DxgiDuplicationFrame::height(self)
+    }
+    fn device(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Device {
+        DxgiDuplicationFrame::device(self)
+    }
+    fn device_context(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext {
+        DxgiDuplicationFrame::device_context(self)
+    }
+    fn texture(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        DxgiDuplicationFrame::texture(self)
+    }
+    fn shrink(&mut self, small: &mut Vec<u8>, dims: &mut (usize, usize)) -> Result<(), AnyError> {
+        let mut buffer = self.buffer()?;
+        let (width, height, pitch) = (
+            buffer.width() as usize,
+            buffer.height() as usize,
+            buffer.row_pitch() as usize,
+        );
+        shrink_pixels(buffer.as_raw_buffer(), width, height, pitch, small, dims);
+        Ok(())
+    }
 }
 
 fn software(bitrate: u32) -> Result<Codec264, AnyError> {
@@ -651,7 +715,7 @@ fn software(bitrate: u32) -> Result<Codec264, AnyError> {
 impl Shared {
     /// Entrega um quadro capturado (`Some`) ou pede para repetir o último (`None`). Um erro aqui
     /// nunca derruba a captura: o codificador é recriado e a live segue.
-    fn feed(&self, frame: Option<&mut Frame>) {
+    fn feed<F: VideoFrame>(&self, frame: Option<&mut F>) {
         let mut coder = self.coder.lock().unwrap_or_else(|e| e.into_inner());
         if Instant::now() < coder.retry_at {
             return;
@@ -664,7 +728,11 @@ impl Shared {
         }
     }
 
-    fn try_feed(&self, coder: &mut Coder, mut frame: Option<&mut Frame>) -> Result<(), AnyError> {
+    fn try_feed<F: VideoFrame>(
+        &self,
+        coder: &mut Coder,
+        mut frame: Option<&mut F>,
+    ) -> Result<(), AnyError> {
         match frame.as_deref() {
             Some(frame) => self.codec_for(coder, frame)?,
             // Repetição sem codificador: ainda não chegou nenhum quadro desta captura.
@@ -686,14 +754,14 @@ impl Shared {
         if self.viewers.load(Ordering::Relaxed) == 0 {
             if let (Some(frame), Some(codec)) = (frame.as_mut(), coder.codec.as_mut()) {
                 match codec {
-                    Codec264::Hardware(encoder) => encoder.copy(frame.as_raw_texture()),
+                    Codec264::Hardware(encoder) => encoder.copy(frame.texture()),
                     // Trazer o quadro da GPU para a memória custa caro: sem plateia, um por segundo basta.
                     Codec264::Software {
                         last, small, dims, ..
                     } => {
                         if last.elapsed() >= Duration::from_secs(1) {
                             *last = Instant::now();
-                            shrink(frame, small, dims)?;
+                            frame.shrink(small, dims)?;
                         }
                     }
                 }
@@ -722,7 +790,7 @@ impl Shared {
                 if paused {
                     encoder.fill(PAUSE_COLOR);
                 } else if let Some(frame) = frame.as_deref() {
-                    encoder.copy(frame.as_raw_texture());
+                    encoder.copy(frame.texture());
                 }
                 encoder.submit(keyframe, out)?
             }
@@ -740,7 +808,7 @@ impl Shared {
                     false
                 } else {
                     if let (true, Some(frame)) = (fresh, frame.as_mut()) {
-                        shrink(frame, small, dims)?;
+                        frame.shrink(small, dims)?;
                     }
                     if dims.0 == 0 || dims.1 == 0 {
                         false
@@ -778,7 +846,7 @@ impl Shared {
         Ok(())
     }
 
-    fn codec_for(&self, coder: &mut Coder, frame: &Frame) -> Result<(), AnyError> {
+    fn codec_for<F: VideoFrame>(&self, coder: &mut Coder, frame: &F) -> Result<(), AnyError> {
         let input = (frame.width(), frame.height());
         let device = frame.device().as_raw() as usize;
         if coder.codec.is_some() && coder.size == input && coder.device == device {
@@ -1063,7 +1131,7 @@ fn ticker(shared: std::sync::Weak<Shared>) {
             quiet >= IDLE_EVERY
         };
         if due {
-            shared.feed(None);
+            shared.feed::<Frame<'_>>(None);
         }
     }
 }
@@ -1162,8 +1230,25 @@ fn same_stream(sdp: &str) -> String {
 
 pub struct Engine {
     shared: Arc<Shared>,
-    control: Mutex<Option<CaptureControl<Capture, AnyError>>>,
+    control: Mutex<Option<CaptureSession>>,
     audio: Mutex<Option<nimbo_audio::Capture>>,
+}
+
+enum CaptureSession {
+    Graphics(CaptureControl<Capture, AnyError>),
+    Duplication {
+        stop: Arc<AtomicBool>,
+        worker: JoinHandle<()>,
+    },
+}
+
+impl CaptureSession {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Graphics(control) => control.is_finished(),
+            Self::Duplication { worker, .. } => worker.is_finished(),
+        }
+    }
 }
 
 impl Default for Engine {
@@ -1274,14 +1359,14 @@ impl Engine {
         self.shared.target.store(quality.bitrate, Ordering::Relaxed);
         self.shared.ended.store(false, Ordering::Relaxed);
         let control = match source {
-            Source::PrimaryMonitor => self.launch(Monitor::primary()?, quality)?,
-            Source::Monitor(index) => self.launch(Monitor::from_index(index)?, quality)?,
+            Source::PrimaryMonitor => self.launch_monitor(Monitor::primary()?)?,
+            Source::Monitor(index) => self.launch_monitor(Monitor::from_index(index)?)?,
             Source::Window(hwnd) => {
                 let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
                 if !window.is_valid() {
                     return Err("essa janela não pode ser capturada (fechada ou invisível)".into());
                 }
-                self.launch(window, quality)?
+                CaptureSession::Graphics(self.launch(window, quality)?)
             }
         };
         *self.control.lock().unwrap() = Some(control);
@@ -1316,9 +1401,81 @@ impl Engine {
         Capture::start_free_threaded(settings).map_err(|e| format!("{CAPTURE_REFUSED}: {e}").into())
     }
 
+    /// Captura monitor com DXGI Desktop Duplication. Ao contrário do Windows Graphics Capture, esse
+    /// caminho não desenha o contorno de privacidade sobre o monitor transmitido.
+    fn launch_monitor(&self, monitor: Monitor) -> Result<CaptureSession, AnyError> {
+        let shared = self.shared.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("nimbo-desktop-duplication".into())
+            .spawn(move || {
+                let mut duplication = match DxgiDuplicationApi::new(monitor) {
+                    Ok(duplication) => {
+                        let _ = ready_tx.send(Ok(()));
+                        duplication
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                while !worker_stop.load(Ordering::Relaxed) {
+                    match duplication.acquire_next_frame(100) {
+                        Ok(mut frame) => {
+                            if frame.width() >= 16 && frame.height() >= 16 {
+                                shared.feed(Some(&mut frame));
+                            }
+                        }
+                        Err(DuplicationError::Timeout) => {}
+                        Err(DuplicationError::AccessLost) => {
+                            duplication = match duplication.recreate() {
+                                Ok(next) => next,
+                                Err(error) => {
+                                    eprintln!("captura DirectX perdeu acesso: {error}");
+                                    shared.ended.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            };
+                        }
+                        Err(error) => {
+                            eprintln!("captura DirectX: {error}");
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            })?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                return Err(
+                    format!("{CAPTURE_REFUSED}: captura DirectX indisponível: {error}").into(),
+                );
+            }
+            Err(error) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = worker.join();
+                return Err(
+                    format!("{CAPTURE_REFUSED}: captura DirectX não iniciou: {error}").into(),
+                );
+            }
+        }
+        Ok(CaptureSession::Duplication { stop, worker })
+    }
+
     fn stop_capture(&self) {
         if let Some(control) = self.control.lock().unwrap().take() {
-            let _ = control.stop();
+            match control {
+                CaptureSession::Graphics(control) => {
+                    let _ = control.stop();
+                }
+                CaptureSession::Duplication { stop, worker } => {
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = worker.join();
+                }
+            }
         }
         // O codificador é preso ao dispositivo da captura que acabou.
         self.shared
