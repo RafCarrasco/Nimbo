@@ -4,6 +4,13 @@ export type Release = { version: string; date: string; items: string[] };
 
 export const CHANGELOG: Release[] = [
   {
+    version: '0.6.8',
+    date: '30/12/2026',
+    items: [
+      'Lives de tela usam menos memória em monitores HDR e de alta resolução, e não encerram a transmissão por uma reserva de quadro grande demais.',
+    ],
+  },
+  {
     version: '0.6.7',
     date: '30/12/2026',
     items: [
